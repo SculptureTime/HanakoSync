@@ -1,14 +1,16 @@
 import {defineApp} from './vendor/hana-sdk/dist/app-contract/server-client.js';
 import {collect,seal,openSnapshot,summary,diff,SyncError,listModels,hostFailure,errorMetadata} from './lib/core.js';
 import {client} from './lib/github.js';
+import {createConnectionStore} from './lib/connection-store.js';
 export const name='hanako-sync';
 export async function apply(ctx){
 const github=(b)=>client(b.repo,b.token,ctx.network?.fetch?.bind(ctx.network));
+const connection=createConnectionStore(ctx.dataDir);
 let busy=false;
 return await ctx.routes.register(app=>{
 const handlers=new Map();
 const route=(path,handler)=>handlers.set(path,handler);
-app.get('/health',c=>c.json({ok:true,app:'hanako-sync',version:'0.1.7'}));
+app.get('/health',c=>c.json({ok:true,app:'hanako-sync',version:'0.1.8'}));
 route('diagnostics',async()=>{
   const diagnostics={node:process.version,networkAvailable:typeof ctx.network?.fetch==='function',modelsAvailable:typeof ctx.models?.listAvailable==='function'||typeof ctx.models?.list==='function',modelQuery:typeof ctx.models?.listAvailable==='function'?'models.listAvailable / model:list':'models.list',busAvailable:typeof ctx.bus?.request==='function',checks:{}};
   try{const r=await listModels(ctx);if(!Array.isArray(r?.models))throw new SyncError('模型返回格式不是 models 数组');diagnostics.modelCount=r.models.length;diagnostics.modelFields=[...new Set(r.models.flatMap(m=>Object.keys(m||{})))].sort();diagnostics.checks.models={ok:true};}catch(e){diagnostics.checks.models={ok:false,error:e instanceof SyncError?e.message:hostFailure(e,'app/models.read'),metadata:errorMetadata(e.cause??e)};}
@@ -20,6 +22,9 @@ route('diagnostics',async()=>{
   }
   return {diagnostics};
 });
+route('connection.load',async()=>({connection:await connection.load()}));
+route('connection.save',async b=>{await connection.save(b);return {saved:true};});
+route('connection.clear',async()=>{await connection.clear();return {cleared:true};});
 route('list',async()=>({snapshot:summary(await collect(ctx,[],{allowEmpty:true}))}));
 route('export',async b=>{const s=await collect(ctx,b.includeKeys||[]);return {envelope:await seal(s,b.password),snapshot:summary(s)};});
 route('inspect',async b=>{const s=await openSnapshot(b.envelope,b.password);return {snapshot:summary(s),diff:diff(await collect(ctx,[],{allowEmpty:true}),s)};});

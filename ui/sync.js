@@ -4,8 +4,9 @@ import {createFeedback} from './feedback.js';
 const bridge=createBridge(hana);
 const $=id=>document.getElementById(id);
 const feedback=createFeedback(document);
-let remote=null,pulled=false,loaded=false,busy=false,timer,visibilityEpoch=0;
+let remote=null,pulled=false,loaded=false,busy=false,timer,visibilityEpoch=0,connectionEdited=false,unloading=false;
 const toast=(m,t='info')=>feedback.toast(m,t);
+function maskPassword(){ $('password').type='password';$('toggle-password').setAttribute('aria-pressed','false');$('toggle-password').setAttribute('aria-label','显示同步密码');$('toggle-password').title='显示同步密码';$('eye-slash').hidden=true; }
 function hide(){clearTimeout(timer);$('secret').textContent='';}
 function updateButtons(){
   $('push').disabled=busy||!pulled||!loaded;
@@ -13,13 +14,13 @@ function updateButtons(){
 }
 function invalidate(){remote=null;pulled=false;hide();updateButtons();}
 function clear(){
-  visibilityEpoch++;invalidate();
-  $('token').value='';$('password').value='';$('envelope').value='';
+  visibilityEpoch++;invalidate();maskPassword();
+  $('repo').value='';$('token').value='';$('password').value='';$('envelope').value='';
   $('restore').replaceChildren();$('diff').textContent='';updateButtons();
 }
-for(const id of ['repo','token','password'])$(id).addEventListener('input',invalidate);
+for(const id of ['repo','token','password'])$(id).addEventListener('input',()=>{connectionEdited=true;invalidate();});
 $('envelope').addEventListener('input',()=>{hide();$('restore').replaceChildren();updateButtons();});
-async function req(path,b={}){await ready;return bridge.invoke(path,b);}
+async function req(path,b={}){await ready;await bootstrap;return bridge.invoke(path,b);}
 function inputs(){return {repo:$('repo').value.trim(),token:$('token').value,password:$('password').value};}
 function keys(){return [...$('providers').querySelectorAll('input:checked')].map(x=>x.value);}
 function show(s,d=[]){
@@ -68,6 +69,7 @@ bind('pull',async()=>{
   if(r.exists){$('envelope').value=r.envelope;show(r.snapshot,r.diff);}
   // Empty repository is a valid first-pull state. Preserve local encrypted backup and restore selection.
   toast(r.exists?'已拉取，请检查差异后再上传':'仓库无快照，可以首次上传','success');
+  try{await req('connection.save',inputs());}catch(e){toast('拉取成功，但连接保存失败：'+e.message,'danger');}
 });
 bind('push',async()=>{
   if(!loaded)throw Error('先刷新模型目录');
@@ -89,15 +91,31 @@ bind('reveal',async()=>{
   timer=setTimeout(hide,30000);toast('请手动恢复，30 秒后自动隐藏','success');
 });
 $('hide').onclick=()=>{visibilityEpoch++;feedback.cancelConfirmation();hide();};
-$('clear').onclick=()=>{if(busy)return;clear();toast('已清空','success');};
-window.addEventListener('pagehide',()=>{feedback.clear();clear();});
-document.addEventListener('visibilitychange',()=>{if(document.hidden){visibilityEpoch++;feedback.cancelConfirmation();hide();}});
+bind('save-connection',async()=>{await req('connection.save',inputs());toast('连接信息已加密保存','success');});
+bind('clear',async()=>{
+  if(!await feedback.ask({title:'清除已保存连接',message:'删除本机保存的仓库、Token 和同步密码，并清空当前页面中的敏感信息。不会删除 GitHub 上的快照。',acceptLabel:'确认清除'}))return;
+  await req('connection.clear');connectionEdited=true;clear();toast('已清除本机连接信息','success');
+});
+$('toggle-password').onclick=()=>{
+  if(busy)return;
+  const shown=$('password').type==='password';
+  if(!shown){maskPassword();return;}
+  $('password').type='text';$('toggle-password').setAttribute('aria-pressed','true');$('toggle-password').setAttribute('aria-label','隐藏同步密码');$('toggle-password').title='隐藏同步密码';$('eye-slash').hidden=false;
+};
+window.addEventListener('pagehide',()=>{unloading=true;feedback.clear();clear();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){visibilityEpoch++;feedback.cancelConfirmation();hide();maskPassword();}});
 bind('diagnostics',async()=>{
   const r=await req('diagnostics');$('diagnostic-result').textContent=JSON.stringify(r.diagnostics,null,2);
   const failed=Object.values(r.diagnostics.checks).some(x=>!x.ok);
   toast(failed?'自检完成：部分宿主接口失败，请查看具体检查项':'自检完成：未读取凭据、未联网',failed?'danger':'success');
 });
 const ready=Promise.resolve().then(()=>hana.ready());
-ready.then(()=>bridge.health()).then(r=>toast('宿主已连接 · '+r.version,'success')).catch(()=>toast('宿主路由连接失败，请检查扩展是否启用','danger'));
+const bootstrap=ready.then(async()=>{
+  const h=await bridge.health();if(unloading)return;toast('宿主已连接 · '+h.version,'success');
+  try{
+    const r=await bridge.invoke('connection.load');
+    if(r.connection&&!connectionEdited&&!unloading){for(const id of ['repo','token','password'])$(id).value=r.connection[id];maskPassword();}
+  }catch(e){if(!unloading)toast(e.message||'读取已保存连接失败','danger');}
+}).catch(()=>{if(!unloading)toast('宿主路由连接失败，请检查扩展是否启用','danger');});
 try{const theme=()=>{const t=hana.theme.getSnapshot();document.documentElement.style.colorScheme=t?.appearance==='dark'?'dark':'light';};theme();hana.theme.subscribe(theme);}catch{}
 updateButtons();
