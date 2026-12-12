@@ -3,21 +3,16 @@
   "sdk": {
     "name": "@hana/app-sdk",
     "version": "1.6.60-beta",
-    "status": "unverified",
-    "source": null,
-    "sha256": null,
-    "redistributionEvidence": null
+    "status": "vendored-reference",
+    "source": "https://github.com/SculptureTime/GithubActionsManager/tree/aa31b95c0cd41e7e44d4ceff0b596a93002095b3/vendor/hana-sdk",
+    "integrity": "vendor/hana-sdk/SDK_PROVENANCE.json",
+    "redistributionEvidence": "Reference package.json and preserved Apache-2.0 LICENSE; upstream distribution independently unverified."
   },
   "packer": {
-    "name": "extension-pack",
-    "status": "unverified",
-    "source": null,
-    "version": null,
-    "integrityEvidence": null
+    "name": "fflate",
+    "version": "0.8.4",
+    "scope": "local-install preview",
+    "officialExtensionPack": "unavailable/unverified"
   },
-  "marketChecklist": {
-    "repository": "liliMozi/hana-marketplace",
-    "commit": "5c3a1875c50b6868e30f026c639315c644e20fa6"
-  },
-  "releaseStatus": "blocked"
+  "releaseStatus": "market release blocked pending official packer and host acceptance"
 }

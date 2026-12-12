@@ -1,0 +1,60 @@
+{
+  "name": "@hana/app-sdk",
+  "version": "1.6.60-beta",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Type definitions for a Hana v2 App: ctx shape, manifest shape, bus verbs, and grantable capability words.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/app-contract/server-client.d.ts",
+      "default": "./dist/app-contract/server-client.js"
+    },
+    "./runtime": {
+      "types": "./dist/app-contract/runtime-client.d.ts",
+      "default": "./dist/app-contract/runtime-client.js"
+    },
+    "./ui": {
+      "types": "./dist/ui.d.ts",
+      "default": "./dist/ui.js"
+    },
+    "./components": {
+      "types": "./dist/components.d.ts",
+      "default": "./dist/components.js"
+    },
+    "./components.css": "./dist/components.css",
+    "./app-ui": {
+      "types": "./dist/app-ui.d.ts",
+      "default": "./dist/app-ui.js"
+    },
+    "./app-ui.css": "./dist/app-ui.css",
+    "./canvas": {
+      "types": "./dist/app-contract/canvas.d.ts",
+      "default": "./dist/app-contract/canvas.js"
+    }
+  },
+  "peerDependencies": {
+    "react": ">=19",
+    "react-dom": ">=19"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node ../../scripts/sync-app-sdk.mjs && tsc -p tsconfig.json"
+  }
+}

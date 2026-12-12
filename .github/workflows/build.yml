@@ -1,0 +1,34 @@
+name: HanakoSync build
+on:
+  push:
+    branches: ['build/**', main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build:hanako
+      - name: Verify ZIP and SHA256
+        working-directory: release
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          unzip -t HanakoSync-v*-install.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HanakoSync-install
+          path: |
+            release/*.zip
+            release/*.sha256
+            release/SHA256SUMS.txt
+            docs/official-v2-self-check.md
+          if-no-files-found: error

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hanako-sync",
   "name": "HanakoSync",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "模型配置加密备份、GitHub 私有仓库同步与手动恢复",
   "minAppVersion": "1.6.60-beta",
   "entry": "index.js",
@@ -30,13 +30,13 @@
         "description": "端到端加密配置备份",
         "route": "/sync.html",
         "face": {
-          "image": "face.svg"
+          "image": "assets/cover.svg"
         },
         "realization": "page",
         "siteNavEntry": true,
-        "pageIcon": "nav-icon.svg"
+        "pageIcon": "assets/nav-icon.svg"
       }
     ]
   },
-  "icon": "assets/icon.png"
+  "icon": "assets/icon.svg"
 }

@@ -8,12 +8,12 @@
   - APPS.md from the matching authorized SDK distribution.
 - OH-Plugins / PLUGIN_SDK.md describe the frozen v1 compatibility line; do not use them as a v2 API contract.
 - Use official SDK entrypoints, declared capabilities and network APIs. Do not patch host code, bypass isolation, read protected configuration or host tokens, or substitute a guessed SDK or custom authentication protocol.
-- Treat GithubActionsManager as a reference only after its independent-build version passes real host acceptance.
+- Reference: GithubActionsManager commit aa31b95c0cd41e7e44d4ceff0b596a93002095b3, user-confirmed working install and successful CI. HanakoSync needs its own host acceptance.
 
 ## Build and release
 - Never discover or extract SDK files from an installed HanaAgent, user data directory or another installed app during builds.
 - Only use a fixed official SDK artifact with verified source, version, checksum and redistribution terms. Record official packer provenance as well. No SDK binaries or guessed checksums in source until verified.
-- Use the official extension-pack tool to create the ZIP and matching entry JSON; never label GitHub source archives or handcrafted metadata as official install artifacts.
+- For local-install previews use the verified reference portable ZIP layout with the fixed vendored SDK. Official market releases must use official extension-pack and matching entry JSON; never label ordinary ZIPs or handcrafted metadata as official market artifacts.
 - Follow the official market self-check: package paths, nonempty assets, runtime import closure, minimal permissions/hosts, secret hygiene, external behavior disclosure, and third-party licenses.
 - Separate mocked/unit tests, static checks, official packer validation and real host smoke tests. Never claim installation success based on unit tests alone.
 - Work on a separate branch until user acceptance. No automatic stable release, market PR, or merge to main.

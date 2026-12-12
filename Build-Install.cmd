@@ -1,5 +1,5 @@
 @echo off
 cd /d "%~dp0"
-echo Legacy local SDK extraction is disabled. See docs/official-v2-self-check.md.
-node scripts/check-release.mjs
-exit /b 1
+call npm ci && call npm test && call npm run build:hanako
+if errorlevel 1 exit /b 1
+echo Installation ZIP is in release\

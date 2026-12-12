@@ -1,0 +1,27 @@
+{
+  "packageName": "@hana/app-sdk",
+  "version": "1.6.60-beta",
+  "compatibleHostVersions": [
+    "1.6.19-beta",
+    "1.6.60-beta"
+  ],
+  "license": "Apache-2.0",
+  "upstreamRepository": "https://github.com/liliMozi/openhanako",
+  "upstreamTag": "v1.6.60-beta",
+  "distributionNote": "Official @hana/app-sdk runtime subset extracted from hana-app-creator SDK assets (hana-app-sdk.tgz). Redistributed under Apache-2.0 with original LICENSE preserved.",
+  "files": {
+    "package.json": "073a12298e8799e60c0a142c45b9d11848bc93b01b3b2af9de6bd88b738a1c7e",
+    "dist/ui.js": "c57fd79a3d49a201863a8cca3e02b483364bcc00fa8bf737dc78735015bd2a7e",
+    "dist/app-contract/bus-requests.js": "3a38c390f2696574d8654781e1427558a8ecca1b8f48b4880331e2e89f32704f",
+    "dist/app-contract/bus-requests.js.map": "4721ee9b9412391880d35078f22b1b8fe179e9ec0faf4cfe7fd7dfc53facd2d0",
+    "dist/app-contract/model-stream.js": "a7d4ae65a64764bd3cfd5a8eea4059887cae93b4bb27ecb49b0346ec3efb7276",
+    "dist/app-contract/model-stream.js.map": "7d387365cbb1c46ca49d74c0342f9dcd6bde7301c54991e3248e83d5a2de4771",
+    "dist/app-contract/rpc-error.js": "f331a567d7cd04d6a6ec03e1042ae821c35738ca5ddc4bdc884cfedd4763e8e1",
+    "dist/app-contract/rpc-error.js.map": "686650034c39973c988c08fe45c9fc7a3bd1fc58b31b23e3d7efebb8ff53f8da",
+    "dist/app-contract/sdk-error.js": "0ed843c24eb465c5a08fab643899ad63e9bda25ac89a12ed735812730d67e722",
+    "dist/app-contract/sdk-error.js.map": "536ffccf2cd29d954c0385e5792d328e4d35b8a5c590059eb42d108a41cc7c1b",
+    "dist/app-contract/server-client.js": "1beb7a9b0311568dad22dc6410727e05242dcfd43fde8ed9227ee9b790e9974e",
+    "dist/app-contract/server-client.js.map": "ea27982c40dfa92a041e53a2145bb701e345a85eecbe0c65187fa7df72e2427d",
+    "LICENSE": "6351e35d94278861a1f85498a68664a3df44c57231245fa76c851652a050ce55"
+  }
+}

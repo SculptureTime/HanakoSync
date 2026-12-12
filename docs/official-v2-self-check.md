@@ -1,38 +1,19 @@
-# Official v2 readiness audit — 2026-12-12
+# v0.1.5 官方规范自检
 
-Scope: HanakoSync 0.1.4 source baseline c4e4651. The public market checklist was inspected at 5c3a1875c50b6868e30f026c639315c644e20fa6. This report is a source review, not official packer validation or real-host acceptance.
+依据 Hana Global Market 官方 CONTRIBUTING / market-self-check（5c3a1875c50b6868e30f026c639315c644e20fa6）。参考 GithubActionsManager aa31b95c0cd41e7e44d4ceff0b596a93002095b3，其 CI 成功并由用户确认安装可用。
 
-## Passed (source review only)
-- manifest.json: manifestVersion 2; app icon, page icon, card cover, page entry declared; siteNavEntry enabled.
-- manifest.json: two requested capabilities; outbound host is exactly api.github.com, methods GET and PUT.
-- lib/github.js: uses supplied host network transport, checks private repository, rejects redirects and protects writes with content SHA.
-- lib/core.js: AES-256-GCM authenticated snapshot with scrypt; credentials selected explicitly; test fixtures are fictitious.
-- index.js and ui/bridge.js: app-owned routes, no tool registered to expose credentials to a model. No direct host configuration writes.
+## 通过（代码审查，实际 CI 结果另见 Actions）
+- manifest v2，整页入口，图标和封面路径对齐参考项目。
+- 官方 defineApp、hana.api.fetch、受控 network.fetch；只申请模型和凭据读取权限。
+- 固定 SDK 原始文件与许可证；逐文件摘要校验；只打包运行时 JS，无 SDK source map、测试、开发脚本或用户配置。
+- portable ZIP 与 SHA256，验证相对 import 闭包及解压完整性，CI 不依赖本机宿主。
+- 无子进程、宿主补丁、权限绕过或模型工具暴露；仅 GitHub 精确域名，密文快照。
 
-## Must fix before distribution
-- Official SDK source and redistribution terms not verified. Public main APPS.md/APPS_EN.md links return 404; the 1.6.60-beta release does not list a standalone SDK asset. Do not infer that redistribution is permitted.
-- Official extension-pack acquisition and invocation outside a host checkout not verified. The documented npm command requires a matching official source/tool environment.
-- Legacy local SDK discovery is unacceptable. This branch disables the legacy builders instead of creating another unverified ZIP.
-- Runtime entry uses raw apply(ctx) rather than the verified reference app defineApp entry. Validate against the real SDK and the working independent-build GithubActionsManager before changing production entrypoints.
-- Permission failure and page layout are not yet confirmed fixed by real host testing. Verify model:list, app:capabilities, page navigation, and SDK route transport using non-sensitive diagnostics.
-- lib/core.js: public credentials response does not reliably identify all OAuth access tokens; do not ship credential export as production-ready until ordinary API-key selection can be validated and the official credential-use constraints reviewed.
-- No official package validation, clean-runner package build, real GitHub backup or real host smoke test has passed in this audit.
+## 提交前需修复／验证
+- HanakoSync 自身的真实宿主路由、权限、模型读取、网络调用和界面须验收；不能以参考项目实机结果代替。
+- 当前 SDK 无法可靠识别所有 OAuth 凭据，先使用虚构供应商进行实机验收，生产凭据备份仍需验证官方凭据使用约束及类型识别。
+- 官方 extension-pack 尚无独立可验证获取方式，本地预览 ZIP 不等同于官方市场产物；禁止伪造 entry.json 或提交市场。
+- SDK 许可与来源由参考项目的原始 LICENSE、package.json、provenance 提供，未独立检查官方原始 tarball。
 
-## Disclose in README and any eventual PR
-- app/models.read: model list; app/provider.credentials.read: sensitive opt-in credential read, not permission to bypass storage isolation.
-- api.github.com: repository privacy check, encrypted snapshot download/upload. The PAT goes only to GitHub; backup password is not uploaded. Ciphertext is retained in Git history. Manual restore displays a selected credential locally.
-- No official provider/settings write API; only manual restore supported. No OAuth migration.
-- Document SDK and third-party license provenance, exact versions, checksum, and included runtime files before distribution.
-- Use official packer output ZIP and entry JSON; a future stable release and market enrollment are separate explicit actions.
-
-Official references:
-- https://github.com/liliMozi/hana-marketplace/blob/5c3a1875c50b6868e30f026c639315c644e20fa6/CONTRIBUTING.md
-- https://github.com/liliMozi/hana-marketplace/blob/5c3a1875c50b6868e30f026c639315c644e20fa6/skills/market-self-check/SKILL.md
-- https://github.com/liliMozi/openhanako/releases/tag/v1.6.60-beta
-
-Documented official source checkout command (not currently runnable in this repository):
-
-```sh
-npm run pack:extension -- --kind app --dir /path/to/built-app --publisher "SculptureTime" --out ./dist-extensions
-```
-Expected files: app-hanako-sync-<version>.zip and app-hanako-sync-<version>.entry.json. Do not manufacture them with a replacement script and describe them as official.
+## README 及 PR 披露
+权限、外部服务、PAT、密文 Git 历史、手动恢复限制、SDK 许可和验收范围已记录。正式市场发布前重新核验并完成官方校验。
