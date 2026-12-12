@@ -2,10 +2,10 @@
 
 OpenHanako v2 App：模型目录及明确选中的供应商 API Key 的端到端加密备份、GitHub 私有仓库同步和手动恢复。
 
-> v0.1.3 开发预览，尚未在实际 Hanako 宿主验证。不是完整自动同步：宿主配置写入 API 尚未确认，不支持助手、全局设置、扩展、Skills 或聊天记录同步。
+> v0.1.4 开发预览，尚未在实际 Hanako 宿主验证。不是完整自动同步：宿主配置写入 API 尚未确认，不支持助手、全局设置、扩展、Skills 或聊天记录同步。
 
 ## 安装与使用
-1. 下载源码 ZIP，解压至 hanako-sync 目录，manifest.json 位于根目录。通过 Hanako 新版 App 安装入口选择目录或 ZIP（依宿主版本）。
+1. 下载源码 ZIP 并解压，双击 Build-Install.cmd，使用生成的安装 ZIP。
 2. 授权模型列表和供应商凭据读取，刷新模型目录。默认不备份 Key；仅勾选你拥有且允许迁移的普通 API Key，不迁移 OAuth/session/token。
 3. 创建并初始化私有数据仓库。创建仅授权该仓库的 fine-grained PAT：Contents Read and write，Metadata Read。
 4. 输入仓库、PAT 和至少16字符的强同步密码，拉取比较后确认上传。另一台电脑使用相同密码拉取，按界面提示手动恢复。
@@ -36,3 +36,17 @@ Node >=20，无需安装依赖，执行 `npm test`。使用虚构凭据、模拟
 ### 0.1.3 安装修复
 
 应用图标 `icon: assets/icon.png` 与卡片封面 `face.image: face.svg` 是两个独立的资源声明。安装包包含两者；测试校验 PNG 文件头、尺寸、卡片封面与入口文件。尚未使用真实宿主 SDK 安装校验器。
+
+
+## 0.1.4 — 对齐已运行的 GithubActionsManager
+
+- `realization: page` / `siteNavEntry: true` / `pageIcon`，改为左侧入口与整页管理。
+- 前端使用官方 SDK 的 `hana.ready()`、`hana.api.fetch('health'/'rpc')`，不再手写鉴权。后端保留审计报告中已声明的原生 App context 模型与凭据查询，新增无权限依赖的健康检查及分项自检。
+- 自检区分模型权限、总线、接口不可用等问题；仅返回安全错误分类，不回显原始宿主异常。模型凭据读取仍需用户明确授权，绝不绕过权限。
+- 当前版本仍不自动写回模型配置。
+
+### Windows 本地生成安装包（必须先解压源码/打包工具）
+
+双击 `Build-Install.cmd`，自动从本机 1.6.60-beta 服务端 SDK tarball 提取官方 SDK；找不到时使用已安装的 GithubActionsManager 的 SDK。生成 `HanakoSync-v0.1.4-install.zip` 后，使用 HanaAgent 的本地安装导入该文件。无需 npm install，不读取或改动本机模型、配置和凭据，不联网。也可通过 `Build-Install.ps1 -SdkDir <官方SDK dist目录>` 指定 SDK。
+
+源码仓库不包含官方 SDK 运行文件；不能把 GitHub 源码 ZIP 直接当成安装包。真实宿主启动及 SDK 封装仍需实机验证。
