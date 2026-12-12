@@ -8,12 +8,15 @@
   - APPS.md from the matching authorized SDK distribution.
 - OH-Plugins / PLUGIN_SDK.md describe the frozen v1 compatibility line; do not use them as a v2 API contract.
 - Use official SDK entrypoints, declared capabilities and network APIs. Do not patch host code, bypass isolation, read protected configuration or host tokens, or substitute a guessed SDK or custom authentication protocol.
-- Reference: GithubActionsManager commit aa31b95c0cd41e7e44d4ceff0b596a93002095b3, user-confirmed working install and successful CI. HanakoSync needs its own host acceptance.
+- HanakoSync is an independent extension. Validate its own runtime, tests and installation; do not rely on other extensions being installed.
+
+## Documentation
+- Keep README focused on project features, installation, usage, build, security and current limitations. Do not include development conversations, comparisons to unrelated projects or historical debugging notes. Keep factual third-party provenance and license records separate.
 
 ## Build and release
 - Never discover or extract SDK files from an installed HanaAgent, user data directory or another installed app during builds.
 - Only use a fixed official SDK artifact with verified source, version, checksum and redistribution terms. Record official packer provenance as well. No SDK binaries or guessed checksums in source until verified.
-- For local-install previews use the verified reference portable ZIP layout with the fixed vendored SDK. Official market releases must use official extension-pack and matching entry JSON; never label ordinary ZIPs or handcrafted metadata as official market artifacts.
+- For local-install previews use the portable ZIP layout with the fixed vendored SDK. Official market releases must use official extension-pack and matching entry JSON; never label ordinary ZIPs or handcrafted metadata as official market artifacts.
 - Follow the official market self-check: package paths, nonempty assets, runtime import closure, minimal permissions/hosts, secret hygiene, external behavior disclosure, and third-party licenses.
 - Separate mocked/unit tests, static checks, official packer validation and real host smoke tests. Never claim installation success based on unit tests alone.
 - Work on a separate branch until user acceptance. No automatic stable release, market PR, or merge to main.
