@@ -1,0 +1,5 @@
+node_modules/
+*.enc
+.env
+.env.*
+*.log
