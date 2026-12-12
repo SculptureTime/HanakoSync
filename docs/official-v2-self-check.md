@@ -1,4 +1,4 @@
-# v0.1.5 官方规范自检
+# v0.1.6 官方规范自检
 
 依据 Hana Global Market 官方 CONTRIBUTING / market-self-check（5c3a1875c50b6868e30f026c639315c644e20fa6）。参考 GithubActionsManager aa31b95c0cd41e7e44d4ceff0b596a93002095b3，其 CI 成功并由用户确认安装可用。
 
@@ -17,3 +17,7 @@
 
 ## README 及 PR 披露
 权限、外部服务、PAT、密文 Git 历史、手动恢复限制、SDK 许可和验收范围已记录。正式市场发布前重新核验并完成官方校验。
+
+## 实机反馈与 0.1.6 调整
+
+0.1.5 已确认安装成功，RPC、Node v26.13.1、SDK 和权限查询正常。模型读取被宿主拒绝，尽管权限列表 app/models.read 与 app/provider.credentials.read 均为 always。0.1.6 改为官方 model:list 目录入口并返回结构化错误元数据，无拒绝后的备用路径，真实模型读取仍待验收。外层 Actions Artifact 不可直接安装，需解压后选择内层 install.zip。

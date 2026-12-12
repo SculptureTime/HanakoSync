@@ -1,5 +1,5 @@
 import {defineApp} from './vendor/hana-sdk/dist/app-contract/server-client.js';
-import {collect,seal,openSnapshot,summary,diff,SyncError,listModels,hostFailure} from './lib/core.js';
+import {collect,seal,openSnapshot,summary,diff,SyncError,listModels,hostFailure,errorMetadata} from './lib/core.js';
 import {client} from './lib/github.js';
 export const name='hanako-sync';
 export async function apply(ctx){
@@ -8,11 +8,16 @@ let busy=false;
 return await ctx.routes.register(app=>{
 const handlers=new Map();
 const route=(path,handler)=>handlers.set(path,handler);
-app.get('/health',c=>c.json({ok:true,app:'hanako-sync',version:'0.1.5'}));
+app.get('/health',c=>c.json({ok:true,app:'hanako-sync',version:'0.1.6'}));
 route('diagnostics',async()=>{
-  const diagnostics={node:process.version,networkAvailable:typeof ctx.network?.fetch==='function',modelsAvailable:typeof ctx.models?.list==='function',busAvailable:typeof ctx.bus?.request==='function',checks:{}};
-  try{const r=await listModels(ctx);if(!Array.isArray(r?.models))throw new SyncError('模型返回格式不是 models 数组');diagnostics.modelCount=r.models.length;diagnostics.modelFields=[...new Set(r.models.flatMap(m=>Object.keys(m||{})))].sort();diagnostics.checks.models={ok:true};}catch(e){diagnostics.checks.models={ok:false,error:e instanceof SyncError?e.message:hostFailure(e,'app/models.read')};}
+  const diagnostics={node:process.version,networkAvailable:typeof ctx.network?.fetch==='function',modelsAvailable:typeof ctx.models?.listAvailable==='function'||typeof ctx.models?.list==='function',modelQuery:typeof ctx.models?.listAvailable==='function'?'models.listAvailable / model:list':'models.list',busAvailable:typeof ctx.bus?.request==='function',checks:{}};
+  try{const r=await listModels(ctx);if(!Array.isArray(r?.models))throw new SyncError('模型返回格式不是 models 数组');diagnostics.modelCount=r.models.length;diagnostics.modelFields=[...new Set(r.models.flatMap(m=>Object.keys(m||{})))].sort();diagnostics.checks.models={ok:true};}catch(e){diagnostics.checks.models={ok:false,error:e instanceof SyncError?e.message:hostFailure(e,'app/models.read'),metadata:errorMetadata(e.cause??e)};}
   try{const r=await ctx.bus.request('app:capabilities',{});diagnostics.capabilities=Array.isArray(r?.capabilities)?r.capabilities.filter(x=>x&&typeof x.capability==='string').map(({capability,status,enforcement})=>({capability,status,enforcement})):[];diagnostics.checks.capabilities={ok:true,recognized:Array.isArray(r?.capabilities)};}catch(e){diagnostics.checks.capabilities={ok:false,error:hostFailure(e)};}
+  const grant=diagnostics.capabilities?.find(x=>x.capability==='app/models.read');
+  if(grant?.status==='always'){
+    diagnostics.modelReadGrant=grant.status;
+    if(diagnostics.checks.models.metadata?.code==='APP_CAPABILITY_DENIED')diagnostics.permissionMismatch=true;
+  }
   return {diagnostics};
 });
 route('list',async()=>({snapshot:summary(await collect(ctx,[],{allowEmpty:true}))}));
