@@ -30,3 +30,5 @@ test('v2 manifest has real app icon, card face asset, UI entry, and matching pac
 });
 
 test('UI uses reference SDK bridge and module entry',()=>{assert(read('ui/sync.html').includes('type="module"'));assert(read('ui/sync.js').includes("from './assets/sdk.js'"));assert(!read('ui/sync.js').includes('X-Hana-App-Surface-Session'));});
+
+test('confirmation and transient toast use in-page UI, not native confirm or inline status',()=>{const html=read('ui/sync.html'),js=read('ui/sync.js');assert(html.includes('id="toast-stack"'));assert(html.includes('id="confirm-backdrop"'));assert(!html.includes('id="status"'));assert(!/\b(?:window\.)?confirm\s*\(/.test(js));assert.equal((js.match(/await feedback\.ask\(/g)||[]).length,2);assert(read('scripts/build.mjs').includes("'ui/feedback.js'"));});

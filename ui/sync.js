@@ -1,10 +1,103 @@
 import {hana} from './assets/sdk.js';
 import {createBridge} from './bridge.js';
+import {createFeedback} from './feedback.js';
 const bridge=createBridge(hana);
-const $=id=>document.getElementById(id);let remote=null,loaded=false,busy=false,timer;const status=m=>{$('status').textContent=m};function hide(){clearTimeout(timer);$('secret').textContent='';}function invalidate(){remote=null;$('push').disabled=true;hide();}function clear(){invalidate();$('token').value='';$('password').value='';$('envelope').value='';$('restore').replaceChildren();$('reveal').disabled=true;$('diff').textContent='';}for(const id of ['repo','token','password'])$(id).addEventListener('input',invalidate);$('envelope').addEventListener('input',()=>{hide();$('restore').replaceChildren();$('reveal').disabled=true;});async function req(path,b={}){await ready;return bridge.invoke(path,b);}function inputs(){return {repo:$('repo').value.trim(),token:$('token').value,password:$('password').value};}function keys(){return [...$('providers').querySelectorAll('input:checked')].map(x=>x.value);}function show(s,d=[]){hide();$('diff').textContent='快照：'+s.createdAt+'\n'+s.providers.map(p=>p.id+' · '+p.models.length+' 个模型 · '+(p.hasKey?'有加密 Key':'无 Key')).join('\n')+'\n\n'+d.map(x=>x.id+'：'+x.state+'\n  本地 '+x.localModels.join(', ')+'\n  远端 '+x.remoteModels.join(', ')).join('\n');$('restore').replaceChildren(...s.providers.filter(p=>p.hasKey).map(p=>new Option(p.id,p.id)));$('reveal').disabled=!$('restore').options.length;}function bind(id,f){$(id).onclick=async()=>{if(busy)return;busy=true;const fields=[...document.querySelectorAll('input,textarea,select')];const old=fields.map(x=>x.disabled);fields.forEach(x=>x.disabled=true);status('处理中…');try{await f();}catch(e){status(e.message||'操作失败');}finally{fields.forEach((x,i)=>x.disabled=old[i]);busy=false;}};}bind('list',async()=>{const r=await req('list');$('providers').replaceChildren(...r.snapshot.providers.map(p=>{const l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.value=p.id;l.append(i,document.createTextNode(' '+p.id+'（'+p.models.length+' 个模型）'));return l;}));loaded=true;status('已读取模型目录');});bind('export',async()=>{if(!loaded)throw Error('请先刷新模型目录');const r=await req('export',{password:inputs().password,includeKeys:keys()});$('envelope').value=r.envelope;show(r.snapshot);status('加密快照已生成，可以复制密文保存');});bind('inspect',async()=>{const r=await req('inspect',{envelope:$('envelope').value,password:inputs().password});show(r.snapshot,r.diff);status('密文验证成功');});bind('pull',async()=>{invalidate();const r=await req('pull',inputs());remote=r.sha;if(r.exists){$('envelope').value=r.envelope;show(r.snapshot,r.diff);}else{$('envelope').value='';$('restore').replaceChildren();$('reveal').disabled=true;$('diff').textContent='远端没有快照';}$('push').disabled=false;status(r.exists?'已拉取，请检查差异后再上传':'仓库无快照，可以首次上传');});bind('push',async()=>{if(!loaded)throw Error('先刷新模型目录');if(!confirm('确认用当前模型目录替换远端快照？旧快照保留在 Git 历史中。')){status('已取消');return;}const expectedSha=remote;invalidate();const r=await req('push',{...inputs(),expectedSha,includeKeys:keys()});status('上传成功，请重新拉取确认');});bind('reveal',async()=>{hide();if(!confirm('只在当前卡片短暂显示此供应商 Key，确认？')){status('已取消');return;}const r=await req('reveal',{envelope:$('envelope').value,password:inputs().password,id:$('restore').value,confirm:true});$('secret').textContent='Base URL: '+r.credential.baseUrl+'\nAPI: '+r.credential.api+'\nKey: '+r.credential.apiKey;timer=setTimeout(hide,30000);status('请手动恢复，30秒后自动隐藏');});$('hide').onclick=hide;$('clear').onclick=()=>{if(busy)return;clear();status('已清空');};window.addEventListener('pagehide',clear);document.addEventListener('visibilitychange',()=>{if(document.hidden)hide();});
-
-bind('diagnostics',async()=>{const r=await req('diagnostics');$('diagnostic-result').textContent=JSON.stringify(r.diagnostics,null,2);status(Object.values(r.diagnostics.checks).some(x=>!x.ok)?'自检完成：部分宿主接口失败，请查看具体检查项':'自检完成：未读取凭据、未联网');});
-
+const $=id=>document.getElementById(id);
+const feedback=createFeedback(document);
+let remote=null,pulled=false,loaded=false,busy=false,timer,visibilityEpoch=0;
+const toast=(m,t='info')=>feedback.toast(m,t);
+function hide(){clearTimeout(timer);$('secret').textContent='';}
+function updateButtons(){
+  $('push').disabled=busy||!pulled||!loaded;
+  $('reveal').disabled=busy||!$('restore').options.length;
+}
+function invalidate(){remote=null;pulled=false;hide();updateButtons();}
+function clear(){
+  visibilityEpoch++;invalidate();
+  $('token').value='';$('password').value='';$('envelope').value='';
+  $('restore').replaceChildren();$('diff').textContent='';updateButtons();
+}
+for(const id of ['repo','token','password'])$(id).addEventListener('input',invalidate);
+$('envelope').addEventListener('input',()=>{hide();$('restore').replaceChildren();updateButtons();});
+async function req(path,b={}){await ready;return bridge.invoke(path,b);}
+function inputs(){return {repo:$('repo').value.trim(),token:$('token').value,password:$('password').value};}
+function keys(){return [...$('providers').querySelectorAll('input:checked')].map(x=>x.value);}
+function show(s,d=[]){
+  hide();
+  $('diff').textContent='快照：'+s.createdAt+'\n'+s.providers.map(p=>p.id+' · '+p.models.length+' 个模型 · '+(p.hasKey?'有加密 Key':'无 Key')).join('\n')+'\n\n'+d.map(x=>x.id+'：'+x.state+'\n  本地 '+x.localModels.join(', ')+'\n  远端 '+x.remoteModels.join(', ')).join('\n');
+  $('restore').replaceChildren(...s.providers.filter(p=>p.hasKey).map(p=>new Option(p.id,p.id)));updateButtons();
+}
+function bind(id,f){
+  $(id).onclick=async()=>{
+    if(busy)return;
+    busy=true;
+    const fields=[...document.querySelectorAll('input,textarea,select,main button')].filter(x=>x.id!=='hide');
+    const old=fields.map(x=>x.disabled);
+    fields.forEach(x=>x.disabled=true);
+    $(id).setAttribute('aria-busy','true');
+    try{await f();}
+    catch(e){toast(e.message||'操作失败','danger');}
+    finally{fields.forEach((x,i)=>x.disabled=old[i]);busy=false;$(id).removeAttribute('aria-busy');updateButtons();}
+  };
+}
+bind('list',async()=>{
+  const selected=new Set(keys());const r=await req('list');
+  $('providers').replaceChildren(...r.snapshot.providers.map(p=>{
+    const l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.value=p.id;
+    i.checked=selected.has(p.id);l.append(i,document.createTextNode(' '+p.id+'（'+p.models.length+' 个模型）'));return l;
+  }));
+  loaded=true;toast('已读取模型目录','success');
+});
+bind('export',async()=>{
+  if(!loaded)throw Error('请先刷新模型目录');
+  const epoch=visibilityEpoch;
+  const r=await req('export',{password:inputs().password,includeKeys:keys()});
+  if(epoch!==visibilityEpoch)return;
+  $('envelope').value=r.envelope;show(r.snapshot);toast('加密快照已生成，可以复制密文保存','success');
+});
+bind('inspect',async()=>{
+  const epoch=visibilityEpoch;
+  const r=await req('inspect',{envelope:$('envelope').value,password:inputs().password});
+  if(epoch!==visibilityEpoch)return;
+  show(r.snapshot,r.diff);toast('密文验证成功','success');
+});
+bind('pull',async()=>{
+  invalidate();const epoch=visibilityEpoch;const r=await req('pull',inputs());
+  if(epoch!==visibilityEpoch)return;
+  remote=r.sha;pulled=true;
+  if(r.exists){$('envelope').value=r.envelope;show(r.snapshot,r.diff);}
+  // Empty repository is a valid first-pull state. Preserve local encrypted backup and restore selection.
+  toast(r.exists?'已拉取，请检查差异后再上传':'仓库无快照，可以首次上传','success');
+});
+bind('push',async()=>{
+  if(!loaded)throw Error('先刷新模型目录');
+  if(!pulled)throw Error('请先拉取并比较');
+  const approved=await feedback.ask({title:remote===null?'首次上传加密快照':'更新远端加密快照',message:remote===null?'将当前模型目录和选中的 API Key 加密后上传到指定私有仓库。':'确认用当前模型目录替换远端快照？旧快照保留在 Git 历史中。',acceptLabel:'确认上传'});
+  if(!approved){toast('已取消上传');return;}
+  const expectedSha=remote;const payload={...inputs(),expectedSha,includeKeys:keys()};
+  invalidate();toast('正在上传加密快照…');
+  await req('push',payload);toast('上传成功，请重新拉取确认','success');
+});
+bind('reveal',async()=>{
+  hide();const epoch=visibilityEpoch;
+  const approved=await feedback.ask({title:'显示所选 API Key',message:'只在当前页面显示此供应商的凭据，30 秒后自动隐藏。请勿截图或分享明文。',acceptLabel:'确认显示'});
+  if(!approved){toast('已取消显示');return;}
+  if(epoch!==visibilityEpoch||document.hidden)return;
+  const r=await req('reveal',{envelope:$('envelope').value,password:inputs().password,id:$('restore').value,confirm:true});
+  if(epoch!==visibilityEpoch||document.hidden)return;
+  $('secret').textContent='Base URL: '+r.credential.baseUrl+'\nAPI: '+r.credential.api+'\nKey: '+r.credential.apiKey;
+  timer=setTimeout(hide,30000);toast('请手动恢复，30 秒后自动隐藏','success');
+});
+$('hide').onclick=()=>{visibilityEpoch++;feedback.cancelConfirmation();hide();};
+$('clear').onclick=()=>{if(busy)return;clear();toast('已清空','success');};
+window.addEventListener('pagehide',()=>{feedback.clear();clear();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){visibilityEpoch++;feedback.cancelConfirmation();hide();}});
+bind('diagnostics',async()=>{
+  const r=await req('diagnostics');$('diagnostic-result').textContent=JSON.stringify(r.diagnostics,null,2);
+  const failed=Object.values(r.diagnostics.checks).some(x=>!x.ok);
+  toast(failed?'自检完成：部分宿主接口失败，请查看具体检查项':'自检完成：未读取凭据、未联网',failed?'danger':'success');
+});
 const ready=Promise.resolve().then(()=>hana.ready());
-ready.then(()=>bridge.health()).then(r=>{ $('host-status').textContent='宿主路由已连接 · '+r.version; }).catch(()=>{ $('host-status').textContent='宿主路由连接失败，请检查扩展是否启用'; });
+ready.then(()=>bridge.health()).then(r=>toast('宿主已连接 · '+r.version,'success')).catch(()=>toast('宿主路由连接失败，请检查扩展是否启用','danger'));
 try{const theme=()=>{const t=hana.theme.getSnapshot();document.documentElement.style.colorScheme=t?.appearance==='dark'?'dark':'light';};theme();hana.theme.subscribe(theme);}catch{}
+updateButtons();

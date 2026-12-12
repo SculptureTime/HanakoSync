@@ -8,7 +8,7 @@ let busy=false;
 return await ctx.routes.register(app=>{
 const handlers=new Map();
 const route=(path,handler)=>handlers.set(path,handler);
-app.get('/health',c=>c.json({ok:true,app:'hanako-sync',version:'0.1.6'}));
+app.get('/health',c=>c.json({ok:true,app:'hanako-sync',version:'0.1.7'}));
 route('diagnostics',async()=>{
   const diagnostics={node:process.version,networkAvailable:typeof ctx.network?.fetch==='function',modelsAvailable:typeof ctx.models?.listAvailable==='function'||typeof ctx.models?.list==='function',modelQuery:typeof ctx.models?.listAvailable==='function'?'models.listAvailable / model:list':'models.list',busAvailable:typeof ctx.bus?.request==='function',checks:{}};
   try{const r=await listModels(ctx);if(!Array.isArray(r?.models))throw new SyncError('模型返回格式不是 models 数组');diagnostics.modelCount=r.models.length;diagnostics.modelFields=[...new Set(r.models.flatMap(m=>Object.keys(m||{})))].sort();diagnostics.checks.models={ok:true};}catch(e){diagnostics.checks.models={ok:false,error:e instanceof SyncError?e.message:hostFailure(e,'app/models.read'),metadata:errorMetadata(e.cause??e)};}
