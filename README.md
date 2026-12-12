@@ -2,7 +2,7 @@
 
 OpenHanako v2 App：模型目录及明确选中的供应商 API Key 的端到端加密备份、GitHub 私有仓库同步和手动恢复。
 
-> v0.1.2 开发预览，尚未在实际 Hanako 宿主验证。不是完整自动同步：宿主配置写入 API 尚未确认，不支持助手、全局设置、扩展、Skills 或聊天记录同步。
+> v0.1.3 开发预览，尚未在实际 Hanako 宿主验证。不是完整自动同步：宿主配置写入 API 尚未确认，不支持助手、全局设置、扩展、Skills 或聊天记录同步。
 
 ## 安装与使用
 1. 下载源码 ZIP，解压至 hanako-sync 目录，manifest.json 位于根目录。通过 Hanako 新版 App 安装入口选择目录或 ZIP（依宿主版本）。
@@ -32,3 +32,7 @@ Node >=20，无需安装依赖，执行 `npm test`。使用虚构凭据、模拟
 ### 安装包修复 (0.1.2)
 
 补充 `contributes.cards[0].face.image` 与 `ui/face.svg`；ZIP 必须包含这些文件，manifest 位于 ZIP 根目录。请使用打包好的安装 ZIP，不必 npm install。新增安装资源静态校验测试；真实宿主加载仍需验证。
+
+### 0.1.3 安装修复
+
+应用图标 `icon: assets/icon.png` 与卡片封面 `face.image: face.svg` 是两个独立的资源声明。安装包包含两者；测试校验 PNG 文件头、尺寸、卡片封面与入口文件。尚未使用真实宿主 SDK 安装校验器。
