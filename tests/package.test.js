@@ -10,11 +10,9 @@ test('v2 manifest has real app icon, card face asset, UI entry, and matching pac
   assert.equal(m.manifestVersion,2);
   assert.equal(m.version,JSON.parse(read('package.json')).version);
   assert(statSync(resolve(root,m.entry)).isFile());
-  assert.equal(m.icon,'assets/icon.png');
-  const icon=readFileSync(resolve(root,m.icon));
-  assert(icon.length>33);
-  assert.equal(icon.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
-  assert(icon.readUInt32BE(16)>0 && icon.readUInt32BE(20)>0);
+  assert.equal(m.icon,'assets/icon.svg');
+  assert.match(read(m.icon),/<svg[\s>]/);
+  assert(statSync(resolve(root,m.icon)).size>0);
   for(const card of m.contributes.cards){
     assert.equal(card.realization,'page');
     assert.equal(card.siteNavEntry,true);
