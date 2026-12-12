@@ -1,0 +1,23 @@
+{
+  "targetHost": "1.6.60-beta",
+  "sdk": {
+    "name": "@hana/app-sdk",
+    "version": "1.6.60-beta",
+    "status": "unverified",
+    "source": null,
+    "sha256": null,
+    "redistributionEvidence": null
+  },
+  "packer": {
+    "name": "extension-pack",
+    "status": "unverified",
+    "source": null,
+    "version": null,
+    "integrityEvidence": null
+  },
+  "marketChecklist": {
+    "repository": "liliMozi/hana-marketplace",
+    "commit": "5c3a1875c50b6868e30f026c639315c644e20fa6"
+  },
+  "releaseStatus": "blocked"
+}

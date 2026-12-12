@@ -1,5 +1,5 @@
 @echo off
 cd /d "%~dp0"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Build-Install.ps1"
-if errorlevel 1 echo Build failed. See the error above.
-pause
+echo Legacy local SDK extraction is disabled. See docs/official-v2-self-check.md.
+node scripts/check-release.mjs
+exit /b 1

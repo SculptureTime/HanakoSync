@@ -5,14 +5,14 @@ OpenHanako v2 App：模型目录及明确选中的供应商 API Key 的端到端
 > v0.1.4 开发预览，尚未在实际 Hanako 宿主验证。不是完整自动同步：宿主配置写入 API 尚未确认，不支持助手、全局设置、扩展、Skills 或聊天记录同步。
 
 ## 安装与使用
-1. 下载源码 ZIP 并解压，双击 Build-Install.cmd，使用生成的安装 ZIP。
+1. 当前开发分支尚未提供通过官方打包及实机验收的安装包；不要将源码 ZIP 当作安装包。
 2. 授权模型列表和供应商凭据读取，刷新模型目录。默认不备份 Key；仅勾选你拥有且允许迁移的普通 API Key，不迁移 OAuth/session/token。
 3. 创建并初始化私有数据仓库。创建仅授权该仓库的 fine-grained PAT：Contents Read and write，Metadata Read。
 4. 输入仓库、PAT 和至少16字符的强同步密码，拉取比较后确认上传。另一台电脑使用相同密码拉取，按界面提示手动恢复。
 5. 也可生成加密快照并离线复制密文。
 
 ## 安全设计
-- AES-256-GCM，scrypt N=65536,r=8,p=1，随机 salt 与 nonce；不依赖第三方运行库。
+- AES-256-GCM，scrypt N=65536,r=8,p=1，随机 salt 与 nonce；加密核心不依赖第三方运行库。
 - 仅连接 api.github.com，拒绝重定向和公开仓库。PAT 与同步密码不保存；模型 Key 默认不读取。
 - GitHub 仅保存密文，使用内容 SHA 防止覆盖并拒绝意外删除远端已有 Key。当前是整份快照替换，不做双向合并。
 - 手动恢复时 Key 在卡片短暂显示，不要将明文复制到仓库、日志或聊天。历史密文仍保留；密码泄露时应轮换模型 Key。
@@ -45,8 +45,8 @@ Node >=20，无需安装依赖，执行 `npm test`。使用虚构凭据、模拟
 - 自检区分模型权限、总线、接口不可用等问题；仅返回安全错误分类，不回显原始宿主异常。模型凭据读取仍需用户明确授权，绝不绕过权限。
 - 当前版本仍不自动写回模型配置。
 
-### Windows 本地生成安装包（必须先解压源码/打包工具）
+## 官方 v2 开发规范与独立打包（开发中）
 
-双击 `Build-Install.cmd`，自动从本机 1.6.60-beta 服务端 SDK tarball 提取官方 SDK；找不到时使用已安装的 GithubActionsManager 的 SDK。生成 `HanakoSync-v0.1.4-install.zip` 后，使用 HanaAgent 的本地安装导入该文件。无需 npm install，不读取或改动本机模型、配置和凭据，不联网。也可通过 `Build-Install.ps1 -SdkDir <官方SDK dist目录>` 指定 SDK。
+参见 [AGENTS.md](AGENTS.md) 和 [官方规范自检](docs/official-v2-self-check.md)。SDK / packer 来源和完整性证据记录在 release-toolchain.json。禁止扫描本机 HanaAgent、用户数据目录或已安装扩展获取 SDK；旧 Build-Install 脚本已停用。
 
-源码仓库不包含官方 SDK 运行文件；不能把 GitHub 源码 ZIP 直接当成安装包。真实宿主启动及 SDK 封装仍需实机验证。
+运行 npm test 可执行本地模拟测试。运行 npm run check:release 可查看发布阻塞原因；当前明确返回失败，不生成安装包。待 GithubActionsManager 独立构建与实机验收通过，并确认官方 SDK / packer 的获取、许可及版本后，再接入正式构建。此分支不发布 Release，不合并 main。
