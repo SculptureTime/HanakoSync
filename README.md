@@ -1,0 +1,24 @@
+# HanakoSync
+
+OpenHanako v2 App：模型目录及明确选中的供应商 API Key 的端到端加密备份、GitHub 私有仓库同步和手动恢复。
+
+> v0.1.0 开发预览，尚未在实际 Hanako 宿主验证。不是完整自动同步：宿主配置写入 API 尚未确认，不支持助手、全局设置、扩展、Skills 或聊天记录同步。
+
+## 安装与使用
+1. 下载源码 ZIP，解压至 hanako-sync 目录，manifest.json 位于根目录。通过 Hanako 新版 App 安装入口选择目录或 ZIP（依宿主版本）。
+2. 授权模型列表和供应商凭据读取，刷新模型目录。默认不备份 Key；仅勾选你拥有且允许迁移的普通 API Key，不迁移 OAuth/session/token。
+3. 创建并初始化私有数据仓库。创建仅授权该仓库的 fine-grained PAT：Contents Read and write，Metadata Read。
+4. 输入仓库、PAT 和至少16字符的强同步密码，拉取比较后确认上传。另一台电脑使用相同密码拉取，按界面提示手动恢复。
+5. 也可生成加密快照并离线复制密文。
+
+## 安全设计
+- AES-256-GCM，scrypt N=65536,r=8,p=1，随机 salt 与 nonce；不依赖第三方运行库。
+- 仅连接 api.github.com，拒绝重定向和公开仓库。PAT 与同步密码不保存；模型 Key 默认不读取。
+- GitHub 仅保存密文，使用内容 SHA 防止覆盖并拒绝意外删除远端已有 Key。当前是整份快照替换，不做双向合并。
+- 手动恢复时 Key 在卡片短暂显示，不要将明文复制到仓库、日志或聊天。历史密文仍保留；密码泄露时应轮换模型 Key。
+- 不直接读写宿主目录，不开放模型工具，不调用模型，不运行子进程。
+
+## 测试
+Node >=20，无需安装依赖，执行 `npm test`。使用虚构凭据、模拟 GitHub 和宿主，真实宿主及网络仍需验证。
+
+参考：[OpenHanako v2 App 实例](https://github.com/openhanako-labs/openhanako-bilibili-intake)。
