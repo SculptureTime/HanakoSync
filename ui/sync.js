@@ -6,7 +6,7 @@ const $=id=>document.getElementById(id);
 const feedback=createFeedback(document);
 let remote=null,pulled=false,loaded=false,busy=false,timer,visibilityEpoch=0,connectionEdited=false,unloading=false;
 const toast=(m,t='info')=>feedback.toast(m,t);
-function maskPassword(){ $('password').type='password';$('toggle-password').setAttribute('aria-pressed','false');$('toggle-password').setAttribute('aria-label','显示同步密码');$('toggle-password').title='显示同步密码';$('eye-slash').hidden=true; }
+function maskPassword(){ $('password').type='password';$('toggle-password').setAttribute('aria-pressed','false');$('toggle-password').setAttribute('aria-label','显示同步密码');$('toggle-password').title='显示同步密码';$('eye-slash').setAttribute('hidden',''); }
 function hide(){clearTimeout(timer);$('secret').textContent='';}
 function updateButtons(){
   $('push').disabled=busy||!pulled||!loaded;
@@ -36,7 +36,7 @@ function bind(id,f){
     const old=fields.map(x=>x.disabled);
     fields.forEach(x=>x.disabled=true);
     $(id).setAttribute('aria-busy','true');
-    try{await f();}
+    try{await bootstrap;if(!unloading)await f();}
     catch(e){toast(e.message||'操作失败','danger');}
     finally{fields.forEach((x,i)=>x.disabled=old[i]);busy=false;$(id).removeAttribute('aria-busy');updateButtons();}
   };
@@ -100,7 +100,7 @@ $('toggle-password').onclick=()=>{
   if(busy)return;
   const shown=$('password').type==='password';
   if(!shown){maskPassword();return;}
-  $('password').type='text';$('toggle-password').setAttribute('aria-pressed','true');$('toggle-password').setAttribute('aria-label','隐藏同步密码');$('toggle-password').title='隐藏同步密码';$('eye-slash').hidden=false;
+  $('password').type='text';$('toggle-password').setAttribute('aria-pressed','true');$('toggle-password').setAttribute('aria-label','隐藏同步密码');$('toggle-password').title='隐藏同步密码';$('eye-slash').removeAttribute('hidden');
 };
 window.addEventListener('pagehide',()=>{unloading=true;feedback.clear();clear();});
 document.addEventListener('visibilitychange',()=>{if(document.hidden){visibilityEpoch++;feedback.cancelConfirmation();hide();maskPassword();}});
