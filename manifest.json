@@ -1,1 +1,40 @@
-{"manifestVersion":2,"id":"hanako-sync","name":"HanakoSync","version":"0.1.1","description":"模型配置加密备份、GitHub 私有仓库同步与手动恢复","minAppVersion":"1.6.60-beta","entry":"index.js","capabilities":["app/models.read","app/provider.credentials.read"],"network":{"allowedHosts":["api.github.com"],"methods":["GET","PUT"],"allowLocalhost":false,"defaultTimeoutMs":15000,"maxResponseBytes":5242880},"contributes":{"cards":[{"id":"sync","title":"HanakoSync","description":"端到端加密配置备份","route":"/sync.html","cardForm":"flush","titlebar":"solid"}]}}
+{
+  "manifestVersion": 2,
+  "id": "hanako-sync",
+  "name": "HanakoSync",
+  "version": "0.1.2",
+  "description": "模型配置加密备份、GitHub 私有仓库同步与手动恢复",
+  "minAppVersion": "1.6.60-beta",
+  "entry": "index.js",
+  "capabilities": [
+    "app/models.read",
+    "app/provider.credentials.read"
+  ],
+  "network": {
+    "allowedHosts": [
+      "api.github.com"
+    ],
+    "methods": [
+      "GET",
+      "PUT"
+    ],
+    "allowLocalhost": false,
+    "defaultTimeoutMs": 15000,
+    "maxResponseBytes": 5242880
+  },
+  "contributes": {
+    "cards": [
+      {
+        "id": "sync",
+        "title": "HanakoSync",
+        "description": "端到端加密配置备份",
+        "route": "/sync.html",
+        "cardForm": "flush",
+        "titlebar": "solid",
+        "face": {
+          "image": "face.svg"
+        }
+      }
+    ]
+  }
+}
