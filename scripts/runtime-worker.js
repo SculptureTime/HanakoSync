@@ -1,6 +1,6 @@
 import {createCipheriv,createDecipheriv,createHash,createHmac,randomBytes} from 'node:crypto';
 import {lstat,mkdir,readdir,readFile,rename,rm,stat,writeFile} from 'node:fs/promises';
-import {dirname,join,relative,resolve} from 'node:path';
+import {basename,dirname,isAbsolute,join,relative,resolve} from 'node:path';
 import {
   TX_STATES,
   createEncryptedBackupStore,
@@ -809,24 +809,50 @@ async function handleApply(req) {
 }
 
 // P0 隔离目录最小化探测：真实宿主目录缺失/非法时如实标记 host-home-readonly-inspect 为 ok:false
-async function handleProbe(req) {
+async function handleProbe(req, appDataDir) {
   if (typeof req.simulateDelayMs === 'number' && req.simulateDelayMs > 0) {
     await new Promise((resolveTimer) => setTimeout(resolveTimer, Math.min(req.simulateDelayMs, 30000)));
   }
   if (typeof req.simulateExitCode === 'number' && req.simulateExitCode !== 0) {
     process.exit(req.simulateExitCode);
   }
-  const probeRoot = resolve(String(req.probeDir || ''));
-  if (!probeRoot) {
-    throw new Error('缺少隔离探测目录 probeDir');
+  const probeError = (code, message) => Object.assign(new Error(message), {code});
+  if (typeof req.probeDir !== 'string' || !isAbsolute(req.probeDir)) {
+    throw probeError('PROBE_DIRECTORY_INVALID', '缺少有效的绝对探测目录');
   }
+  const probeRoot = resolve(req.probeDir);
   const rawHostHome = typeof req.hostHome === 'string' && req.hostHome.trim() ? resolve(req.hostHome.trim()) : '';
-  if (rawHostHome) {
-    const normalizedHome = rawHostHome.toLowerCase();
-    const normalizedProbe = probeRoot.toLowerCase();
-    if (normalizedProbe === normalizedHome || normalizedProbe.startsWith(normalizedHome + '\\') || normalizedProbe.startsWith(normalizedHome + '/')) {
-      throw new Error('P0 探测目录不得位于真实宿主数据目录内');
+  const normalize = (p) => process.platform === 'win32' ? p.toLowerCase() : p;
+  const same = (a, b) => normalize(a) === normalize(b);
+  const contains = (root, child) => {
+    const rel = relative(normalize(root), normalize(child));
+    return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + (process.platform === 'win32' ? '\\' : '/')));
+  };
+  // appDataDir derives from the runner-owned IPC key path, not a UI-provided probe path.
+  // Permit only our exact private runtime-probe root, never a sibling app or host config.
+  const privateDefault = same(probeRoot, join(appDataDir, 'runtime-probe'));
+  const ownNestedDataDir = rawHostHome && same(appDataDir, join(rawHostHome, 'app-data', 'hanako-sync'));
+  if (rawHostHome && (contains(rawHostHome, probeRoot) || contains(probeRoot, rawHostHome))
+      && !(privateDefault && ownNestedDataDir)) {
+    throw probeError('PROBE_DIRECTORY_PROTECTED', 'P0 探测目录不得位于真实宿主数据目录内或覆盖其父目录');
+  }
+  if ((!rawHostHome || isRedirectedOrPrivateDir(probeRoot)) && !privateDefault) {
+    throw probeError('PROBE_DIRECTORY_PROTECTED', 'P0 探测目录不得位于其他扩展或未确认的宿主目录内');
+  }
+  // Fail closed on existing symbolic links/Junctions, including parent directories.
+  for (let current = probeRoot; ; current = dirname(current)) {
+    try {
+      const st = await lstat(current);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw probeError('PROBE_DIRECTORY_INVALID', 'P0 探测目录及其父目录必须是普通目录，不允许符号链接或 Junction');
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
     }
+    if (dirname(current) === current) break;
+  }
+  if (!privateDefault && (await pathExists(probeRoot)) && (await readdir(probeRoot)).length > 0) {
+    throw probeError('PROBE_DIRECTORY_NOT_EMPTY', 'P0 外部探测目录必须为空目录');
   }
 
   const runDir = join(probeRoot, 'run-' + Date.now() + '-' + randomBytes(4).toString('hex'));
@@ -927,7 +953,7 @@ async function main() {
     try {
       let result;
       if (req.action === 'probe') {
-        result = await handleProbe(req);
+        result = await handleProbe(req, dirname(resolve(keyPath)));
       } else if (req.action === 'collect') {
         result = await handleCollect(req);
       } else if (req.action === 'apply') {
@@ -938,7 +964,7 @@ async function main() {
       await atomicWriteBuffer(resEncPath, Buffer.from(encryptIpcEnvelope({ok: true, data: result}, masterKey, jobId), 'utf8'));
       process.exit(0);
     } catch (error) {
-      await atomicWriteBuffer(resEncPath, Buffer.from(encryptIpcEnvelope({ok: false, error: error?.message || String(error), txState: error?.txState || null}, masterKey, jobId), 'utf8'));
+      await atomicWriteBuffer(resEncPath, Buffer.from(encryptIpcEnvelope({ok: false, error: error?.message || String(error), errorCode: error?.code || null, txState: error?.txState || null}, masterKey, jobId), 'utf8'));
       process.exit(1);
     }
   } finally {

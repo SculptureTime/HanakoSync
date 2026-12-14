@@ -13,7 +13,7 @@ test('real SDK defineApp adapter awaits route receipt and calls diagnostics with
  const routes={};let ready=false;
  const ctx={dataDir:'/test-only',models:{list:async()=>({models:[{id:'m',provider:'test'}]})},bus:{request:async(verb)=>{if(verb==='model:list')return {models:[{id:'m',provider:'test'}]};assert.equal(verb,'app:capabilities');return {capabilities:[]};}},tools:{},hooks:{},storage:{global:{},agent:()=>({})},media:{},providers:{},routes:{register:f=>{f({get:(p,h)=>routes[p]=h,post:(p,h)=>routes[p]=h});return {ready:Promise.resolve().then(()=>{ready=true;})};}}};
  await app.apply(ctx);assert(ready);
- const h=await routes['/health']({json:x=>x});assert.equal(h.version,'0.2.1');
+ const h=await routes['/health']({json:x=>x});assert.equal(h.version,'0.2.2');
  const result=await routes['/rpc']({req:{json:async()=>({method:'diagnostics'})},json:x=>x});assert.equal(result.ok,true);assert.equal(result.diagnostics.modelCount,1);
 });
 test('real SDK rejects unsupported route registration receipt',async()=>{

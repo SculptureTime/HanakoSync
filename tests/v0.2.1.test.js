@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {apply} from '../index.js';
-import {collect,summary} from '../lib/core.js';
+import {collect,summary,hostFailure} from '../lib/core.js';
 import {applySnapshotToHost,createEncryptedBackupStore,createSyncJournal,TX_STATES} from '../lib/host-store.js';
 import {resolveRealHostHome,runRuntimeApply,runRuntimeProbe} from '../lib/runtime-runner.js';
 
@@ -100,6 +100,26 @@ test('v0.2.1-1: dataHome resolution ignores redirected .runtime-tmp homedir, der
     assert.equal(probeOk.dataHome.path, realHome);
     assert.equal(probeOk.dataHome.metadata.configuredProviderCount, 1);
     assert.equal(probeOk.dataHome.metadata.agentCount, 1);
+
+    // 真机安装目录嵌套结构：用户留空，默认探测目录位于自己的 app-data。
+    const defaultProbe = await runRuntimeProbe(ctx);
+    assert.equal(defaultProbe.ok, true);
+    assert.equal(defaultProbe.probeDir, join(dataDir, 'runtime-probe'));
+    assert.equal(defaultProbe.dataHome.path, realHome);
+    assert.equal(defaultProbe.passed, 6);
+    assert.deepEqual(await readdir(defaultProbe.probeDir), []);
+    for (const forbidden of [realHome, join(realHome, 'agents'), join(realHome, 'app-data', 'other-app', 'runtime-probe'), join(dataDir, 'another-dir'), work]) {
+      await assert.rejects(
+        () => runRuntimeProbe(ctx, {probeDir: forbidden}),
+        (err) => err.code === 'RUNTIME_NONZERO_EXIT' && err.probeErrorCode === 'PROBE_DIRECTORY_PROTECTED' &&
+          /受保护宿主目录重叠/.test(hostFailure(err)) && /退出码：1/.test(hostFailure(err))
+      );
+    }
+    const nonempty = join(work, 'nonempty-probe');
+    await mkdir(nonempty);
+    await writeFile(join(nonempty, 'keep.txt'), 'keep');
+    await assert.rejects(() => runRuntimeProbe(ctx, {probeDir: nonempty}), (err) => err.probeErrorCode === 'PROBE_DIRECTORY_NOT_EMPTY');
+    assert.equal(await readFile(join(nonempty, 'keep.txt'), 'utf8'), 'keep');
 
     // 4. 真实目录不存在时必须如实报告 host-home-readonly-inspect 为 ok:false（绝不虚报 ok:true）
     const probeMissing = await runRuntimeProbe(ctx, {probeDir: join(work, 'probe-out-2'), hostHome: join(work, 'does-not-exist')});
