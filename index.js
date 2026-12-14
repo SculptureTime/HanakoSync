@@ -255,10 +255,36 @@ export async function apply(ctx) {
     if (mode === 'merge') {
       const baseState = b.repo ? await syncState.load(b.repo) : null;
       const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority, decisions});
+      if (!mergeResult.localWriteNeeded) {
+        return {
+          mode,
+          mergePriority,
+          merge: {
+            strategy: mergePriority,
+            stats: mergeResult.stats,
+            conflicts: mergeResult.conflicts,
+            skippedIds: mergeResult.skippedIds,
+            blockedDomains: mergeResult.blockedDomains,
+            localWriteNeeded: false,
+          },
+          report: {
+            hostHome: compatibility.hostHome,
+            backupId: null,
+            applied: {providers: 0, models: 0, agents: 0, roles: 0, settings: 0, skills: 0, extensions: 0, sessions: 0},
+            filesWritten: [],
+            filesDeleted: [],
+            sdkApplied: [],
+            warnings: [],
+            restartRecommended: false,
+            noChanges: true,
+          },
+          snapshot: summary(mergeResult.localTarget),
+        };
+      }
       const report = await applySnapshotToHost(ctx, mergeResult.localTarget, {
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
-        domains: mergeResult.localWritableDomains.length > 0 ? mergeResult.localWritableDomains : domains,
+        domains: mergeResult.localWritableDomains,
         includeKeys: b.includeKeys !== false,
         replace: true,
         reason: 'restore-merge',
@@ -299,7 +325,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.9'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.10'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -415,8 +441,60 @@ export async function apply(ctx) {
       return {exists: true, sha: r.sha, envelope: r.envelope, snapshot: summary(s), diff: diff(local, s), domainDiff: diffDomains(local, s)};
     });
 
-    // 强制覆盖上传：已勾选数据域严格以本地为准，未勾选数据域保留远端原样
-    route('push', async (b) => {
+    // 强制覆盖上传：仅允许 complete 状态的数据域覆盖远端，partial/failed/excluded/unsupported 保留远端
+    async function executePushCore(b, {expectedShaOverride = undefined, expectedLocalFp = null} = {}) {
+      await assertNoPendingRecovery();
+      const expectedSha = expectedShaOverride !== undefined ? expectedShaOverride : b.expectedSha;
+      if (!(expectedSha === null || typeof expectedSha === 'string')) {
+        throw new SyncError('必须先拉取远端');
+      }
+      if (Array.isArray(b.domains) && b.domains.length === 0) {
+        throw new SyncError('至少选择一个同步数据域');
+      }
+      const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
+      const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome});
+      if (expectedLocalFp && snapshotFingerprint(s) !== expectedLocalFp) {
+        throw new SyncError('本地配置在确认期间已发生变化，请重新预览上传计划');
+      }
+      const gh = github(b);
+      const current = await gh.read();
+      if ((current?.sha || null) !== expectedSha) {
+        throw new SyncError('远端已变化，请重新拉取');
+      }
+      let toWrite = s;
+      let blockedDomains = [];
+      let appliedDomains = domains;
+      if (current) {
+        const old = await openSnapshot(current.envelope, b.password);
+        const replaced = replaceSelectedDomains(s, old, domains);
+        toWrite = replaced.snapshot;
+        blockedDomains = replaced.blockedDomains;
+        appliedDomains = replaced.appliedDomains;
+        if (appliedDomains.length === 0) {
+          throw new SyncError('所选数据域均未完整读取（partial/failed），已阻止覆盖远端快照');
+        }
+        if (appliedDomains.includes('providers')) {
+          const next = new Map(s.providers.map((p) => [p.id, p]));
+          for (const p of old.providers) {
+            if (p.apiKey && !next.get(p.id)?.apiKey) {
+              throw new SyncError('本次会丢失远端已有凭据；请先恢复该供应商并勾选备份，或使用新的备份仓库');
+            }
+          }
+        }
+      } else {
+        const incomplete = domains.filter((d) => s.domainStatus?.[d] && s.domainStatus[d] !== 'complete');
+        if (incomplete.length === domains.length) {
+          throw new SyncError('所选数据域均未完整读取，已阻止首次上传');
+        }
+      }
+      const written = await gh.write(await seal(toWrite, b.password), expectedSha);
+      const prevBase = await syncState.load(b.repo);
+      const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, appliedDomains).snapshot : toWrite;
+      await syncState.save(b.repo, written.sha, nextBase);
+      return {...written, blockedDomains, appliedDomains};
+    }
+
+    route('push.preview', async (b) => {
       await assertNoPendingRecovery();
       if (!Object.hasOwn(b, 'expectedSha') || !(b.expectedSha === null || typeof b.expectedSha === 'string')) {
         throw new SyncError('必须先拉取远端');
@@ -431,10 +509,18 @@ export async function apply(ctx) {
       if ((current?.sha || null) !== b.expectedSha) {
         throw new SyncError('远端已变化，请重新拉取');
       }
-      let toWrite = s;
-      if (current) {
-        const old = await openSnapshot(current.envelope, b.password);
-        if (domains.includes('providers')) {
+      const old = current ? await openSnapshot(current.envelope, b.password) : null;
+      let items = [];
+      let blockedDomains = [];
+      let appliedDomains = domains;
+      if (old) {
+        const replaced = replaceSelectedDomains(s, old, domains);
+        blockedDomains = replaced.blockedDomains;
+        appliedDomains = replaced.appliedDomains;
+        if (appliedDomains.length === 0) {
+          throw new SyncError('所选数据域均未完整读取（partial/failed），无法执行强制覆盖上传');
+        }
+        if (appliedDomains.includes('providers')) {
           const next = new Map(s.providers.map((p) => [p.id, p]));
           for (const p of old.providers) {
             if (p.apiKey && !next.get(p.id)?.apiKey) {
@@ -442,13 +528,72 @@ export async function apply(ctx) {
             }
           }
         }
-        toWrite = replaceSelectedDomains(s, old, domains);
+        const previewDiff = mergeSnapshots(old, replaced.snapshot, old, {strategy: 'local'});
+        items = previewDiff.planItems.map((x) => ({...x, defaultChoice: 'local'}));
+      } else {
+        const previewDiff = mergeSnapshots(null, s, null, {strategy: 'local'});
+        items = previewDiff.planItems;
       }
-      const written = await gh.write(await seal(toWrite, b.password), b.expectedSha);
-      const prevBase = await syncState.load(b.repo);
-      const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, domains) : toWrite;
-      await syncState.save(b.repo, written.sha, nextBase);
-      return written;
+      const localFingerprint = snapshotFingerprint(s);
+      const planId = storePlan({
+        type: 'push',
+        expectedSha: b.expectedSha,
+        localFingerprint,
+        params: {...b, domains},
+      });
+      return {
+        planId,
+        expectedSha: b.expectedSha,
+        readOnlyChoices: true,
+        counts: countPlanItems(items),
+        items,
+        blockedDomains,
+        appliedDomains,
+        snapshot: summary(s),
+      };
+    });
+
+    route('push.commit', async (b) => {
+      const plan = consumePlan(b.planId, 'push');
+      return await executePushCore(plan.params, {
+        expectedShaOverride: plan.expectedSha,
+        expectedLocalFp: plan.localFingerprint,
+      });
+    });
+
+    route('push', async (b) => await executePushCore(b));
+
+    // 重启后配置生效验证：通过官方 SDK 检查写回的模型是否已在宿主实际加载，验证通过后解除待验证标记
+    route('sync.verifyRestart', async (b) => {
+      const state = await syncState.load(b.repo);
+      if (!state || !state.pendingRestartVerification) {
+        return {pending: false, verified: true, missingModels: []};
+      }
+      if (b.acknowledge === true) {
+        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false});
+        return {pending: false, verified: true, acknowledged: true, missingModels: []};
+      }
+      const live = await listModels(ctx);
+      const liveSet = new Set((live?.models || []).map((m) => String(m?.provider || '') + '/' + String(m?.id || '')));
+      const missingModels = [];
+      for (const p of state.snapshot?.providers || []) {
+        for (const mid of p.models || []) {
+          const key = p.id + '/' + mid;
+          if (!liveSet.has(key)) {
+            missingModels.push(key);
+          }
+        }
+      }
+      if (missingModels.length === 0) {
+        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false});
+        return {pending: false, verified: true, missingModels: []};
+      }
+      return {
+        pending: true,
+        verified: false,
+        missingModels,
+        message: '宿主尚未加载全部已写回的模型（缺失 ' + missingModels.length + ' 项），请重启宿主后再验证',
+      };
     });
 
     route('sync.preview', async (b) => {

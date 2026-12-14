@@ -392,6 +392,8 @@ bind('auto-restore', async () => {
   const lines = ['恢复方式：' + modeLabel];
   if (r.mode === 'local') {
     lines.push('已保留本地数据，未对宿主目录执行写回。');
+  } else if (rep.noChanges) {
+    lines.push('本地与合并结果完全一致，未执行文件写入。');
   } else {
     lines.push('写入 ' + rep.filesWritten.length + ' 个文件，删除 ' + (rep.filesDeleted?.length || 0) + ' 个文件');
     if (rep.backupId) {
@@ -403,7 +405,7 @@ bind('auto-restore', async () => {
   }
   show(r.snapshot, [], null, lines.join('\n'));
   await refreshBackupsList().catch(() => {});
-  toast(r.mode === 'local' ? '已按「以本地为准」保留本地数据' : '恢复完成' + (rep.restartRecommended ? '，建议重启宿主' : ''), 'success');
+  toast(r.mode === 'local' ? '已按「以本地为准」保留本地数据' : rep.noChanges ? '无差异，无需写入宿主' : '恢复完成' + (rep.restartRecommended ? '，建议重启宿主' : ''), 'success');
 });
 
 bind('sync', async () => {
@@ -489,22 +491,27 @@ bind('push', async () => {
   if (domains.length === 0) {
     throw Error('请至少勾选一个同步数据域');
   }
-  const approved = await feedback.ask({
-    title: remote === null ? '首次上传加密快照' : '强制覆盖远端加密快照',
-    message: remote === null
-      ? '将已勾选数据域（' + domains.join(', ') + '）和选中的 API Key 加密后上传到指定私有仓库。'
-      : '确认用当前已勾选数据域替换远端对应数据？（未勾选数据域的远端数据将自动保留）',
+  const expectedSha = remote;
+  toast('正在生成强制上传差异预览…');
+  const preview = await req('push.preview', {...inputs(), expectedSha, includeKeys: keys(), domains});
+  const blockedNote = preview.blockedDomains?.length > 0
+    ? '（已阻止 ' + preview.blockedDomains.map((b) => b.domain).join(', ') + ' 覆盖）'
+    : '';
+  const choice = await askPlanConfirmation({
+    title: remote === null ? '首次上传加密快照确认' : '强制覆盖上传差异确认',
+    subtitle: '仅已勾选且完整读取的数据域（' + preview.appliedDomains.join(', ') + '）会覆盖远端，未勾选域保留远端原样' + blockedNote,
+    counts: preview.counts,
+    items: preview.items,
     acceptLabel: '确认上传',
+    readOnlyChoices: true,
   });
-  if (!approved) {
+  if (!choice.accepted) {
     toast('已取消上传');
     return;
   }
-  const expectedSha = remote;
-  const payload = {...inputs(), expectedSha, includeKeys: keys(), domains};
   invalidate();
   toast('正在上传加密快照…');
-  await req('push', payload);
+  await req('push.commit', {planId: preview.planId});
   toast('上传成功，请重新拉取确认', 'success');
 });
 
@@ -633,6 +640,14 @@ const bootstrap = ready.then(async () => {
         $(id).value = r.connection[id];
       }
       maskPassword();
+      try {
+        const vr = await bridge.invoke('sync.verifyRestart', {repo: r.connection.repo});
+        if (vr.pending && !vr.verified && !unloading) {
+          toast(vr.message || '上次写入的配置尚未在宿主生效，建议重启宿主', 'info');
+        }
+      } catch {
+        // 忽略启动期重启验证异常
+      }
     }
   } catch (e) {
     if (!unloading) {

@@ -509,3 +509,134 @@ test('regressions 01-09: overwrite preview parity, partial truncation, absentPat
     await rm(dev.root, {recursive: true, force: true});
   }
 });
+
+test('v0.1.10-1: push blocks partial/failed domain from overwriting remote while allowing complete domains', async () => {
+  const dev = await setupFakeHost('hanako-v110-push-');
+  const gh = createMockGithub();
+  try {
+    const rpc = await mountApp(dev, {githubFetch: gh.fetch});
+    const remoteFull = {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      scope: ['providers', 'settings'],
+      domainStatus: {providers: 'complete', settings: 'complete', agents: 'excluded', roles: 'excluded', skills: 'excluded', extensions: 'excluded', sessions: 'excluded'},
+      providers: [{id: 'openai', models: ['gpt-4o'], baseUrl: 'https://api.openai.example/v1', api: 'openai-completions'}],
+      settings: {'config.json': {format: 'json', data: {theme: 'remote-precious'}}},
+    };
+    gh.state.sha = 'sha-rem';
+    gh.state.content = Buffer.from(await seal(remoteFull, PW)).toString('base64');
+
+    // Corrupt local config.json so settings domain becomes 'failed', while providers is 'complete'
+    await writeFile(join(dev.hostHome, 'config.json'), '{broken!');
+    const res = await rpc('push', {...CONN, expectedSha: 'sha-rem', domains: ['providers', 'settings'], hostHome: dev.hostHome});
+    assert.equal(res.ok, true);
+    assert(res.blockedDomains.some((b) => b.domain === 'settings'));
+    assert.deepEqual(res.appliedDomains, ['providers']);
+
+    const after = await openSnapshot(Buffer.from(gh.state.content, 'base64').toString('utf8'), PW);
+    assert.deepEqual(after.providers[0].models, ['gpt-5']);
+    // Remote settings must remain untouched despite being selected!
+    assert.equal(after.settings['config.json'].data.theme, 'remote-precious');
+  } finally {
+    await rm(dev.root, {recursive: true, force: true});
+  }
+});
+
+test('v0.1.10-2: cloud restore preserves existing local API Key when remote provider has no backed-up key', async () => {
+  const dev = await setupFakeHost('hanako-v110-key-');
+  try {
+    const rpc = await mountApp(dev);
+    const cloudNoKey = {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      scope: ['providers'],
+      domainStatus: {providers: 'complete', agents: 'excluded', roles: 'excluded', settings: 'excluded', skills: 'excluded', extensions: 'excluded', sessions: 'excluded'},
+      providers: [{id: 'openai', models: ['gpt-5', 'o3'], baseUrl: 'https://api.openai.example/v1', api: 'openai-completions'}],
+    };
+    const env = await seal(cloudNoKey, PW);
+    const res = await rpc('restore', {envelope: env, password: PW, mode: 'remote', domains: ['providers'], confirm: true, hostHome: dev.hostHome});
+    assert.equal(res.ok, true);
+
+    const written = JSON.parse(await readFile(join(dev.hostHome, 'models.json'), 'utf8'));
+    assert.deepEqual(written.providers.openai.models.map((m) => m.id), ['gpt-5', 'o3']);
+    // Local API Key MUST be preserved because cloud snapshot did not back up a key!
+    assert.equal(written.providers.openai.apiKey, 'sk-test-openai-key');
+  } finally {
+    await rm(dev.root, {recursive: true, force: true});
+  }
+});
+
+test('v0.1.10-3: merge restore with zero differences skips disk write and creates no redundant backup', async () => {
+  const dev = await setupFakeHost('hanako-v110-noop-');
+  try {
+    const rpc = await mountApp(dev);
+    const exported = await rpc('export', {password: PW, domains: ['settings'], hostHome: dev.hostHome});
+    assert.equal(exported.ok, true);
+
+    const backupStore = createEncryptedBackupStore(dev.dataDir);
+    const beforeCount = (await backupStore.list()).length;
+    const res = await rpc('restore', {envelope: exported.envelope, password: PW, mode: 'merge', mergePriority: 'local', domains: ['settings'], confirm: true, hostHome: dev.hostHome});
+    assert.equal(res.ok, true);
+    assert.equal(res.report.noChanges, true);
+    assert.equal(res.report.filesWritten.length, 0);
+    assert.equal(res.report.restartRecommended, false);
+    assert.equal((await backupStore.list()).length, beforeCount);
+  } finally {
+    await rm(dev.root, {recursive: true, force: true});
+  }
+});
+
+test('v0.1.10-4: sync.verifyRestart detects unloaded models and clears pendingRestartVerification once live host matches', async () => {
+  const dev = await setupFakeHost('hanako-v110-verify-');
+  try {
+    const baseStore = createSyncStateStore(dev.dataDir);
+    await baseStore.save(CONN.repo, 'sha-1', {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      providers: [{id: 'openai', models: ['gpt-5', 'o3'], baseUrl: 'https://api.openai.example/v1', api: 'openai'}],
+    }, {pendingRestartVerification: true});
+
+    let liveModels = [{provider: 'openai', id: 'gpt-5'}];
+    const rpc = await mountApp(dev, {modelsList: async () => ({models: liveModels})});
+
+    const v1 = await rpc('sync.verifyRestart', {repo: CONN.repo});
+    assert.equal(v1.ok, true);
+    assert.equal(v1.verified, false);
+    assert.deepEqual(v1.missingModels, ['openai/o3']);
+
+    // Simulate host restart loading the new model
+    liveModels = [{provider: 'openai', id: 'gpt-5'}, {provider: 'openai', id: 'o3'}];
+    const v2 = await rpc('sync.verifyRestart', {repo: CONN.repo});
+    assert.equal(v2.ok, true);
+    assert.equal(v2.verified, true);
+    assert.equal((await baseStore.load(CONN.repo)).pendingRestartVerification, false);
+  } finally {
+    await rm(dev.root, {recursive: true, force: true});
+  }
+});
+
+test('v0.1.10-5: push.preview and push.commit enforce two-phase confirmation and reject stale local fingerprint', async () => {
+  const dev = await setupFakeHost('hanako-v110-pushpreview-');
+  const gh = createMockGithub();
+  try {
+    const rpc = await mountApp(dev, {githubFetch: gh.fetch});
+    const prev = await rpc('push.preview', {...CONN, expectedSha: null, domains: ['providers', 'settings'], hostHome: dev.hostHome});
+    assert.equal(prev.ok, true);
+    assert.equal(prev.readOnlyChoices, true);
+    assert(prev.planId);
+
+    // Mutate local config between preview and commit -> rejected
+    await writeFile(join(dev.hostHome, 'config.json'), JSON.stringify({theme: 'mutated'}));
+    const stale = await rpc('push.commit', {planId: prev.planId});
+    assert.equal(stale.ok, false);
+    assert.match(stale.error, /已发生变化/);
+
+    // Fresh preview & commit succeeds
+    const prev2 = await rpc('push.preview', {...CONN, expectedSha: null, domains: ['providers', 'settings'], hostHome: dev.hostHome});
+    const committed = await rpc('push.commit', {planId: prev2.planId});
+    assert.equal(committed.ok, true);
+    assert.equal(committed.sha, 'sha-1');
+  } finally {
+    await rm(dev.root, {recursive: true, force: true});
+  }
+});
