@@ -14,6 +14,7 @@ let timer;
 let visibilityEpoch = 0;
 let connectionEdited = false;
 let unloading = false;
+let recoveryBlocked = false;
 
 const toast = (m, t = 'info') => feedback.toast(m, t);
 
@@ -31,9 +32,10 @@ function hide() {
 }
 
 function updateButtons() {
-  $('push').disabled = busy || !pulled || !loaded;
+  $('sync').disabled = busy || recoveryBlocked;
+  $('push').disabled = busy || recoveryBlocked || !pulled || !loaded;
   $('reveal').disabled = busy || !$('restore').options.length;
-  $('auto-restore').disabled = busy || !$('envelope').value.trim();
+  $('auto-restore').disabled = busy || recoveryBlocked || !$('envelope').value.trim();
   $('restore-backup').disabled = busy || !$('backup-list').options.length;
 }
 
@@ -137,8 +139,8 @@ function show(s, d = [], dd = null, extra = '') {
   updateButtons();
 }
 
-// 冲突与变更确认弹窗：支持逐项选择保留本地/采用云端/跳过，以及一键全选
-function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确认执行'}) {
+// 冲突与变更确认弹窗：支持逐项选择保留本地/采用云端/跳过；纯覆盖模式仅展示准确差异清单，避免选项与执行不一致
+function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确认执行', readOnlyChoices = false}) {
   return new Promise((resolve) => {
     const backdrop = $('plan-backdrop');
     const listEl = $('plan-list');
@@ -154,8 +156,14 @@ function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确
     $('kpi-del').textContent = String(counts?.deleted || 0);
     $('kpi-conf').textContent = String(counts?.conflicts || 0);
     $('plan-accept').textContent = acceptLabel;
+    $('plan-all-local').hidden = readOnlyChoices;
+    $('plan-all-remote').hidden = readOnlyChoices;
 
     function updateCounter() {
+      if (readOnlyChoices) {
+        $('plan-counter').textContent = '共 ' + items.length + ' 项变更将按所选覆盖模式执行';
+        return;
+      }
       let localCount = 0;
       let remoteCount = 0;
       let skipCount = 0;
@@ -201,20 +209,23 @@ function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确
         colR.textContent = '云端：' + item.remoteSummary;
         cols.append(colL, colR);
 
-        const choices = document.createElement('div');
-        choices.className = 'plan-choices';
-        for (const [val, label] of [['local', '保留本地'], ['remote', '采用云端'], ['skip', '跳过']]) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.textContent = label;
-          btn.dataset.active = decisions[item.id] === val ? 'true' : 'false';
-          btn.onclick = () => {
-            decisions[item.id] = val;
-            renderList();
-          };
-          choices.append(btn);
+        card.append(head, cols);
+        if (!readOnlyChoices) {
+          const choices = document.createElement('div');
+          choices.className = 'plan-choices';
+          for (const [val, label] of [['local', '保留本地'], ['remote', '采用云端'], ['skip', '跳过']]) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.textContent = label;
+            btn.dataset.active = decisions[item.id] === val ? 'true' : 'false';
+            btn.onclick = () => {
+              decisions[item.id] = val;
+              renderList();
+            };
+            choices.append(btn);
+          }
+          card.append(choices);
         }
-        card.append(head, cols, choices);
         listEl.append(card);
       }
       updateCounter();
@@ -370,6 +381,7 @@ bind('auto-restore', async () => {
     counts: preview.counts,
     items: preview.items,
     acceptLabel: '确认恢复',
+    readOnlyChoices: Boolean(preview.readOnlyChoices),
   });
   if (!choice.accepted) {
     toast('已取消恢复');
@@ -630,7 +642,9 @@ const bootstrap = ready.then(async () => {
   try {
     const j = await bridge.invoke('journal.status');
     if (j.needsRecovery && !unloading) {
-      toast('检测到上次未完成的同步/恢复事务，请在「历史加密备份」中检查或回滚', 'danger');
+      recoveryBlocked = true;
+      updateButtons();
+      toast('检测到上次未完成的同步/恢复事务，已暂停修改操作；请在「历史加密备份」中检查或回滚', 'danger');
     }
   } catch {
     // 忽略自检异常

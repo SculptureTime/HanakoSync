@@ -283,12 +283,13 @@ test('8 & 9 & 15. transactional rollback on mid-restore failure, crash recovery 
     assert.equal(status.needsRecovery, true);
     assert.equal(status.journal.state, TX_STATES.RECOVERY_REQUIRED);
 
-    // 15. Incompatible host version blocks automatic restore
+    // 15. Incompatible host version blocks automatic restore (after resolving crashed journal)
+    await rpc('journal.resolve', {action: 'dismiss'});
     await writeFile(join(dev.hostHome, 'version.json'), JSON.stringify({version: '2.5.0'}));
     const env = await seal(cloudSnap, PW);
     const blocked = await rpc('restore', {envelope: env, password: PW, mode: 'remote', confirm: true, hostHome: dev.hostHome});
     assert.equal(blocked.ok, false);
-    assert.match(blocked.error, /不兼容|超出已验证/);
+    assert.match(blocked.error, /尚未通过兼容验证|不兼容/);
   } finally {
     await rm(dev.root, {recursive: true, force: true});
   }
@@ -336,6 +337,174 @@ test('10 & 11 & 13 & 16. GitHub upload timeout verification, stale SHA rejection
     const baseStore = createSyncStateStore(dev.dataDir);
     const loadedBase = await baseStore.load(CONN.repo);
     assert.equal(loadedBase.sha, 'sha-1');
+  } finally {
+    await rm(dev.root, {recursive: true, force: true});
+  }
+});
+
+test('regressions 01-09: overwrite preview parity, partial truncation, absentPaths rollback, rollback failure, unknown version, skip semantics, strict push, recovery block, and credential auth', async () => {
+  const dev = await setupFakeHost('hanako-reg-');
+  const gh = createMockGithub();
+  try {
+    const rpc = await mountApp(dev, {githubFetch: gh.fetch});
+
+    // Reg 01: restore.preview for mode='remote' sets readOnlyChoices=true and restore.commit rejects stale local fingerprint
+    const cloudSnap = {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      scope: ['providers', 'settings'],
+      domainStatus: {providers: 'complete', settings: 'complete', agents: 'excluded', roles: 'excluded', skills: 'excluded', extensions: 'excluded', sessions: 'excluded'},
+      providers: [{id: 'anthropic', models: ['claude'], modelSpecs: {claude: {id: 'claude', maxTokens: 8192}}, baseUrl: 'https://api.anthropic.example', api: 'anthropic', apiKey: 'sk-cloud'}],
+      settings: {'config.json': {format: 'json', data: {theme: 'light'}}},
+    };
+    const env = await seal(cloudSnap, PW);
+    const rp = await rpc('restore.preview', {envelope: env, password: PW, mode: 'remote', domains: ['providers', 'settings'], hostHome: dev.hostHome});
+    assert.equal(rp.ok, true);
+    assert.equal(rp.readOnlyChoices, true);
+    await writeFile(join(dev.hostHome, 'config.json'), JSON.stringify({theme: 'changed-during-confirm'}));
+    const rc = await rpc('restore.commit', {planId: rp.planId, decisions: {}});
+    assert.equal(rc.ok, false);
+    assert.match(rc.error, /已发生变化/);
+
+    // Reg 02: >512KB file marks domain partial; binary/unsupported file is never deleted during replace
+    await writeFile(join(dev.hostHome, 'skills', 'code-review', 'huge.txt'), 'x'.repeat(600 * 1024));
+    await writeFile(join(dev.hostHome, 'skills', 'code-review', 'keep.bin'), Buffer.from([0, 1, 2, 3]));
+    const partialCol = await collect({dataDir: dev.dataDir, models: {list: async () => ({models: []})}, bus: {request: async () => ({})}}, [], {allowEmpty: true, full: true, domains: ['skills'], hostHome: dev.hostHome});
+    assert.equal(partialCol.domainStatus.skills, 'partial');
+    const skillOnlySnap = {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      scope: ['skills'],
+      domainStatus: {skills: 'complete', providers: 'excluded', agents: 'excluded', roles: 'excluded', settings: 'excluded', extensions: 'excluded', sessions: 'excluded'},
+      providers: [],
+      skills: [],
+    };
+    await applySnapshotToHost({dataDir: dev.dataDir}, skillOnlySnap, {hostHome: dev.hostHome, dataDir: dev.dataDir, domains: ['skills'], replace: true});
+    // Binary file keep.bin must NOT be deleted because it is outside managed file rules
+    assert.equal((await readFile(join(dev.hostHome, 'skills', 'code-review', 'keep.bin'))).length, 4);
+    await rm(join(dev.hostHome, 'skills', 'code-review', 'huge.txt'), {force: true});
+
+    // Reg 03: historical encrypted backup records absentPaths and deletes newly created B.json on rollback; rollback error marks RECOVERY_REQUIRED
+    const newRoleSnap = {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      scope: ['roles'],
+      domainStatus: {roles: 'complete', providers: 'excluded', agents: 'excluded', settings: 'excluded', skills: 'excluded', extensions: 'excluded', sessions: 'excluded'},
+      providers: [],
+      roles: [{id: 'new-role', definition: null, files: {'new-role.json': '{"id":"new-role"}'}}],
+    };
+    const appliedRole = await applySnapshotToHost({dataDir: dev.dataDir}, newRoleSnap, {hostHome: dev.hostHome, dataDir: dev.dataDir, domains: ['roles'], replace: false});
+    assert.equal(JSON.parse(await readFile(join(dev.hostHome, 'roles', 'new-role.json'), 'utf8')).id, 'new-role');
+    const rbRes = await rpc('backups.restore', {backupId: appliedRole.backupId, confirm: true, hostHome: dev.hostHome});
+    assert.equal(rbRes.ok, true);
+    assert(rbRes.result.filesRemoved.includes('roles/new-role.json'));
+
+    let writeStep = 0;
+    await assert.rejects(
+      applySnapshotToHost({dataDir: dev.dataDir}, cloudSnap, {
+        hostHome: dev.hostHome,
+        dataDir: dev.dataDir,
+        domains: ['providers', 'settings'],
+        replace: true,
+        writeHook: async () => {
+          writeStep++;
+          if (writeStep === 2) {
+            throw new Error('disk write failed');
+          }
+        },
+        rollbackHook: async () => {
+          throw new Error('rollback io failed');
+        },
+      }),
+      /需人工恢复/,
+    );
+    const jStatus = await rpc('journal.status');
+    assert.equal(jStatus.needsRecovery, true);
+    assert.equal(jStatus.journal.state, TX_STATES.RECOVERY_REQUIRED);
+
+    // Reg 07: RECOVERY_REQUIRED blocks subsequent sync / push / restore until resolved (rollback restores original models.json)
+    const blockedSync = await rpc('sync', {...CONN, hostHome: dev.hostHome});
+    assert.equal(blockedSync.ok, false);
+    assert.match(blockedSync.error, /RECOVERY_REQUIRED/);
+    await rpc('journal.resolve', {action: 'rollback', hostHome: dev.hostHome});
+
+    // Reg 04: unknown version and unverified 1.6.99-beta are both rejected for auto write-back
+    await rm(join(dev.hostHome, 'version.json'), {force: true});
+    const unk = await rpc('restore', {envelope: env, password: PW, mode: 'remote', confirm: true, hostHome: dev.hostHome});
+    assert.equal(unk.ok, false);
+    assert.match(unk.error, /未检测到明确的宿主版本号/);
+    await writeFile(join(dev.hostHome, 'version.json'), JSON.stringify({version: '1.6.99-beta'}));
+    const unv = await rpc('restore', {envelope: env, password: PW, mode: 'remote', confirm: true, hostHome: dev.hostHome});
+    assert.equal(unv.ok, false);
+    assert.match(unv.error, /尚未通过兼容验证/);
+    await writeFile(join(dev.hostHome, 'version.json'), JSON.stringify({version: '1.6.60-beta'}));
+
+    // Reg 05 & 09: 'skip' leaves both local and remote unchanged and does NOT advance base; excluded domains keep original base
+    const baseS = {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      scope: ['settings', 'skills'],
+      domainStatus: {settings: 'complete', skills: 'complete', providers: 'excluded', agents: 'excluded', roles: 'excluded', extensions: 'excluded', sessions: 'excluded'},
+      providers: [],
+      settings: {'config.json': {format: 'json', data: {theme: 'base-theme'}}},
+      skills: [{id: 'base-skill', files: {'SKILL.md': 'base'}}],
+    };
+    const localS = {
+      ...structuredClone(baseS),
+      scope: ['settings'],
+      domainStatus: {...baseS.domainStatus, skills: 'excluded'},
+      settings: {'config.json': {format: 'json', data: {theme: 'local-theme'}}},
+      skills: [],
+    };
+    const remoteS = {
+      ...structuredClone(baseS),
+      settings: {'config.json': {format: 'json', data: {theme: 'remote-theme'}}},
+      skills: [{id: 'remote-skill', files: {'SKILL.md': 'remote'}}],
+    };
+    const skipMerge = mergeSnapshots(baseS, localS, remoteS, {strategy: 'manual', decisions: {'settings.config.json.data.theme': 'skip'}});
+    assert.equal(skipMerge.localTarget.settings['config.json'].data.theme, 'local-theme');
+    assert.equal(skipMerge.remoteTarget.settings['config.json'].data.theme, 'remote-theme');
+    assert.equal(skipMerge.baseTarget.settings['config.json'].data.theme, 'base-theme');
+    assert.deepEqual(skipMerge.baseTarget.skills, baseS.skills);
+    assert(skipMerge.skippedIds.includes('settings.config.json.data.theme'));
+
+    // Reg 06: push strictly overwrites selected domain (removes remote-only provider) while preserving unselected remote domains
+    const fullRemote = {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      scope: ['providers', 'skills'],
+      domainStatus: {providers: 'complete', skills: 'complete', agents: 'excluded', roles: 'excluded', settings: 'excluded', extensions: 'excluded', sessions: 'excluded'},
+      providers: [
+        {id: 'openai', models: ['gpt-5'], baseUrl: 'https://api.openai.example/v1', api: 'openai-completions'},
+        {id: 'remote-only-prov', models: ['m-old'], baseUrl: 'https://old.example', api: 'openai'},
+      ],
+      skills: [{id: 'keep-remote-skill', files: {'SKILL.md': 'must keep'}}],
+    };
+    gh.state.sha = 'sha-initial';
+    gh.state.content = Buffer.from(await seal(fullRemote, PW)).toString('base64');
+    const pushRes = await rpc('push', {...CONN, expectedSha: 'sha-initial', domains: ['providers'], hostHome: dev.hostHome});
+    assert.equal(pushRes.ok, true);
+    const pushedSnap = await openSnapshot(Buffer.from(gh.state.content, 'base64').toString('utf8'), PW);
+    assert.deepEqual(pushedSnap.providers.map((p) => p.id), ['openai']);
+    assert.equal(pushedSnap.skills[0].id, 'keep-remote-skill');
+
+    // Reg 08: standalone token key & embedded ghp_ token stripped; provider:credentials denial does NOT fall back to models.json apiKey
+    await writeFile(join(dev.hostHome, 'config.json'), JSON.stringify({theme: 'dark', token: 'drop-token', note: 'ghp_1234567890abcdefghij1234567890'}));
+    const filtered = await collect({dataDir: dev.dataDir, models: {list: async () => ({models: []})}, bus: {request: async () => ({})}}, [], {allowEmpty: true, full: true, domains: ['settings'], hostHome: dev.hostHome});
+    assert.equal(filtered.settings['config.json'].data.token, undefined);
+    assert.equal(filtered.settings['config.json'].data.note, undefined);
+
+    const credDeniedCtx = {
+      dataDir: dev.dataDir,
+      models: {list: async () => ({models: [{provider: 'openai', id: 'gpt-5'}]})},
+      bus: {request: async (verb) => {
+        if (verb === 'provider:credentials') {
+          throw Object.assign(new Error('permission denied'), {code: 'APP_CAPABILITY_DENIED', kind: 'permission'});
+        }
+        return {};
+      }},
+    };
+    await assert.rejects(collect(credDeniedCtx, ['openai'], {full: true, domains: ['providers'], hostHome: dev.hostHome}), /宿主拒绝调用/);
   } finally {
     await rm(dev.root, {recursive: true, force: true});
   }

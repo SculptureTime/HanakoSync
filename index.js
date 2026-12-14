@@ -13,7 +13,7 @@ import {
   inspectHostStatus,
   restoreFromEncryptedBackup,
 } from './lib/host-store.js';
-import {createSyncStateStore,mergeSnapshots,snapshotFingerprint} from './lib/merge.js';
+import {createSyncStateStore,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint} from './lib/merge.js';
 
 export const name = 'hanako-sync';
 
@@ -42,8 +42,15 @@ export async function apply(ctx) {
   const pendingPlans = new Map();
   let busy = false;
 
+  // 存在未完成的异常事务时，阻断一切新的修改操作，防止覆盖上次事务日志
+  async function assertNoPendingRecovery() {
+    const status = await journal.checkRecovery();
+    if (status.needsRecovery) {
+      throw new SyncError('存在未完成的同步或恢复事务（RECOVERY_REQUIRED），已暂停修改操作；请先在历史备份中回滚或确认处理');
+    }
+  }
+
   function storePlan(plan) {
-    // 仅保留最近 5 个待确认计划，防止内存膨胀
     while (pendingPlans.size >= 5) {
       pendingPlans.delete(pendingPlans.keys().next().value);
     }
@@ -68,6 +75,7 @@ export async function apply(ctx) {
   }
 
   async function executeSyncCore(b, {expectedShaOverride = undefined, expectedLocalFp = null, decisions = {}} = {}) {
+    await assertNoPendingRecovery();
     const strategy = ['manual', 'local', 'remote'].includes(b.strategy) ? b.strategy : 'manual';
     if (Array.isArray(b.domains) && b.domains.length === 0) {
       throw new SyncError('至少选择一个同步数据域');
@@ -99,26 +107,27 @@ export async function apply(ctx) {
       if (!compatibility.compatible) {
         throw new SyncError(compatibility.reason);
       }
-      restoreReport = await applySnapshotToHost(ctx, mergeResult.merged, {
+      restoreReport = await applySnapshotToHost(ctx, mergeResult.localTarget, {
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
         domains: mergeResult.localWritableDomains,
         includeKeys: b.restoreKeys !== false,
-        replace: false,
+        replace: true,
         reason: 'sync',
         writeHook: b.writeHook || null,
+        rollbackHook: b.rollbackHook || null,
         finalizeJournal: false,
       });
     }
 
     const txId = restoreReport?.txId || randomUUID();
-    const expectedMergedFp = snapshotFingerprint(mergeResult.merged);
+    const expectedRemoteFp = snapshotFingerprint(mergeResult.remoteTarget);
     let nextSha = currentSha;
     let nextEnvelope = remoteRead?.envelope || '';
     let remoteVerified = !mergeResult.remoteWriteNeeded;
 
     if (mergeResult.remoteWriteNeeded) {
-      nextEnvelope = await seal(mergeResult.merged, b.password);
+      nextEnvelope = await seal(mergeResult.remoteTarget, b.password);
       await journal.write({
         txId,
         type: 'sync',
@@ -135,13 +144,12 @@ export async function apply(ctx) {
         nextSha = written.sha;
         remoteVerified = true;
       } catch (uploadErr) {
-        // 上传超时或异常时，重新读取远端 SHA 与快照指纹以确认是否实际已提交
         let recovered = false;
         try {
           const checkRead = await gh.read();
           if (checkRead && checkRead.sha !== currentSha) {
             const checkSnap = await openSnapshot(checkRead.envelope, b.password);
-            if (snapshotFingerprint(checkSnap) === expectedMergedFp) {
+            if (snapshotFingerprint(checkSnap) === expectedRemoteFp) {
               nextSha = checkRead.sha;
               nextEnvelope = checkRead.envelope;
               remoteVerified = true;
@@ -149,7 +157,7 @@ export async function apply(ctx) {
             }
           }
         } catch {
-          // 远端二次验证也失败时标记需人工恢复，不更新基准快照
+          // 二次验证失败时保持 RECOVERY_REQUIRED，不更新基准
         }
         if (!recovered) {
           await journal.write({
@@ -168,9 +176,11 @@ export async function apply(ctx) {
       }
     }
 
-    // 仅当本地和远端均确认达到预期状态后，才更新三方合并基准快照与事务状态
+    // 仅当本地和远端均确认后才更新分域基准快照（跳过项与未勾选域在 baseTarget 中保持原共同祖先）
     if (remoteVerified) {
-      await syncState.save(b.repo, nextSha, mergeResult.merged);
+      await syncState.save(b.repo, nextSha, mergeResult.baseTarget, {
+        pendingRestartVerification: Boolean(restoreReport?.restartRecommended),
+      });
       await journal.write({
         txId,
         type: 'sync',
@@ -188,13 +198,14 @@ export async function apply(ctx) {
     return {
       sha: nextSha,
       envelope: nextEnvelope,
-      snapshot: summary(mergeResult.merged),
+      snapshot: summary(mergeResult.remoteTarget),
       diff: remoteSnapshot ? diff(localSnapshot, remoteSnapshot) : [],
       domainDiff: remoteSnapshot ? diffDomains(localSnapshot, remoteSnapshot) : null,
       merge: {
         strategy,
         stats: mergeResult.stats,
         conflicts: mergeResult.conflicts,
+        skippedIds: mergeResult.skippedIds,
         blockedDomains: mergeResult.blockedDomains,
         localWriteNeeded: mergeResult.localWriteNeeded,
         remoteWriteNeeded: mergeResult.remoteWriteNeeded,
@@ -204,6 +215,7 @@ export async function apply(ctx) {
   }
 
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
+    await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
     const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : 'local';
     if (Array.isArray(b.domains) && b.domains.length === 0) {
@@ -211,9 +223,13 @@ export async function apply(ctx) {
     }
     const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
     const cloudSnapshot = await openSnapshot(b.envelope, b.password);
+    const localSnapshot = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
+
+    if (expectedLocalFp && snapshotFingerprint(localSnapshot) !== expectedLocalFp) {
+      throw new SyncError('本地配置在确认期间已发生变化，请重新预览恢复计划');
+    }
 
     if (mode === 'local') {
-      const localSnapshot = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
       return {
         mode,
         report: {
@@ -237,20 +253,17 @@ export async function apply(ctx) {
     }
 
     if (mode === 'merge') {
-      const localSnapshot = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
-      if (expectedLocalFp && snapshotFingerprint(localSnapshot) !== expectedLocalFp) {
-        throw new SyncError('本地配置在确认期间已发生变化，请重新预览恢复计划');
-      }
       const baseState = b.repo ? await syncState.load(b.repo) : null;
       const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority, decisions});
-      const report = await applySnapshotToHost(ctx, mergeResult.merged, {
+      const report = await applySnapshotToHost(ctx, mergeResult.localTarget, {
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
         domains: mergeResult.localWritableDomains.length > 0 ? mergeResult.localWritableDomains : domains,
         includeKeys: b.includeKeys !== false,
-        replace: false,
+        replace: true,
         reason: 'restore-merge',
         writeHook: b.writeHook || null,
+        rollbackHook: b.rollbackHook || null,
       });
       return {
         mode,
@@ -259,14 +272,16 @@ export async function apply(ctx) {
           strategy: mergePriority,
           stats: mergeResult.stats,
           conflicts: mergeResult.conflicts,
+          skippedIds: mergeResult.skippedIds,
           blockedDomains: mergeResult.blockedDomains,
           localWriteNeeded: mergeResult.localWriteNeeded,
         },
         report,
-        snapshot: summary(mergeResult.merged),
+        snapshot: summary(mergeResult.localTarget),
       };
     }
 
+    // 纯云端覆盖模式（mode === 'remote'）：严格按所选数据域用云端快照替换本地
     const report = await applySnapshotToHost(ctx, cloudSnapshot, {
       hostHome: b.hostHome,
       dataDir: ctx.dataDir,
@@ -275,6 +290,7 @@ export async function apply(ctx) {
       replace: true,
       reason: 'restore-remote',
       writeHook: b.writeHook || null,
+      rollbackHook: b.rollbackHook || null,
     });
     return {mode, report, snapshot: summary(cloudSnapshot)};
   }
@@ -283,7 +299,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.8'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.9'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -399,9 +415,14 @@ export async function apply(ctx) {
       return {exists: true, sha: r.sha, envelope: r.envelope, snapshot: summary(s), diff: diff(local, s), domainDiff: diffDomains(local, s)};
     });
 
+    // 强制覆盖上传：已勾选数据域严格以本地为准，未勾选数据域保留远端原样
     route('push', async (b) => {
+      await assertNoPendingRecovery();
       if (!Object.hasOwn(b, 'expectedSha') || !(b.expectedSha === null || typeof b.expectedSha === 'string')) {
         throw new SyncError('必须先拉取远端');
+      }
+      if (Array.isArray(b.domains) && b.domains.length === 0) {
+        throw new SyncError('至少选择一个同步数据域');
       }
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
       const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome});
@@ -413,23 +434,25 @@ export async function apply(ctx) {
       let toWrite = s;
       if (current) {
         const old = await openSnapshot(current.envelope, b.password);
-        const next = new Map(s.providers.map((p) => [p.id, p]));
-        for (const p of old.providers) {
-          if (p.apiKey && !next.get(p.id)?.apiKey) {
-            throw new SyncError('本次会丢失远端已有凭据；请先恢复该供应商并勾选备份，或使用新的备份仓库');
+        if (domains.includes('providers')) {
+          const next = new Map(s.providers.map((p) => [p.id, p]));
+          for (const p of old.providers) {
+            if (p.apiKey && !next.get(p.id)?.apiKey) {
+              throw new SyncError('本次会丢失远端已有凭据；请先恢复该供应商并勾选备份，或使用新的备份仓库');
+            }
           }
         }
-        // 保留未勾选数据域的远端数据，防止只同步模型时清空远端其他数据域
-        const merged = mergeSnapshots(null, s, old, {strategy: 'local'});
-        toWrite = merged.merged;
+        toWrite = replaceSelectedDomains(s, old, domains);
       }
       const written = await gh.write(await seal(toWrite, b.password), b.expectedSha);
-      await syncState.save(b.repo, written.sha, toWrite);
+      const prevBase = await syncState.load(b.repo);
+      const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, domains) : toWrite;
+      await syncState.save(b.repo, written.sha, nextBase);
       return written;
     });
 
-    // 两阶段双向同步：预览生成计划 -> 用户确认冲突项 -> 提交并二次校验 SHA/本地指纹
     route('sync.preview', async (b) => {
+      await assertNoPendingRecovery();
       const strategy = ['manual', 'local', 'remote'].includes(b.strategy) ? b.strategy : 'manual';
       if (Array.isArray(b.domains) && b.domains.length === 0) {
         throw new SyncError('至少选择一个同步数据域');
@@ -459,6 +482,7 @@ export async function apply(ctx) {
         planId,
         expectedSha,
         localFingerprint,
+        readOnlyChoices: false,
         counts: countPlanItems(mergeResult.planItems),
         items: mergeResult.planItems,
         conflicts: mergeResult.conflicts,
@@ -467,7 +491,7 @@ export async function apply(ctx) {
         remoteWriteNeeded: mergeResult.remoteWriteNeeded,
         hostCompatible: compatibility.compatible,
         hostReason: compatibility.reason,
-        snapshot: summary(mergeResult.merged),
+        snapshot: summary(mergeResult.remoteTarget),
       };
     });
 
@@ -482,8 +506,8 @@ export async function apply(ctx) {
 
     route('sync', async (b) => await executeSyncCore(b, {decisions: b.decisions || {}}));
 
-    // 两阶段自动恢复：预览生成差异计划 -> 用户确认 -> 事务式写回并自动回滚
     route('restore.preview', async (b) => {
+      await assertNoPendingRecovery();
       const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
       const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : 'local';
       if (Array.isArray(b.domains) && b.domains.length === 0) {
@@ -498,15 +522,18 @@ export async function apply(ctx) {
       let items = [];
       let blockedDomains = [];
       let previewSummary = summary(cloudSnapshot);
+      const readOnlyChoices = mode !== 'merge';
+
       if (mode === 'local') {
         previewSummary = summary(localSnapshot);
       } else if (mode === 'merge') {
         const merged = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority});
         items = merged.planItems;
         blockedDomains = merged.blockedDomains;
-        previewSummary = summary(merged.merged);
+        previewSummary = summary(merged.localTarget);
       } else {
-        const merged = mergeSnapshots(null, localSnapshot, cloudSnapshot, {strategy: 'remote'});
+        // 纯云端覆盖模式：精确展示所有将被云端覆盖或删除的差异项（不提供误导性的逐项跳过/保留本地切换）
+        const merged = mergeSnapshots(localSnapshot, localSnapshot, cloudSnapshot, {strategy: 'remote'});
         items = merged.planItems.map((x) => ({...x, defaultChoice: 'remote'}));
         blockedDomains = merged.blockedDomains;
       }
@@ -521,6 +548,7 @@ export async function apply(ctx) {
         planId,
         mode,
         mergePriority,
+        readOnlyChoices,
         counts: countPlanItems(items),
         items,
         blockedDomains,
@@ -545,7 +573,6 @@ export async function apply(ctx) {
       return await executeRestoreCore(b, {decisions: b.decisions || {}});
     });
 
-    // 保留单供应商明文查看作为手动核对兜底
     route('reveal', async (b) => {
       if (b.confirm !== true) {
         throw new SyncError('需明确确认显示凭据');

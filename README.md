@@ -10,7 +10,8 @@ HanakoSync 是一款面向 [OpenHanako](https://github.com/liliMozi/openhanako) 
 - 按需备份普通 API Key，自动跳过 OAuth、登录会话或账号绑定凭据。
 - 生成、导入和验证 v2 压缩加密快照（兼容 v1 快照），支持全量数据域差异对比。
 - 支持一键自动写回宿主（自动恢复），写入前在扩展私有目录自动留存最近 5 份回滚备份，同时保留手动查看凭据作为兜底。
-- 支持基于加密基准快照的自动双向三方合并（可配置冲突策略：最新优先 / 本地优先 / 远端优先），聊天记录支持双端消息按时间去重合并。
+- 支持基于加密基准快照的自动双向三方合并（存在冲突时手动选择 / 本地优先 / 远端优先），支持两阶段预览确认与逐项选择（保留本地 / 采用云端 / 跳过）。
+- 恢复前自动创建加密备份（保留最近 5 份，支持历史回滚），写入失败自动回滚并校验结果；检测到未完成事务时阻断后续修改操作。
 - 通过 GitHub 私有仓库上传和拉取快照，检测远端 SHA 版本冲突。
 - 加密保存本地连接配置与合并基准状态，提供独立管理页面及宿主运行时自检。
 
@@ -18,8 +19,8 @@ HanakoSync 是一款面向 [OpenHanako](https://github.com/liliMozi/openhanako) 
 
 适用宿主：OpenHanako 1.6.60-beta（v2 App）。
 
-1. 前往 [Actions 构建产物](https://github.com/SculptureTime/HanakoSync/actions/runs/48946189257)，下载 `HanakoSync-install`。
-2. 解压下载的外层 ZIP，找到 `HanakoSync-v0.1.8-install.zip`。
+1. 前往本仓库 [Actions 构建产物](https://github.com/SculptureTime/HanakoSync/actions) 下载最新构建的 `HanakoSync-install`。
+2. 解压下载的外层 ZIP，找到 `HanakoSync-v0.1.9-install.zip`。
 3. 在 OpenHanako 的扩展市场选择「本地安装」，导入该安装包。
 4. 安装完成后，从左侧导航栏打开 HanakoSync。
 
