@@ -1,8 +1,13 @@
-import {createHash,randomBytes} from 'node:crypto';
+import {createCipheriv,createDecipheriv,createHash,createHmac,randomBytes} from 'node:crypto';
 import {lstat,mkdir,readdir,readFile,rename,rm,stat,writeFile} from 'node:fs/promises';
-import {homedir} from 'node:os';
-import {dirname,join,resolve} from 'node:path';
-import {sanitizePortableExtensionRecord,sanitizePortablePreferences} from '../lib/host/adapter.js';
+import {dirname,join,relative,resolve} from 'node:path';
+import {
+  TX_STATES,
+  createEncryptedBackupStore,
+  createSyncJournal,
+  sanitizePortableExtensionRecord,
+  sanitizePortablePreferences,
+} from '../lib/host/adapter.js';
 
 const SEALED_PREFIX = 'HANA-SECRET-';
 const SUPPORTED_CATALOG_VERSIONS = new Set([1, 2]);
@@ -31,6 +36,79 @@ function isForbiddenHostRel(rel) {
   return FORBIDDEN_HOST_PREFIXES.some((p) => norm === p || norm.startsWith(p));
 }
 
+// 拒绝将 app-data、plugin-data 或 .runtime-tmp 误认为真实宿主目录
+function isRedirectedOrPrivateDir(dirPath) {
+  const norm = String(dirPath || '').replaceAll('\\', '/').toLowerCase();
+  return /(^|\/)(app-data|plugin-data|\.runtime-tmp)(\/|$)/.test(norm);
+}
+
+// 校验目标路径及其父目录链不存在符号链接或 Windows Junction，且严格位于 root 内
+async function assertNoSymlinkOrEscape(rootDir, relPath) {
+  const cleanRel = String(relPath || '').replaceAll('\\', '/').replace(/^\/+/, '');
+  if (!cleanRel || cleanRel.split('/').some((seg) => !seg || seg === '.' || seg === '..')) {
+    throw new Error('非法相对路径：' + String(relPath));
+  }
+  const absRoot = resolve(rootDir);
+  const absTarget = resolve(absRoot, cleanRel);
+  const relBack = relative(absRoot, absTarget).replaceAll('\\', '/');
+  if (!relBack || relBack.startsWith('..') || relBack.includes(':')) {
+    throw new Error('路径越界：' + String(relPath));
+  }
+  const parts = cleanRel.split('/');
+  let cur = absRoot;
+  for (const part of parts) {
+    cur = join(cur, part);
+    try {
+      const st = await lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error('检测到符号链接或目录联接（Junction），已拒绝访问：' + cur);
+      }
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        break;
+      }
+      throw error;
+    }
+  }
+  return absTarget;
+}
+
+// 加密 IPC 工具（与 lib/runtime-runner.js 共享同一 AES-256-GCM + 每任务派生密钥协议）
+function deriveJobKey(masterKey, jobId) {
+  return createHmac('sha256', masterKey).update('hanako-sync:runtime-ipc:v1:' + jobId).digest();
+}
+
+function decryptIpcEnvelope(rawText, masterKey, jobId) {
+  const env = JSON.parse(rawText);
+  if (!env || env.v !== 1 || env.alg !== 'aes-256-gcm' || env.jobId !== jobId) {
+    throw new Error('无效的受管运行时加密请求信封');
+  }
+  const key = deriveJobKey(masterKey, jobId);
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'base64'));
+    decipher.setAAD(Buffer.from('hanako-sync:runtime-ipc:v1:' + jobId));
+    decipher.setAuthTag(Buffer.from(env.tag, 'base64'));
+    const plain = Buffer.concat([decipher.update(Buffer.from(env.ct, 'base64')), decipher.final()]);
+    return JSON.parse(plain.toString('utf8'));
+  } finally {
+    key.fill(0);
+  }
+}
+
+function encryptIpcEnvelope(obj, masterKey, jobId) {
+  const key = deriveJobKey(masterKey, jobId);
+  try {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(Buffer.from('hanako-sync:runtime-ipc:v1:' + jobId));
+    const ct = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(obj), 'utf8')), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return JSON.stringify({v: 1, alg: 'aes-256-gcm', jobId, iv: iv.toString('base64'), tag: tag.toString('base64'), ct: ct.toString('base64')});
+  } finally {
+    key.fill(0);
+  }
+}
+
 // 原子写入文件：先写同目录临时文件再重命名，避免半写损坏
 async function atomicWriteBuffer(filePath, buf) {
   await mkdir(dirname(filePath), {recursive: true});
@@ -53,90 +131,85 @@ async function pathExists(p) {
   }
 }
 
-// 按官方 shared/data-home-pointer.cjs 规则解析真实 HANA_HOME（环境变量 > locators 指针 > 默认 ~/.hanako）
-async function resolveOfficialDataHome(explicitHostHome) {
-  if (typeof explicitHostHome === 'string' && explicitHostHome.trim()) {
-    return {hostHome: resolve(explicitHostHome.trim()), source: 'explicit', pointerPath: null};
+// 严格校验扩展传入的真实宿主目录（不再使用受管运行时重定向的 os.homedir() 猜测）
+async function validateHostHomeArg(explicitHostHome) {
+  if (typeof explicitHostHome !== 'string' || !explicitHostHome.trim()) {
+    throw new Error('缺少显式传入的真实宿主目录 hostHome（禁止使用受管运行时临时 homedir 推断）');
   }
-  const envHome = process.env.HANA_HOME || process.env.HANAKO_HOME || '';
-  if (envHome.trim()) {
-    return {hostHome: resolve(envHome.trim()), source: 'env', pointerPath: null};
+  const hostHome = resolve(explicitHostHome.trim());
+  if (isRedirectedOrPrivateDir(hostHome)) {
+    throw new Error('拒绝将 app-data / plugin-data / .runtime-tmp 识别为宿主数据目录：' + hostHome);
   }
-  const baseHome = homedir();
-  const locatorDirs = [];
-  if (process.platform === 'win32') {
-    const localAppData = (process.env.LOCALAPPDATA || '').trim() || join(baseHome, 'AppData', 'Local');
-    locatorDirs.push(join(localAppData, 'HanaAgent', 'locators'));
-  } else if (process.platform === 'darwin') {
-    locatorDirs.push(join(baseHome, 'Library', 'Application Support', 'HanaAgent', 'locators'));
-  } else {
-    const stateRoot = (process.env.XDG_STATE_HOME || '').trim() || (process.env.XDG_CONFIG_HOME || '').trim() || join(baseHome, '.local', 'state');
-    locatorDirs.push(join(stateRoot, 'HanaAgent', 'locators'));
+  const st = await lstat(hostHome);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error('宿主数据目录必须是真实常规目录（不允许符号链接/Junction）：' + hostHome);
   }
-  for (const dir of locatorDirs) {
-    let entries;
-    try {
-      entries = await readdir(dir, {withFileTypes: true});
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.json')) {
-        continue;
-      }
-      const pointerPath = join(dir, entry.name);
-      try {
-        const raw = await readFile(pointerPath, 'utf8');
-        const parsed = JSON.parse(raw);
-        if (parsed && parsed.version === 1 && typeof parsed.homeDir === 'string' && parsed.homeDir.trim()) {
-          const resolvedHome = resolve(parsed.homeDir.trim());
-          const st = await lstat(resolvedHome);
-          if (st.isDirectory()) {
-            return {hostHome: resolvedHome, source: 'locator-pointer', pointerPath};
-          }
-        }
-      } catch {
-        continue;
-      }
-    }
-  }
-  return {hostHome: resolve(join(baseHome, '.hanako')), source: 'default', pointerPath: null};
+  return hostHome;
 }
 
-// 仅检查 provider-catalog.json 的格式元信息与封存状态，绝不读取或输出任何凭据正文
-async function inspectProviderCatalogHeader(hostHome) {
+// 仅检查 provider-catalog.json 及 agents 目录的脱敏元信息，绝不输出任何凭据正文
+async function inspectHostMetadataReadonly(hostHome) {
+  const meta = {
+    exists: true,
+    sealed: false,
+    catalogVersion: null,
+    configuredProviderCount: 0,
+    enabledProviderCount: 0,
+    modelCount: 0,
+    agentCount: 0,
+    error: null,
+  };
   const catalogPath = join(hostHome, 'provider-catalog.json');
-  let raw;
   try {
-    raw = await readFile(catalogPath, 'utf8');
+    const raw = await readFile(catalogPath, 'utf8');
+    const trimmed = raw.trimStart();
+    if (trimmed.startsWith(SEALED_PREFIX)) {
+      meta.sealed = true;
+    } else {
+      const parsed = JSON.parse(raw);
+      const providers = parsed && typeof parsed.providers === 'object' && !Array.isArray(parsed.providers) ? parsed.providers : {};
+      meta.catalogVersion = typeof parsed?.catalogVersion === 'number' ? parsed.catalogVersion : null;
+      const entries = Object.values(providers);
+      meta.configuredProviderCount = entries.length;
+      meta.enabledProviderCount = entries.filter((p) => p && p.enabled !== false).length;
+      let modelTotal = 0;
+      for (const p of entries) {
+        if (Array.isArray(p?.models)) {
+          modelTotal += p.models.length;
+        }
+      }
+      meta.modelCount = modelTotal;
+    }
   } catch (error) {
     if (error?.code === 'ENOENT') {
-      return {exists: false, sealed: false, catalogVersion: null, providerCount: 0, error: null};
+      meta.exists = false;
+    } else {
+      meta.error = error?.code || 'CATALOG_READ_FAILED';
     }
-    return {exists: false, sealed: false, catalogVersion: null, providerCount: 0, error: error?.code || 'READ_FAILED'};
   }
-  const trimmed = raw.trimStart();
-  if (trimmed.startsWith(SEALED_PREFIX)) {
-    return {exists: true, sealed: true, catalogVersion: null, providerCount: 0, bytes: Buffer.byteLength(raw, 'utf8'), error: null};
+
+  const agentsDir = join(hostHome, 'agents');
+  if (await pathExists(agentsDir)) {
+    try {
+      const entries = await readdir(agentsDir, {withFileTypes: true});
+      let count = 0;
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.isSymbolicLink() || !isSafeRelSegment(entry.name)) {
+          continue;
+        }
+        if (await pathExists(join(agentsDir, entry.name, '.deleted-agent.json'))) {
+          continue;
+        }
+        count++;
+      }
+      meta.agentCount = count;
+    } catch {
+      // 忽略目录枚举异常，保留 0
+    }
   }
-  try {
-    const parsed = JSON.parse(raw);
-    const providers = parsed && typeof parsed.providers === 'object' && !Array.isArray(parsed.providers) ? parsed.providers : {};
-    const catalogVersion = typeof parsed?.catalogVersion === 'number' ? parsed.catalogVersion : null;
-    return {
-      exists: true,
-      sealed: false,
-      catalogVersion,
-      providerCount: Object.keys(providers).length,
-      bytes: Buffer.byteLength(raw, 'utf8'),
-      error: null,
-    };
-  } catch {
-    return {exists: true, sealed: false, catalogVersion: null, providerCount: 0, bytes: Buffer.byteLength(raw, 'utf8'), error: 'INVALID_JSON'};
-  }
+  return meta;
 }
 
-// 解析单条 provider-catalog.json 供应商记录，兼容 catalogVersion 1/2 的 snake_case 与 camelCase 字段
 function normalizeCatalogProvider(id, rawEntry, includeKeySet) {
   const entry = rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry) ? rawEntry : {};
   const isOAuth = /oauth|codex/i.test(id) || entry.authType === 'oauth';
@@ -190,7 +263,6 @@ function normalizeCatalogProvider(id, rawEntry, includeKeySet) {
   return provider;
 }
 
-// 递归读取非敏感文本文件目录（用于 Skills）
 async function collectSkillFiles(dir, relPrefix = '', depth = 0, out = {}) {
   if (depth > 4) {
     return out;
@@ -220,47 +292,43 @@ async function collectSkillFiles(dir, relPrefix = '', depth = 0, out = {}) {
   return out;
 }
 
-// P1 完整只读配置采集：严格遵守封存安全闸、OAuth 排除、plugin_private 排除及扩展清单过滤
 async function handleCollect(req) {
-  const resolved = await resolveOfficialDataHome(req.hostHome);
-  const hostHome = resolved.hostHome;
+  const hostHome = await validateHostHomeArg(req.hostHome);
   const domainSet = new Set(Array.isArray(req.domains) ? req.domains : ['providers', 'agents', 'settings', 'extensions']);
   const includeKeySet = new Set(Array.isArray(req.includeKeys) ? req.includeKeys : []);
   const fileHashes = {};
+  const absentPaths = [];
   const warnings = [];
   const domainStatus = {};
   const domainMeta = {};
   const result = {
-    dataHome: resolved,
+    dataHome: {path: hostHome, source: req.hostHomeSource || 'explicit'},
     providers: [],
     agents: [],
     settings: {},
     extensions: [],
     skills: [],
     fileHashes,
+    absentPaths,
     warnings,
     domainStatus,
     domainMeta,
   };
 
-  if (!(await pathExists(hostHome))) {
-    throw new Error('宿主数据目录不存在：' + hostHome);
-  }
-
-  // 1. 供应商与模型（权威事实源：provider-catalog.json）
   if (domainSet.has('providers')) {
-    const catalogPath = join(hostHome, 'provider-catalog.json');
+    const catalogPath = await assertNoSymlinkOrEscape(hostHome, 'provider-catalog.json');
     if (!(await pathExists(catalogPath))) {
+      absentPaths.push('provider-catalog.json');
       domainStatus.providers = 'complete';
-      domainMeta.providers = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', sealed: false, catalogVersion: null, configuredCount: 0};
+      domainMeta.providers = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', sealed: false, catalogVersion: null, configuredCount: 0, enabledCount: 0, modelCount: 0};
     } else {
       const rawBuf = await readFile(catalogPath);
       const rawText = rawBuf.toString('utf8');
       fileHashes['provider-catalog.json'] = sha256(rawBuf);
       if (rawText.trimStart().startsWith(SEALED_PREFIX)) {
         domainStatus.providers = 'sealed';
-        domainMeta.providers = {sourceMode: 'sealed-blocked', effectMode: 'RESTART_REQUIRED', sealed: true, catalogVersion: null, configuredCount: 0};
-        warnings.push('provider-catalog.json 已启用 HANA-SECRET 封存，已拒绝离线解码，将回退使用官方 SDK 只读采集');
+        domainMeta.providers = {sourceMode: 'sealed-blocked', effectMode: 'RESTART_REQUIRED', sealed: true, catalogVersion: null, configuredCount: 0, enabledCount: 0, modelCount: 0};
+        warnings.push('provider-catalog.json 已启用 HANA-SECRET 封存，已拒绝离线解码，将回退使用官方 SDK 只读投影');
       } else {
         const parsed = JSON.parse(rawText);
         const cv = parsed?.catalogVersion;
@@ -282,13 +350,13 @@ async function handleCollect(req) {
           catalogVersion: cv,
           configuredCount: list.length,
           enabledCount: list.filter((p) => p.enabled).length,
+          modelCount: list.reduce((sum, p) => sum + p.models.length, 0),
           withKeyCount: list.filter((p) => p.hasApiKey).length,
         };
       }
     }
   }
 
-  // 2. 普通用户助手完整配置（跳过 retired tombstone 与 plugin_private）
   if (domainSet.has('agents')) {
     const agentsDir = join(hostHome, 'agents');
     if (await pathExists(agentsDir)) {
@@ -309,10 +377,11 @@ async function handleCollect(req) {
           if (!(await pathExists(full))) {
             continue;
           }
-          const buf = await readFile(full);
-          if (buf.length > MAX_TEXT_BYTES) {
+          const st = await lstat(full);
+          if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_TEXT_BYTES) {
             continue;
           }
+          const buf = await readFile(full);
           const text = buf.toString('utf8');
           if (fileName === 'config.yaml' && /visibility:\s*["']?plugin_private["']?/i.test(text)) {
             isPrivate = true;
@@ -351,7 +420,6 @@ async function handleCollect(req) {
     domainMeta.agents = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', count: result.agents.length};
   }
 
-  // 3. 全局可移植设置（仅读取与白名单过滤，写回标记为 OFFLINE_REQUIRED）
   if (domainSet.has('settings')) {
     const prefPath = join(hostHome, 'user', 'preferences.json');
     if (await pathExists(prefPath)) {
@@ -369,10 +437,9 @@ async function handleCollect(req) {
       }
     }
     domainStatus.settings = 'complete';
-    domainMeta.settings = {sourceMode: 'runtime-complete', effectMode: 'OFFLINE_REQUIRED'};
+    domainMeta.settings = {sourceMode: 'runtime-complete', effectMode: 'OFFLINE_REQUIRED', count: Object.keys(result.settings).length};
   }
 
-  // 4. 扩展安装清单（仅读 extensions/installs.json 并经 sanitizePortableExtensionRecord 过滤，绝不扫描其他扩展私有数据目录）
   if (domainSet.has('extensions')) {
     const installsPath = join(hostHome, 'extensions', 'installs.json');
     if (await pathExists(installsPath)) {
@@ -394,7 +461,6 @@ async function handleCollect(req) {
     domainMeta.extensions = {sourceMode: 'runtime-complete', effectMode: 'UNSUPPORTED', count: result.extensions.length};
   }
 
-  // 5. Skills（仅在显式勾选时采集，强制过滤 .api_key/.env/*.key）
   if (domainSet.has('skills')) {
     const skillsDir = join(hostHome, 'skills');
     if (await pathExists(skillsDir)) {
@@ -419,7 +485,6 @@ async function handleCollect(req) {
   return result;
 }
 
-// 将快照供应商合并写回 provider-catalog.json（保持 catalogVersion 1/2 兼容，保留目标设备独有项与未授权本地 Key）
 function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKeys = true, replace = false} = {}) {
   const existingCatalogVersion = existingObj && typeof existingObj.catalogVersion === 'number' ? existingObj.catalogVersion : 2;
   if (!SUPPORTED_CATALOG_VERSIONS.has(existingCatalogVersion)) {
@@ -467,29 +532,31 @@ function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKey
   };
 }
 
-// P2 事务化写入：写前预检（封存/版本/哈希）→ 落盘备份与事务日志 → 原子写入 → 回读校验 → 失败全量回滚
+// 统一使用现有 createEncryptedBackupStore（加密落盘，绝不留明文备份）与 createSyncJournal（统一 sync-journal.json）
 async function handleApply(req) {
-  const resolved = await resolveOfficialDataHome(req.hostHome);
-  const hostHome = resolved.hostHome;
+  const hostHome = await validateHostHomeArg(req.hostHome);
+  const dataDir = resolve(String(req.dataDir || ''));
+  if (!dataDir) {
+    throw new Error('缺少 App 私有数据目录 dataDir');
+  }
   const domains = Array.isArray(req.domains) ? req.domains : [];
   const snapshot = req.snapshot || {};
   const expectedHashes = req.expectedHashes && typeof req.expectedHashes === 'object' ? req.expectedHashes : {};
-  const backupDir = resolve(String(req.backupDir || ''));
-  const journalPath = resolve(String(req.journalPath || ''));
-  if (!backupDir || !journalPath) {
-    throw new Error('缺少事务 backupDir 或 journalPath');
-  }
+  const expectedAbsentSet = new Set(Array.isArray(req.expectedAbsent) ? req.expectedAbsent : []);
+  const txId = String(req.txId || randomBytes(8).toString('hex'));
 
   const operations = [];
   const skipped = [];
   const appliedDomains = [];
   let restartRequired = false;
 
-  // 1. 供应商（仅更新事实源 provider-catalog.json，不盲目写派生 models.json）
   if (domains.includes('providers') && Array.isArray(snapshot.providers)) {
-    const catalogPath = join(hostHome, 'provider-catalog.json');
+    const catalogPath = await assertNoSymlinkOrEscape(hostHome, 'provider-catalog.json');
     let existingObj = null;
     if (await pathExists(catalogPath)) {
+      if (expectedAbsentSet.has('provider-catalog.json')) {
+        throw new Error('并发冲突：provider-catalog.json 在预览确认后被新建，已中止写入');
+      }
       const rawBuf = await readFile(catalogPath);
       const liveHash = sha256(rawBuf);
       if (expectedHashes['provider-catalog.json'] && expectedHashes['provider-catalog.json'] !== liveHash) {
@@ -500,6 +567,8 @@ async function handleApply(req) {
         throw new Error('目标 provider-catalog.json 已启用 HANA-SECRET 封存，禁止在线覆盖或破拆');
       }
       existingObj = JSON.parse(rawText);
+    } else if (expectedHashes['provider-catalog.json']) {
+      throw new Error('并发冲突：provider-catalog.json 在确认期间已被删除，已中止写入');
     }
     const nextObj = mergeProviderCatalogPayload(existingObj, snapshot.providers, {
       includeKeys: req.includeKeys !== false,
@@ -508,13 +577,13 @@ async function handleApply(req) {
     operations.push({
       relPath: 'provider-catalog.json',
       buf: Buffer.from(JSON.stringify(nextObj, null, 2) + '\n', 'utf8'),
+      binary: false,
       effectMode: 'RESTART_REQUIRED',
     });
     appliedDomains.push('providers');
     restartRequired = true;
   }
 
-  // 2. 普通用户助手完整配置（config.yaml + 人格 Markdown + 头像，跳过 plugin_private）
   if (domains.includes('agents') && Array.isArray(snapshot.agents)) {
     for (const agent of snapshot.agents) {
       if (!agent?.id || !isSafeRelSegment(agent.id)) {
@@ -531,14 +600,20 @@ async function handleApply(req) {
             continue;
           }
           const relPath = 'agents/' + agent.id + '/' + fileName;
-          const full = join(hostHome, relPath);
-          if (expectedHashes[relPath] && (await pathExists(full))) {
-            const liveHash = sha256(await readFile(full));
-            if (liveHash !== expectedHashes[relPath]) {
-              throw new Error(relPath + ' 在确认期间已被修改，已中止写入');
+          const full = await assertNoSymlinkOrEscape(hostHome, relPath);
+          const existsNow = await pathExists(full);
+          if (expectedAbsentSet.has(relPath) && existsNow) {
+            throw new Error('并发冲突：' + relPath + ' 在预览确认后被新建，已中止写入');
+          }
+          if (expectedHashes[relPath]) {
+            if (!existsNow) {
+              throw new Error('并发冲突：' + relPath + ' 在确认期间已被删除，已中止写入');
+            }
+            if (sha256(await readFile(full)) !== expectedHashes[relPath]) {
+              throw new Error(relPath + ' 在确认期间已被修改（哈希不一致），已中止写入');
             }
           }
-          operations.push({relPath, buf: Buffer.from(content, 'utf8'), effectMode: 'RESTART_REQUIRED'});
+          operations.push({relPath, buf: Buffer.from(content, 'utf8'), binary: false, effectMode: 'RESTART_REQUIRED'});
         }
       }
       if (agent.avatars && typeof agent.avatars === 'object') {
@@ -546,11 +621,13 @@ async function handleApply(req) {
           if (!isSafeRelSegment(avName) || !/\.(png|jpg|jpeg|webp|svg)$/i.test(avName) || typeof b64 !== 'string') {
             continue;
           }
+          const relPath = 'agents/' + agent.id + '/avatars/' + avName;
+          await assertNoSymlinkOrEscape(hostHome, relPath);
           const buf = Buffer.from(b64, 'base64');
           if (buf.length > MAX_AVATAR_BYTES) {
             continue;
           }
-          operations.push({relPath: 'agents/' + agent.id + '/avatars/' + avName, buf, effectMode: 'LIVE'});
+          operations.push({relPath, buf, binary: true, effectMode: 'LIVE'});
         }
       }
     }
@@ -560,17 +637,13 @@ async function handleApply(req) {
     }
   }
 
-  // 3. 全局设置（OFFLINE_REQUIRED：首版仅支持读取/备份/对比，禁止在线写入以防被 PreferencesManager._cache 覆盖）
   if (domains.includes('settings')) {
     skipped.push({domain: 'settings', reason: 'OFFLINE_REQUIRED：user/preferences.json 存在宿主运行期整文件内存缓存覆盖风险，首版仅支持读取、备份和对比'});
   }
-
-  // 4. 扩展清单（UNSUPPORTED：禁止直接覆盖 extensions/installs.json）
   if (domains.includes('extensions')) {
     skipped.push({domain: 'extensions', reason: 'UNSUPPORTED：extensions/installs.json 含本机安装批准记录，仅支持清单备份与对比'});
   }
 
-  // 5. Skills（LIVE：宿主自带 fs.watch 热重载，过滤密钥文件）
   if (domains.includes('skills') && Array.isArray(snapshot.skills)) {
     for (const sk of snapshot.skills) {
       if (!sk?.id || !isSafeRelSegment(sk.id) || !sk.files || typeof sk.files !== 'object') {
@@ -582,7 +655,9 @@ async function handleApply(req) {
         if (!cleanSub || cleanSub.includes('..') || FORBIDDEN_SECRET_FILE_RE.test(baseName) || typeof content !== 'string') {
           continue;
         }
-        operations.push({relPath: 'skills/' + sk.id + '/' + cleanSub, buf: Buffer.from(content, 'utf8'), effectMode: 'LIVE'});
+        const relPath = 'skills/' + sk.id + '/' + cleanSub;
+        await assertNoSymlinkOrEscape(hostHome, relPath);
+        operations.push({relPath, buf: Buffer.from(content, 'utf8'), binary: false, effectMode: 'LIVE'});
       }
     }
     if (operations.some((op) => op.relPath.startsWith('skills/'))) {
@@ -597,50 +672,62 @@ async function handleApply(req) {
   }
 
   if (operations.length === 0) {
-    return {
-      ok: true,
-      appliedDomains: [],
-      writtenFiles: [],
-      skipped,
-      restartRequired: false,
-      state: 'NOOP',
-      dataHome: resolved,
-    };
+    return {ok: true, appliedDomains: [], writtenFiles: [], skipped, restartRequired: false, state: 'NOOP', dataHome: {path: hostHome}};
   }
 
-  // 事务阶段 1：写入完整写前备份与持久化事务日志
-  await mkdir(backupDir, {recursive: true});
-  const backupManifest = {hostHome, createdAt: new Date().toISOString(), existing: [], absent: []};
+  // 事务阶段 1：复用现有加密备份库（零明文落盘）与统一 sync-journal.json
+  const backupStore = createEncryptedBackupStore(dataDir);
+  const journal = createSyncJournal(dataDir);
+  const backupFiles = {};
+  const absentBefore = [];
+  const origRawMap = new Map();
+  const origHashMap = new Map();
+
   for (const op of operations) {
-    const full = join(hostHome, op.relPath);
+    const full = await assertNoSymlinkOrEscape(hostHome, op.relPath);
     if (await pathExists(full)) {
       const oldBuf = await readFile(full);
-      const bakFile = join(backupDir, 'files', op.relPath);
-      await atomicWriteBuffer(bakFile, oldBuf);
-      backupManifest.existing.push({relPath: op.relPath, sha256: sha256(oldBuf)});
+      origRawMap.set(op.relPath, oldBuf);
+      origHashMap.set(op.relPath, sha256(oldBuf));
+      if (!op.binary) {
+        backupFiles[op.relPath] = oldBuf.toString('utf8');
+      }
     } else {
-      backupManifest.absent.push(op.relPath);
+      absentBefore.push(op.relPath);
     }
   }
-  await atomicWriteBuffer(join(backupDir, 'manifest.json'), Buffer.from(JSON.stringify(backupManifest, null, 2), 'utf8'));
-  await atomicWriteBuffer(journalPath, Buffer.from(JSON.stringify({
-    state: 'APPLYING',
-    hostHome,
-    backupDir,
-    appliedDomains,
-    startedAt: new Date().toISOString(),
-  }, null, 2), 'utf8'));
 
-  // 事务阶段 2：逐文件原子写入 + 回读哈希校验；任一失败立即全量回滚
+  const backupMeta = await backupStore.create({
+    hostHome,
+    reason: req.reason || 'runtime-apply',
+    files: backupFiles,
+    absentPaths: absentBefore,
+  });
+
+  await journal.write({
+    txId,
+    type: 'runtime-apply',
+    state: TX_STATES.APPLYING,
+    startedAt: new Date().toISOString(),
+    backupId: backupMeta.id,
+    hostHome,
+    appliedDomains,
+  });
+
+  // 事务阶段 2：逐文件原子写入 + 回读校验；失败时安全回滚（不覆盖第三方随后修改的文件）
   const written = [];
   const writtenHashes = {};
   try {
     for (let idx = 0; idx < operations.length; idx++) {
       const op = operations[idx];
       if (typeof req.failAtIndex === 'number' && req.failAtIndex === idx) {
+        if (typeof req.simulateExternalEditRel === 'string' && req.simulateExternalEditRel) {
+          const extTarget = await assertNoSymlinkOrEscape(hostHome, req.simulateExternalEditRel);
+          await atomicWriteBuffer(extTarget, Buffer.from('{"thirdPartyEdit":true}\n', 'utf8'));
+        }
         throw new Error('模拟第 ' + idx + ' 个文件写入失败');
       }
-      const full = join(hostHome, op.relPath);
+      const full = await assertNoSymlinkOrEscape(hostHome, op.relPath);
       const expectHash = sha256(op.buf);
       await atomicWriteBuffer(full, op.buf);
       const actualHash = sha256(await readFile(full));
@@ -652,62 +739,76 @@ async function handleApply(req) {
     }
   } catch (writeErr) {
     let rollbackVerified = true;
-    for (const item of [...backupManifest.existing].reverse()) {
+    for (const rel of [...written].reverse()) {
       try {
-        const bakBuf = await readFile(join(backupDir, 'files', item.relPath));
-        const target = join(hostHome, item.relPath);
-        await atomicWriteBuffer(target, bakBuf);
-        if (sha256(await readFile(target)) !== item.sha256) {
-          rollbackVerified = false;
+        const target = await assertNoSymlinkOrEscape(hostHome, rel);
+        // 安全回滚检查：仅当目标文件当前内容仍等于本次写入的哈希时才回滚，防止覆盖第三方随后修改的文件
+        if (await pathExists(target)) {
+          const liveNowHash = sha256(await readFile(target));
+          if (liveNowHash !== writtenHashes[rel]) {
+            rollbackVerified = false;
+            continue;
+          }
+        }
+        if (origRawMap.has(rel)) {
+          const oldBuf = origRawMap.get(rel);
+          await atomicWriteBuffer(target, oldBuf);
+          if (sha256(await readFile(target)) !== origHashMap.get(rel)) {
+            rollbackVerified = false;
+          }
+        } else {
+          await rm(target, {force: true});
+          if (await pathExists(target)) {
+            rollbackVerified = false;
+          }
         }
       } catch {
         rollbackVerified = false;
       }
     }
-    for (const rel of [...backupManifest.absent].reverse()) {
-      try {
-        await rm(join(hostHome, rel), {force: true});
-        if (await pathExists(join(hostHome, rel))) {
-          rollbackVerified = false;
-        }
-      } catch {
-        rollbackVerified = false;
-      }
-    }
-    const failState = rollbackVerified ? 'ROLLED_BACK' : 'RECOVERY_REQUIRED';
-    await atomicWriteBuffer(journalPath, Buffer.from(JSON.stringify({
+    const failState = rollbackVerified ? TX_STATES.ROLLED_BACK : TX_STATES.RECOVERY_REQUIRED;
+    await journal.write({
+      txId,
+      type: 'runtime-apply',
       state: failState,
+      startedAt: new Date().toISOString(),
+      backupId: backupMeta.id,
       hostHome,
-      backupDir,
-      error: writeErr?.message || String(writeErr),
-      updatedAt: new Date().toISOString(),
-    }, null, 2), 'utf8'));
-    throw new Error('事务写入失败（' + (writeErr?.message || 'unknown') + '），状态：' + failState);
+      error: '受管脚本事务写入失败（' + (writeErr?.message || 'unknown') + '）；状态：' + failState,
+    });
+    const err = new Error('事务写入失败（' + (writeErr?.message || 'unknown') + '），状态：' + failState);
+    err.txState = failState;
+    throw err;
   }
 
-  const finalState = restartRequired ? 'PENDING_RESTART' : 'COMPLETED';
-  await atomicWriteBuffer(journalPath, Buffer.from(JSON.stringify({
+  const finalState = restartRequired ? TX_STATES.LOCAL_APPLIED : TX_STATES.COMPLETED;
+  await journal.write({
+    txId,
+    type: 'runtime-apply',
     state: finalState,
+    startedAt: new Date().toISOString(),
+    backupId: backupMeta.id,
     hostHome,
-    backupDir,
     appliedDomains,
     writtenFiles: written,
-    updatedAt: new Date().toISOString(),
-  }, null, 2), 'utf8'));
+    restartRequired,
+  });
 
   return {
     ok: true,
+    txId,
+    backupId: backupMeta.id,
     appliedDomains,
     writtenFiles: written,
     writtenHashes,
     skipped,
     restartRequired,
-    state: finalState,
-    dataHome: resolved,
+    state: restartRequired ? 'PENDING_RESTART' : 'COMPLETED',
+    dataHome: {path: hostHome},
   };
 }
 
-// P0 隔离目录最小化运行时探测
+// P0 隔离目录最小化探测：真实宿主目录缺失/非法时如实标记 host-home-readonly-inspect 为 ok:false
 async function handleProbe(req) {
   if (typeof req.simulateDelayMs === 'number' && req.simulateDelayMs > 0) {
     await new Promise((resolveTimer) => setTimeout(resolveTimer, Math.min(req.simulateDelayMs, 30000)));
@@ -719,11 +820,13 @@ async function handleProbe(req) {
   if (!probeRoot) {
     throw new Error('缺少隔离探测目录 probeDir');
   }
-  const resolved = await resolveOfficialDataHome(req.hostHome);
-  const normalizedHome = resolved.hostHome.toLowerCase();
-  const normalizedProbe = probeRoot.toLowerCase();
-  if (normalizedProbe === normalizedHome || normalizedProbe.startsWith(normalizedHome + '\\') || normalizedProbe.startsWith(normalizedHome + '/')) {
-    throw new Error('P0 探测目录不得位于真实宿主数据目录内');
+  const rawHostHome = typeof req.hostHome === 'string' && req.hostHome.trim() ? resolve(req.hostHome.trim()) : '';
+  if (rawHostHome) {
+    const normalizedHome = rawHostHome.toLowerCase();
+    const normalizedProbe = probeRoot.toLowerCase();
+    if (normalizedProbe === normalizedHome || normalizedProbe.startsWith(normalizedHome + '\\') || normalizedProbe.startsWith(normalizedHome + '/')) {
+      throw new Error('P0 探测目录不得位于真实宿主数据目录内');
+    }
   }
 
   const runDir = join(probeRoot, 'run-' + Date.now() + '-' + randomBytes(4).toString('hex'));
@@ -762,18 +865,25 @@ async function handleProbe(req) {
     const updatedBack = await readFile(jsonPath, 'utf8');
     checks.push({id: 'atomic-overwrite', ok: updatedBack === updatedJson, detail: updatedBack === updatedJson ? '同目录临时文件原子替换成功' : '原子替换失败'});
 
-    let homeExists = false;
+    // 真实宿主目录只读元信息检查：目录不存在、非法或读取失败时必须如实标记 ok:false
+    let hostCheckOk = false;
+    let hostDetail = '';
+    let hostMeta = null;
     try {
-      homeExists = (await stat(resolved.hostHome)).isDirectory();
-    } catch {
-      homeExists = false;
+      const validHome = await validateHostHomeArg(req.hostHome);
+      hostMeta = await inspectHostMetadataReadonly(validHome);
+      if (hostMeta.error) {
+        hostCheckOk = false;
+        hostDetail = '宿主目录读取异常：' + hostMeta.error;
+      } else {
+        hostCheckOk = true;
+        hostDetail = '定位成功（' + (req.hostHomeSource || 'explicit') + '），catalogVersion=' + String(hostMeta.catalogVersion) + '，sealed=' + String(hostMeta.sealed) + '，供应商=' + hostMeta.configuredProviderCount + '（已启用 ' + hostMeta.enabledProviderCount + '），模型=' + hostMeta.modelCount + '，助手=' + hostMeta.agentCount;
+      }
+    } catch (error) {
+      hostCheckOk = false;
+      hostDetail = error?.message || '宿主目录无效或不存在';
     }
-    const catalogMeta = homeExists ? await inspectProviderCatalogHeader(resolved.hostHome) : {exists: false, sealed: false, catalogVersion: null, providerCount: 0, error: null};
-    checks.push({
-      id: 'host-home-readonly-inspect',
-      ok: true,
-      detail: homeExists ? ('定位成功（' + resolved.source + '），catalogVersion=' + String(catalogMeta.catalogVersion) + '，sealed=' + String(catalogMeta.sealed) + '，providers=' + catalogMeta.providerCount) : '未找到宿主数据目录（不影响独立目录测试）',
-    });
+    checks.push({id: 'host-home-readonly-inspect', ok: hostCheckOk, detail: hostDetail});
 
     const passed = checks.filter((c) => c.ok).length;
     return {
@@ -782,7 +892,7 @@ async function handleProbe(req) {
       total: checks.length,
       checks,
       runtime: {nodeVersion: process.version, platform: process.platform, arch: process.arch, pid: process.pid},
-      dataHome: {path: resolved.hostHome, source: resolved.source, exists: homeExists, providerCatalog: catalogMeta},
+      dataHome: {path: rawHostHome || null, source: req.hostHomeSource || 'unknown', exists: hostCheckOk, metadata: hostMeta},
     };
   } finally {
     await rm(runDir, {recursive: true, force: true}).catch(() => {});
@@ -790,34 +900,49 @@ async function handleProbe(req) {
 }
 
 async function main() {
-  const [reqPath, resPath] = process.argv.slice(2);
-  if (!reqPath || !resPath) {
-    process.stderr.write('Missing reqPath or resPath\n');
+  const [reqEncPath, resEncPath, keyPath, jobId] = process.argv.slice(2);
+  if (!reqEncPath || !resEncPath || !keyPath || !jobId) {
+    process.stderr.write('Missing encrypted IPC arguments\n');
     process.exit(2);
   }
-  let req;
+  let masterKey;
   try {
-    req = JSON.parse(await readFile(reqPath, 'utf8'));
-  } catch (error) {
-    await atomicWriteBuffer(resPath, Buffer.from(JSON.stringify({ok: false, error: '请求文件读取失败：' + (error?.message || 'unknown')}), 'utf8'));
-    process.exit(1);
-  }
-  try {
-    let result;
-    if (req.action === 'probe') {
-      result = await handleProbe(req);
-    } else if (req.action === 'collect') {
-      result = await handleCollect(req);
-    } else if (req.action === 'apply') {
-      result = await handleApply(req);
-    } else {
-      throw new Error('不支持的运行时动作：' + String(req.action || 'empty'));
+    masterKey = await readFile(keyPath);
+    if (masterKey.length !== 32) {
+      throw new Error('Invalid IPC key length');
     }
-    await atomicWriteBuffer(resPath, Buffer.from(JSON.stringify({ok: true, data: result}), 'utf8'));
-    process.exit(0);
-  } catch (error) {
-    await atomicWriteBuffer(resPath, Buffer.from(JSON.stringify({ok: false, error: error?.message || String(error)}), 'utf8'));
-    process.exit(1);
+  } catch {
+    process.stderr.write('Failed to load IPC key\n');
+    process.exit(2);
+  }
+
+  try {
+    let req;
+    try {
+      req = decryptIpcEnvelope(await readFile(reqEncPath, 'utf8'), masterKey, jobId);
+    } catch (error) {
+      await atomicWriteBuffer(resEncPath, Buffer.from(encryptIpcEnvelope({ok: false, error: '加密请求解密失败：' + (error?.message || 'unknown')}, masterKey, jobId), 'utf8'));
+      process.exit(1);
+    }
+    try {
+      let result;
+      if (req.action === 'probe') {
+        result = await handleProbe(req);
+      } else if (req.action === 'collect') {
+        result = await handleCollect(req);
+      } else if (req.action === 'apply') {
+        result = await handleApply(req);
+      } else {
+        throw new Error('不支持的运行时动作：' + String(req.action || 'empty'));
+      }
+      await atomicWriteBuffer(resEncPath, Buffer.from(encryptIpcEnvelope({ok: true, data: result}, masterKey, jobId), 'utf8'));
+      process.exit(0);
+    } catch (error) {
+      await atomicWriteBuffer(resEncPath, Buffer.from(encryptIpcEnvelope({ok: false, error: error?.message || String(error), txState: error?.txState || null}, masterKey, jobId), 'utf8'));
+      process.exit(1);
+    }
+  } finally {
+    masterKey.fill(0);
   }
 }
 

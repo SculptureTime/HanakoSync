@@ -120,9 +120,9 @@ test('P0-1: runtime probe validates JSON/YAML/Markdown/CJK path/PNG atomic write
     assert.equal(res.ok, true);
     assert.equal(res.passed, 6);
     assert.equal(res.total, 6);
-    assert.equal(res.dataHome.providerCatalog.catalogVersion, 2);
-    assert.equal(res.dataHome.providerCatalog.sealed, false);
-    assert.equal(res.dataHome.providerCatalog.providerCount, 1);
+    assert.equal(res.dataHome.metadata.catalogVersion, 2);
+    assert.equal(res.dataHome.metadata.sealed, false);
+    assert.equal(res.dataHome.metadata.configuredProviderCount, 1);
     assert(!JSON.stringify(res).includes('sk-must-not-leak'));
   } finally {
     await rm(work, {recursive: true, force: true});

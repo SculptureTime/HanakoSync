@@ -152,6 +152,8 @@ export async function apply(ctx) {
         includeKeys: b.restoreKeys !== false,
         replace: true,
         reason: 'sync',
+        expectedHashes: localSnapshot._runtimeMeta?.fileHashes || {},
+        expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
         writeHook: b.writeHook || null,
         rollbackHook: b.rollbackHook || null,
         finalizeJournal: false,
@@ -367,7 +369,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.0'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.1'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -507,18 +509,43 @@ export async function apply(ctx) {
         includeKeys: Array.isArray(b.includeKeys) ? b.includeKeys : [],
       }),
     }));
-    route('runtime.apply', async (b) => {
+    route('runtime.preview', async (b) => {
       await assertNoPendingRecovery();
-      if (b.confirm !== true) {
-        throw new SyncError('需明确确认后才能通过受管脚本写入配置');
-      }
-      const applied = await runRuntimeApply(ctx, {
-        hostHome: b.hostHome || null,
-        domains: Array.isArray(b.domains) ? b.domains : [],
+      const domains = normalizeDomains(Array.isArray(b.domains) ? b.domains : ['providers', 'agents']);
+      const collected = await runRuntimeCollect(ctx, {hostHome: b.hostHome || null, domains, includeKeys: []});
+      const planId = storePlan({
+        type: 'runtime-apply',
+        hostHome: collected.dataHome?.path || b.hostHome || null,
+        domains,
         snapshot: b.snapshot || {},
-        expectedHashes: b.expectedHashes || {},
+        expectedHashes: collected.fileHashes || {},
+        expectedAbsent: collected.absentPaths || [],
         includeKeys: b.includeKeys !== false,
         replace: b.replace === true,
+      });
+      return {
+        planId,
+        dataHome: collected.dataHome,
+        domains,
+        fileHashesCount: Object.keys(collected.fileHashes || {}).length,
+        absentPathsCount: (collected.absentPaths || []).length,
+      };
+    });
+    route('runtime.apply', async (b) => {
+      await assertNoPendingRecovery();
+      if (typeof b.planId !== 'string' || !b.planId) {
+        throw new SyncError('真实写入必须绑定已确认的预览计划 planId，不允许仅凭 confirm 直接执行任意写入');
+      }
+      const plan = consumePlan(b.planId, 'runtime-apply');
+      const applied = await runRuntimeApply(ctx, {
+        hostHome: plan.hostHome,
+        domains: plan.domains,
+        snapshot: plan.snapshot,
+        expectedHashes: plan.expectedHashes,
+        expectedAbsent: plan.expectedAbsent,
+        includeKeys: plan.includeKeys,
+        replace: plan.replace,
+        reason: 'runtime-apply',
       });
       return {applied};
     });
@@ -977,7 +1004,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.0',
+            version: '0.2.1',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

@@ -307,14 +307,27 @@ bind('list', async () => {
   const layers = host.layers || {};
   const sdkText = host.sdkSyncAvailable ? 'SDK 可用' : 'SDK 不可用';
   const resText = layers.resourceIo?.available ? 'ResourceIO 可用' : 'ResourceIO 不可用';
+  const rtText = host.runtimeAvailable
+    ? '受管脚本可用'
+    : ('受管脚本：' + (layers.runtime?.state || '未就绪'));
   const fsText = layers.nodeFs?.hostHomeWritable
     ? 'Node FS 可读写'
     : (layers.nodeFs?.kind === 'access_denied' ? 'Node FS 沙箱隔离（正常）' : 'Node FS 不可用');
+  const ps = r.snapshot.providerStats;
+  const statsLine = ps
+    ? '\n供应商/模型统计：已配置供应商 ' + ps.configuredProviders + '（已启用 ' + ps.enabledProviders + ' / 当前可用 ' + ps.availableProviders + '） · 已配置模型 ' + ps.configuredModels + '（当前可用 ' + ps.availableModels + '） · 来源 ' + ps.sourceMode
+    : '';
+  const homeLine = '\n真实数据目录：' + (r.snapshot.dataHome?.path || host.hostHome || '未定位') + '（' + (r.snapshot.dataHome?.source || host.source || 'unknown') + '）';
+  const domainStatusLine = r.snapshot.domainStatus
+    ? '\n采集完整度：' + Object.entries(r.snapshot.domainStatus).map(([k, v]) => k + '=' + v).join(' · ')
+    : '';
   const capSummary = host.domainCapabilities
-    ? '\n分域写回能力：' + Object.entries(host.domainCapabilities).map(([k, v]) => k + '(' + (v.read ? '读' : '-') + '/' + (v.write ? '写' : '仅备份') + ')').join(' · ')
+    ? '\n分域能力与生效：' + Object.entries(host.domainCapabilities).map(([k, v]) => k + '(' + (v.read ? '读' : '-') + '/' + (v.write ? '写' : '仅备份') + ':' + (v.effectMode || '-') + ')').join(' · ')
     : '';
   $('local-summary').textContent = formatDomains(r.snapshot.domains)
-    + '\n运行通道：' + sdkText + ' · ' + resText + ' · ' + fsText + capSummary;
+    + statsLine + homeLine
+    + '\n运行通道：' + sdkText + ' · ' + resText + ' · ' + rtText + ' · ' + fsText
+    + domainStatusLine + capSummary;
   $('providers').replaceChildren(...r.snapshot.providers.map((p) => {
     const l = document.createElement('label');
     const i = document.createElement('input');
