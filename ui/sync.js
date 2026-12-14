@@ -303,8 +303,18 @@ bind('list', async () => {
   }
   const selected = new Set(keys());
   const r = await req('list', {domains});
+  const host = r.host || {};
+  const layers = host.layers || {};
+  const sdkText = host.sdkSyncAvailable ? 'SDK 可用' : 'SDK 不可用';
+  const resText = layers.resourceIo?.available ? 'ResourceIO 可用' : 'ResourceIO 不可用';
+  const fsText = layers.nodeFs?.hostHomeWritable
+    ? 'Node FS 可读写'
+    : (layers.nodeFs?.kind === 'access_denied' ? 'Node FS 沙箱隔离（正常）' : 'Node FS 不可用');
+  const capSummary = host.domainCapabilities
+    ? '\n分域写回能力：' + Object.entries(host.domainCapabilities).map(([k, v]) => k + '(' + (v.read ? '读' : '-') + '/' + (v.write ? '写' : '仅备份') + ')').join(' · ')
+    : '';
   $('local-summary').textContent = formatDomains(r.snapshot.domains)
-    + (r.host?.hostHome ? '\n宿主目录：' + r.host.hostHome + ' · 版本 ' + r.host.detectedVersion + (r.host.compatible ? '（兼容）' : '（不兼容：' + r.host.reason + '）') : '');
+    + '\n运行通道：' + sdkText + ' · ' + resText + ' · ' + fsText + capSummary;
   $('providers').replaceChildren(...r.snapshot.providers.map((p) => {
     const l = document.createElement('label');
     const i = document.createElement('input');

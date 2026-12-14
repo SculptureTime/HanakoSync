@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {defineApp} from './vendor/hana-sdk/dist/app-contract/server-client.js';
-import {collect,seal,openSnapshot,summary,diff,diffDomains,SyncError,listModels,hostFailure,errorMetadata} from './lib/core.js';
+import {collect,seal,openSnapshot,summary,diff,diffDomains,SyncError,listModels,hostFailure,errorMetadata,normalizeDomains} from './lib/core.js';
 import {client} from './lib/github.js';
 import {createConnectionStore} from './lib/connection-store.js';
 import {
@@ -90,13 +90,20 @@ export async function apply(ctx) {
     return plan;
   }
 
+  function domainsWritableOnHost(compatibility, domains) {
+    const caps = compatibility?.domainCapabilities || {};
+    const unsupported = domains.filter((d) => !caps[d]?.write);
+    return {
+      ok: unsupported.length === 0,
+      unsupported,
+      reason: unsupported.length > 0 ? '数据域 ' + unsupported.join(', ') + ' 当前不支持自动写回（' + compatibility.reason + '）' : compatibility.reason,
+    };
+  }
+
   async function executeSyncCore(b, {expectedShaOverride = undefined, expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
     const strategy = ['manual', 'local', 'remote'].includes(b.strategy) ? b.strategy : 'manual';
-    if (Array.isArray(b.domains) && b.domains.length === 0) {
-      throw new SyncError('至少选择一个同步数据域');
-    }
-    const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
+    const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
     const gh = github(b);
     const remoteRead = await gh.read();
     const currentSha = remoteRead?.sha || null;
@@ -120,8 +127,9 @@ export async function apply(ctx) {
     let restoreReport = null;
     if (mergeResult.localWriteNeeded) {
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
-      if (!compatibility.compatible) {
-        throw new SyncError(compatibility.reason);
+      const writableCheck = domainsWritableOnHost(compatibility, mergeResult.localWritableDomains);
+      if (!writableCheck.ok) {
+        throw new SyncError(writableCheck.reason);
       }
       restoreReport = await applySnapshotToHost(ctx, mergeResult.localTarget, {
         hostHome: b.hostHome,
@@ -192,10 +200,12 @@ export async function apply(ctx) {
       }
     }
 
-    // 仅当本地和远端均确认后才更新分域基准快照（跳过项与未勾选域在 baseTarget 中保持原共同祖先）
-    if (remoteVerified) {
+    // 仅当本地与远端均验证通过后才更新分域基准；区分四态 modelLoadStatus
+    if (remoteVerified && (!restoreReport || restoreReport.sdkVerified !== false)) {
+      const nextModelLoadStatus = restoreReport?.restartRecommended ? 'unverified' : 'not_required';
       await syncState.save(b.repo, nextSha, mergeResult.baseTarget, {
-        pendingRestartVerification: Boolean(restoreReport?.restartRecommended),
+        pendingRestartVerification: nextModelLoadStatus === 'unverified',
+        modelLoadStatus: nextModelLoadStatus,
       });
       await journal.write({
         txId,
@@ -234,10 +244,7 @@ export async function apply(ctx) {
     await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
     const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : 'local';
-    if (Array.isArray(b.domains) && b.domains.length === 0) {
-      throw new SyncError('至少选择一个恢复数据域');
-    }
-    const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
+    const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
     const cloudSnapshot = await openSnapshot(b.envelope, b.password);
     const localSnapshot = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
 
@@ -264,9 +271,6 @@ export async function apply(ctx) {
     }
 
     const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
-    if (!compatibility.compatible) {
-      throw new SyncError(compatibility.reason);
-    }
 
     if (mode === 'merge') {
       const baseState = b.repo ? await syncState.load(b.repo) : null;
@@ -297,6 +301,10 @@ export async function apply(ctx) {
           snapshot: summary(mergeResult.localTarget),
         };
       }
+      const writableCheck = domainsWritableOnHost(compatibility, mergeResult.localWritableDomains);
+      if (!writableCheck.ok) {
+        throw new SyncError(writableCheck.reason);
+      }
       const report = await applySnapshotToHost(ctx, mergeResult.localTarget, {
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
@@ -323,7 +331,11 @@ export async function apply(ctx) {
       };
     }
 
-    // 纯云端覆盖模式（mode === 'remote'）：严格按所选数据域用云端快照替换本地
+    // 纯云端覆盖模式（mode === 'remote'）：按所选数据域独立检查可写能力，不因无关 FS 限制阻断 SDK 域
+    const writableCheck = domainsWritableOnHost(compatibility, domains);
+    if (!writableCheck.ok) {
+      throw new SyncError(writableCheck.reason);
+    }
     const report = await applySnapshotToHost(ctx, cloudSnapshot, {
       hostHome: b.hostHome,
       dataDir: ctx.dataDir,
@@ -341,7 +353,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.13'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.14'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -660,15 +672,16 @@ export async function apply(ctx) {
 
     route('push', async (b) => await executePushCore(b));
 
-    // 模型加载验证：严格区分 unverified / user_acknowledged / verified，人工确认不得直接标记 modelLoadVerified=true
+    // 模型加载验证：四态持久化（not_required / unverified / user_acknowledged / verified），人工确认后不会在下次查询误报真实验证成功
     async function verifyModelLoadCore(b) {
       const state = await syncState.load(b.repo);
       const baseMeta = {verificationScope: 'model-load-only', note: '仅验证宿主模型列表是否已加载，不代表全部配置已生效'};
-      if (!state || !state.pendingRestartVerification) {
-        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, modelLoadStatus: 'verified', missingModels: []};
+      if (!state) {
+        return {...baseMeta, pending: false, verified: false, modelLoadVerified: false, modelLoadStatus: 'not_required', missingModels: []};
       }
+      const storedStatus = state.modelLoadStatus || (state.pendingRestartVerification ? 'unverified' : 'not_required');
       if (b.acknowledge === true) {
-        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false});
+        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false, modelLoadStatus: 'user_acknowledged'});
         return {
           ...baseMeta,
           pending: false,
@@ -678,6 +691,15 @@ export async function apply(ctx) {
           acknowledged: true,
           missingModels: [],
         };
+      }
+      if (storedStatus === 'not_required') {
+        return {...baseMeta, pending: false, verified: true, modelLoadVerified: false, modelLoadStatus: 'not_required', missingModels: []};
+      }
+      if (storedStatus === 'user_acknowledged') {
+        return {...baseMeta, pending: false, verified: false, modelLoadVerified: false, modelLoadStatus: 'user_acknowledged', acknowledged: true, missingModels: []};
+      }
+      if (storedStatus === 'verified') {
+        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, modelLoadStatus: 'verified', missingModels: []};
       }
       const live = await listModels(ctx);
       const liveSet = new Set((live?.models || []).map((m) => String(m?.provider || '') + '/' + String(m?.id || '')));
@@ -691,7 +713,7 @@ export async function apply(ctx) {
         }
       }
       if (missingModels.length === 0) {
-        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false});
+        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false, modelLoadStatus: 'verified'});
         return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, modelLoadStatus: 'verified', missingModels: []};
       }
       return {
@@ -711,10 +733,7 @@ export async function apply(ctx) {
     route('sync.preview', async (b) => {
       await assertNoPendingRecovery();
       const strategy = ['manual', 'local', 'remote'].includes(b.strategy) ? b.strategy : 'manual';
-      if (Array.isArray(b.domains) && b.domains.length === 0) {
-        throw new SyncError('至少选择一个同步数据域');
-      }
-      const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
+      const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
       const gh = github(b);
       const remoteRead = await gh.read();
       const remoteSnapshot = remoteRead ? await openSnapshot(remoteRead.envelope, b.password) : null;
@@ -727,6 +746,9 @@ export async function apply(ctx) {
       const baseState = await syncState.load(b.repo);
       const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy});
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
+      const writableCheck = mergeResult.localWriteNeeded
+        ? domainsWritableOnHost(compatibility, mergeResult.localWritableDomains)
+        : {ok: true, unsupported: [], reason: compatibility.reason};
       const localFingerprint = snapshotFingerprint(localSnapshot);
       const expectedSha = remoteRead?.sha || null;
       const planId = storePlan({
@@ -746,8 +768,8 @@ export async function apply(ctx) {
         blockedDomains: mergeResult.blockedDomains,
         localWriteNeeded: mergeResult.localWriteNeeded,
         remoteWriteNeeded: mergeResult.remoteWriteNeeded,
-        hostCompatible: compatibility.compatible,
-        hostReason: compatibility.reason,
+        hostCompatible: writableCheck.ok,
+        hostReason: writableCheck.reason,
         snapshot: summary(mergeResult.remoteTarget),
       };
     });
@@ -767,10 +789,7 @@ export async function apply(ctx) {
       await assertNoPendingRecovery();
       const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
       const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : 'local';
-      if (Array.isArray(b.domains) && b.domains.length === 0) {
-        throw new SyncError('至少选择一个恢复数据域');
-      }
-      const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
+      const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
       const cloudSnapshot = await openSnapshot(b.envelope, b.password);
       const localSnapshot = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
@@ -779,21 +798,27 @@ export async function apply(ctx) {
       let items = [];
       let blockedDomains = [];
       let previewSummary = summary(cloudSnapshot);
+      let targetWriteDomains = domains;
       const readOnlyChoices = mode !== 'merge';
 
       if (mode === 'local') {
         previewSummary = summary(localSnapshot);
+        targetWriteDomains = [];
       } else if (mode === 'merge') {
         const merged = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority});
         items = merged.planItems;
         blockedDomains = merged.blockedDomains;
         previewSummary = summary(merged.localTarget);
+        targetWriteDomains = merged.localWritableDomains;
       } else {
-        // 纯云端覆盖模式：精确展示所有将被云端覆盖或删除的差异项（不提供误导性的逐项跳过/保留本地切换）
         const merged = mergeSnapshots(localSnapshot, localSnapshot, cloudSnapshot, {strategy: 'remote'});
         items = merged.planItems.map((x) => ({...x, defaultChoice: 'remote'}));
         blockedDomains = merged.blockedDomains;
       }
+
+      const writableCheck = mode === 'local' || targetWriteDomains.length === 0
+        ? {ok: true, unsupported: [], reason: compatibility.reason}
+        : domainsWritableOnHost(compatibility, targetWriteDomains);
 
       const localFingerprint = snapshotFingerprint(localSnapshot);
       const planId = storePlan({
@@ -809,8 +834,8 @@ export async function apply(ctx) {
         counts: countPlanItems(items),
         items,
         blockedDomains,
-        hostCompatible: mode === 'local' ? true : compatibility.compatible,
-        hostReason: compatibility.reason,
+        hostCompatible: writableCheck.ok,
+        hostReason: writableCheck.reason,
         snapshot: previewSummary,
       };
     });
@@ -876,13 +901,10 @@ export async function apply(ctx) {
     const asText = (obj) => ({content: [{type: 'text', text: JSON.stringify(obj, null, 2)}]});
     const resolveAssistantDomains = (args = {}) => {
       const allowSensitive = args?.includeSensitiveDomains === true;
-      const requested = Array.isArray(args?.domains) && args.domains.length > 0 ? args.domains : [...DEFAULT_SELECTED_DOMAINS];
+      const requested = args?.domains !== undefined ? normalizeDomains(args.domains) : [...DEFAULT_SELECTED_DOMAINS];
       const allowed = [];
       const excludedSensitive = [];
       for (const d of requested) {
-        if (!SYNC_DOMAINS.includes(d)) {
-          continue;
-        }
         if (ASSISTANT_SENSITIVE_DOMAINS.has(d) && !allowSensitive) {
           excludedSensitive.push(d);
           continue;
@@ -906,7 +928,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.1.13',
+            version: '0.1.14',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

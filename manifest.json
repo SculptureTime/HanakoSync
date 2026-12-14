@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hanako-sync",
   "name": "HanakoSync",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "模型配置加密备份、GitHub 私有仓库同步与自动双向合并",
   "minAppVersion": "1.6.60-beta",
   "entry": "index.js",
