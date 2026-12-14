@@ -34,6 +34,7 @@ function updateButtons() {
   $('push').disabled = busy || !pulled || !loaded;
   $('reveal').disabled = busy || !$('restore').options.length;
   $('auto-restore').disabled = busy || !$('envelope').value.trim();
+  $('restore-backup').disabled = busy || !$('backup-list').options.length;
 }
 
 function invalidate() {
@@ -136,6 +137,124 @@ function show(s, d = [], dd = null, extra = '') {
   updateButtons();
 }
 
+// 冲突与变更确认弹窗：支持逐项选择保留本地/采用云端/跳过，以及一键全选
+function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确认执行'}) {
+  return new Promise((resolve) => {
+    const backdrop = $('plan-backdrop');
+    const listEl = $('plan-list');
+    const decisions = {};
+    for (const item of items) {
+      decisions[item.id] = item.defaultChoice || 'local';
+    }
+
+    $('plan-title').textContent = title;
+    $('plan-subtitle').textContent = subtitle;
+    $('kpi-add').textContent = String(counts?.added || 0);
+    $('kpi-mod').textContent = String(counts?.modified || 0);
+    $('kpi-del').textContent = String(counts?.deleted || 0);
+    $('kpi-conf').textContent = String(counts?.conflicts || 0);
+    $('plan-accept').textContent = acceptLabel;
+
+    function updateCounter() {
+      let localCount = 0;
+      let remoteCount = 0;
+      let skipCount = 0;
+      for (const val of Object.values(decisions)) {
+        if (val === 'local') {
+          localCount++;
+        } else if (val === 'remote') {
+          remoteCount++;
+        } else {
+          skipCount++;
+        }
+      }
+      $('plan-counter').textContent = '当前选择：本地 ' + localCount + ' 项，云端 ' + remoteCount + ' 项，跳过 ' + skipCount + ' 项';
+    }
+
+    function renderList() {
+      listEl.replaceChildren();
+      if (items.length === 0) {
+        const empty = document.createElement('p');
+        empty.className = 'note';
+        empty.textContent = '未发现配置差异。';
+        listEl.append(empty);
+        updateCounter();
+        return;
+      }
+      for (const item of items) {
+        const card = document.createElement('div');
+        card.className = 'plan-item';
+        const head = document.createElement('div');
+        head.className = 'plan-item-head';
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = item.title;
+        const detailSpan = document.createElement('span');
+        detailSpan.className = 'note';
+        detailSpan.textContent = item.detail;
+        head.append(titleSpan, detailSpan);
+
+        const cols = document.createElement('div');
+        cols.className = 'plan-item-cols';
+        const colL = document.createElement('div');
+        colL.textContent = '本地：' + item.localSummary;
+        const colR = document.createElement('div');
+        colR.textContent = '云端：' + item.remoteSummary;
+        cols.append(colL, colR);
+
+        const choices = document.createElement('div');
+        choices.className = 'plan-choices';
+        for (const [val, label] of [['local', '保留本地'], ['remote', '采用云端'], ['skip', '跳过']]) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = label;
+          btn.dataset.active = decisions[item.id] === val ? 'true' : 'false';
+          btn.onclick = () => {
+            decisions[item.id] = val;
+            renderList();
+          };
+          choices.append(btn);
+        }
+        card.append(head, cols, choices);
+        listEl.append(card);
+      }
+      updateCounter();
+    }
+
+    function close(accepted) {
+      backdrop.hidden = true;
+      $('plan-all-local').onclick = null;
+      $('plan-all-remote').onclick = null;
+      $('plan-cancel').onclick = null;
+      $('plan-accept').onclick = null;
+      resolve(accepted ? {accepted: true, decisions} : {accepted: false, decisions: {}});
+    }
+
+    $('plan-all-local').onclick = () => {
+      for (const item of items) {
+        decisions[item.id] = 'local';
+      }
+      renderList();
+    };
+    $('plan-all-remote').onclick = () => {
+      for (const item of items) {
+        decisions[item.id] = 'remote';
+      }
+      renderList();
+    };
+    $('plan-cancel').onclick = () => close(false);
+    $('plan-accept').onclick = () => close(true);
+
+    renderList();
+    backdrop.hidden = false;
+  });
+}
+
+async function refreshBackupsList() {
+  const r = await req('backups.list');
+  $('backup-list').replaceChildren(...(r.backups || []).map((b) => new Option(b.createdAt + ' · ' + b.reason + '（' + b.fileCount + ' 文件）', b.id)));
+  updateButtons();
+}
+
 function bind(id, f) {
   $(id).onclick = async () => {
     if (busy) {
@@ -167,9 +286,14 @@ function bind(id, f) {
 }
 
 bind('list', async () => {
+  const domains = selectedDomains();
+  if (domains.length === 0) {
+    throw Error('请至少勾选一个同步数据域');
+  }
   const selected = new Set(keys());
-  const r = await req('list', {domains: selectedDomains()});
-  $('local-summary').textContent = formatDomains(r.snapshot.domains) + (r.host?.hostHome ? '\n宿主目录：' + r.host.hostHome + (r.host.exists ? '（可用）' : '（未检测到）') : '');
+  const r = await req('list', {domains});
+  $('local-summary').textContent = formatDomains(r.snapshot.domains)
+    + (r.host?.hostHome ? '\n宿主目录：' + r.host.hostHome + ' · 版本 ' + r.host.detectedVersion + (r.host.compatible ? '（兼容）' : '（不兼容：' + r.host.reason + '）') : '');
   $('providers').replaceChildren(...r.snapshot.providers.map((p) => {
     const l = document.createElement('label');
     const i = document.createElement('input');
@@ -180,21 +304,25 @@ bind('list', async () => {
     return l;
   }));
   loaded = true;
-  toast('已读取本地模型与全量数据域', 'success');
+  toast('已读取本地数据与宿主兼容性信息', 'success');
 });
 
 bind('export', async () => {
   if (!loaded) {
     throw Error('请先刷新本地数据');
   }
+  const domains = selectedDomains();
+  if (domains.length === 0) {
+    throw Error('请至少勾选一个同步数据域');
+  }
   const epoch = visibilityEpoch;
-  const r = await req('export', {password: inputs().password, includeKeys: keys(), domains: selectedDomains()});
+  const r = await req('export', {password: inputs().password, includeKeys: keys(), domains});
   if (epoch !== visibilityEpoch) {
     return;
   }
   $('envelope').value = r.envelope;
   show(r.snapshot);
-  toast('全量加密快照已生成，可以复制密文保存', 'success');
+  toast('加密快照已生成，可以复制密文保存', 'success');
 });
 
 bind('inspect', async () => {
@@ -213,24 +341,12 @@ bind('auto-restore', async () => {
     throw Error('请先拉取快照或粘贴加密密文');
   }
   const domains = selectedDomains();
+  if (domains.length === 0) {
+    throw Error('请至少勾选一个恢复数据域');
+  }
   const mode = $('restore-mode').value;
   const mergePriority = $('restore-priority').value;
-  let modeLabel = '1. 以云端为准（用云端快照覆盖本地）';
-  if (mode === 'local') {
-    modeLabel = '2. 以本地为准（保留本地数据，不覆盖宿主）';
-  } else if (mode === 'merge') {
-    modeLabel = '3. 合并云端与本地（' + (mergePriority === 'local' ? '以本地为主' : '以云端为主') + '）';
-  }
-  const approved = await feedback.ask({
-    title: '执行恢复到宿主',
-    message: '恢复方式：' + modeLabel + '\n数据域：' + domains.join(', ') + (mode === 'local' ? '\n\n不会修改本地宿主文件。确认继续？' : '\n写入前会在扩展数据目录自动留存回滚备份。确认继续？'),
-    acceptLabel: '确认恢复',
-  });
-  if (!approved) {
-    toast('已取消恢复');
-    return;
-  }
-  const r = await req('restore', {
+  const preview = await req('restore.preview', {
     envelope,
     password: inputs().password,
     repo: inputs().repo,
@@ -238,43 +354,74 @@ bind('auto-restore', async () => {
     includeKeys: true,
     mode,
     mergePriority,
-    confirm: true,
   });
+  if (!preview.hostCompatible && mode !== 'local') {
+    throw Error(preview.hostReason || '当前宿主版本不支持自动写回，请使用下方手动查看兜底');
+  }
+  let modeLabel = '1. 以云端为准（覆盖本地）';
+  if (mode === 'local') {
+    modeLabel = '2. 以本地为准（不修改宿主）';
+  } else if (mode === 'merge') {
+    modeLabel = '3. 合并云端与本地（' + (mergePriority === 'manual' ? '手动确认' : mergePriority === 'local' ? '以本地为主' : '以云端为主') + '）';
+  }
+  const choice = await askPlanConfirmation({
+    title: '恢复变更确认',
+    subtitle: '恢复方式：' + modeLabel + '；确认后将创建加密回滚备份并执行事务恢复。',
+    counts: preview.counts,
+    items: preview.items,
+    acceptLabel: '确认恢复',
+  });
+  if (!choice.accepted) {
+    toast('已取消恢复');
+    return;
+  }
+  const r = await req('restore.commit', {planId: preview.planId, decisions: choice.decisions});
   const rep = r.report;
   const lines = ['恢复方式：' + modeLabel];
   if (r.mode === 'local') {
     lines.push('已保留本地数据，未对宿主目录执行写回。');
   } else {
-    lines.push('写入 ' + rep.filesWritten.length + ' 个文件（供应商 ' + rep.applied.providers + ' / 模型 ' + rep.applied.models + ' / 助手 ' + rep.applied.agents + ' / 角色 ' + rep.applied.roles + ' / 设置 ' + rep.applied.settings + ' / Skills ' + rep.applied.skills + ' / 扩展 ' + rep.applied.extensions + ' / 聊天 ' + rep.applied.sessions + '）');
-    if (r.merge?.conflicts?.length > 0) {
-      lines.push('冲突明细（' + r.merge.conflicts.length + ' 项）：\n' + r.merge.conflicts.slice(0, 20).map((c) => '  ' + c.path + ' -> 采用 ' + c.resolution).join('\n'));
-    }
-    if (rep.backupDir) {
-      lines.push('回滚备份：' + rep.backupDir);
+    lines.push('写入 ' + rep.filesWritten.length + ' 个文件，删除 ' + (rep.filesDeleted?.length || 0) + ' 个文件');
+    if (rep.backupId) {
+      lines.push('已生成加密回滚备份：' + rep.backupId);
     }
     if (rep.restartRecommended) {
-      lines.push('提示：已更新模型或全局设置，建议重启宿主使配置完全生效。');
+      lines.push('提示：已更新模型或全局设置，建议重启宿主使配置生效。');
     }
   }
   show(r.snapshot, [], null, lines.join('\n'));
+  await refreshBackupsList().catch(() => {});
   toast(r.mode === 'local' ? '已按「以本地为准」保留本地数据' : '恢复完成' + (rep.restartRecommended ? '，建议重启宿主' : ''), 'success');
 });
 
 bind('sync', async () => {
   const domains = selectedDomains();
+  if (domains.length === 0) {
+    throw Error('请至少勾选一个同步数据域');
+  }
   const strategy = $('strategy').value;
-  const approved = await feedback.ask({
-    title: '执行自动双向同步',
-    message: '将拉取远端快照并与本地执行三方双向合并（策略：' + strategy + '），自动写回本地变更并上传合并结果。\n写入本地前会自动创建回滚备份。确认继续？',
-    acceptLabel: '确认双向同步',
-  });
-  if (!approved) {
-    toast('已取消双向同步');
+  const epoch = visibilityEpoch;
+  toast('正在拉取并生成双向同步预览…');
+  const preview = await req('sync.preview', {...inputs(), includeKeys: keys(), domains, strategy, restoreKeys: true});
+  if (epoch !== visibilityEpoch) {
     return;
   }
-  const epoch = visibilityEpoch;
-  toast('正在执行自动双向合并同步…');
-  const r = await req('sync', {...inputs(), includeKeys: keys(), domains, strategy, restoreKeys: true});
+  if (preview.localWriteNeeded && !preview.hostCompatible) {
+    throw Error(preview.hostReason || '当前宿主不兼容自动写回');
+  }
+  const choice = await askPlanConfirmation({
+    title: '同步冲突确认',
+    subtitle: '发现 ' + preview.items.length + ' 项差异（其中冲突 ' + preview.counts.conflicts + ' 项）。确认后才执行写回与上传。',
+    counts: preview.counts,
+    items: preview.items,
+    acceptLabel: '确认执行同步',
+  });
+  if (!choice.accepted) {
+    toast('已取消同步，未修改任何数据');
+    return;
+  }
+  toast('正在执行事务写回与远端同步…');
+  const r = await req('sync.commit', {planId: preview.planId, decisions: choice.decisions});
   if (epoch !== visibilityEpoch) {
     return;
   }
@@ -284,14 +431,12 @@ bind('sync', async () => {
     $('envelope').value = r.envelope;
   }
   const notes = [
-    '双向合并完成（策略：' + r.merge.strategy + '，冲突：' + r.merge.conflicts.length + '）',
+    '双向同步完成（策略：' + r.merge.strategy + '，冲突：' + r.merge.conflicts.length + '）',
     '写回本地：' + (r.merge.localWriteNeeded ? '已写入 ' + (r.restoreReport?.filesWritten?.length || 0) + ' 个文件' : '本地已是最新'),
-    '更新远端：' + (r.merge.remoteWriteNeeded ? '已上传新快照' : '远端已是最新'),
+    '更新远端：' + (r.merge.remoteWriteNeeded ? '已上传并校验新快照' : '远端已是最新'),
   ];
-  if (r.merge.conflicts.length > 0) {
-    notes.push('冲突明细：\n' + r.merge.conflicts.slice(0, 20).map((c) => '  ' + c.path + ' -> 采用 ' + c.resolution).join('\n'));
-  }
   show(r.snapshot, r.diff || [], r.domainDiff, notes.join('\n'));
+  await refreshBackupsList().catch(() => {});
   toast('双向同步完成' + (r.restoreReport?.restartRecommended ? '（建议重启宿主）' : ''), 'success');
   try {
     await req('connection.save',inputs());
@@ -313,7 +458,7 @@ bind('pull', async () => {
     $('envelope').value = r.envelope;
     show(r.snapshot, r.diff, r.domainDiff);
   }
-  toast(r.exists ? '已拉取，可点击「自动恢复到宿主」或「自动双向同步」' : '仓库无快照，可以首次上传或双向同步', 'success');
+  toast(r.exists ? '已拉取，可点击「预览并恢复到宿主」或「自动双向同步」' : '仓库无快照，可以首次上传或双向同步', 'success');
   try {
     await req('connection.save',inputs());
   } catch (e) {
@@ -328,11 +473,15 @@ bind('push', async () => {
   if (!pulled) {
     throw Error('请先拉取并比较');
   }
+  const domains = selectedDomains();
+  if (domains.length === 0) {
+    throw Error('请至少勾选一个同步数据域');
+  }
   const approved = await feedback.ask({
     title: remote === null ? '首次上传加密快照' : '强制覆盖远端加密快照',
     message: remote === null
-      ? '将当前全量数据域和选中的 API Key 加密后上传到指定私有仓库。'
-      : '确认用当前本地数据直接替换远端快照？（如需保留双端变更，建议使用「自动双向同步」）',
+      ? '将已勾选数据域（' + domains.join(', ') + '）和选中的 API Key 加密后上传到指定私有仓库。'
+      : '确认用当前已勾选数据域替换远端对应数据？（未勾选数据域的远端数据将自动保留）',
     acceptLabel: '确认上传',
   });
   if (!approved) {
@@ -340,11 +489,35 @@ bind('push', async () => {
     return;
   }
   const expectedSha = remote;
-  const payload = {...inputs(), expectedSha, includeKeys: keys(), domains: selectedDomains()};
+  const payload = {...inputs(), expectedSha, includeKeys: keys(), domains};
   invalidate();
   toast('正在上传加密快照…');
   await req('push', payload);
   toast('上传成功，请重新拉取确认', 'success');
+});
+
+bind('refresh-backups', async () => {
+  await refreshBackupsList();
+  toast('已刷新历史加密备份列表', 'success');
+});
+
+bind('restore-backup', async () => {
+  const backupId = $('backup-list').value;
+  if (!backupId) {
+    throw Error('请先选择历史备份版本');
+  }
+  const approved = await feedback.ask({
+    title: '恢复到历史备份',
+    message: '确认将宿主配置回滚到加密备份版本 ' + backupId + '？回滚前仍会自动保存当前状态。',
+    acceptLabel: '确认回滚',
+  });
+  if (!approved) {
+    toast('已取消回滚');
+    return;
+  }
+  const r = await req('backups.restore', {backupId, confirm: true});
+  await refreshBackupsList().catch(() => {});
+  toast('已回滚 ' + r.result.filesRestored.length + ' 个文件，建议重启宿主', 'success');
 });
 
 bind('reveal', async () => {
@@ -453,6 +626,14 @@ const bootstrap = ready.then(async () => {
     if (!unloading) {
       toast(e.message || '读取已保存连接失败', 'danger');
     }
+  }
+  try {
+    const j = await bridge.invoke('journal.status');
+    if (j.needsRecovery && !unloading) {
+      toast('检测到上次未完成的同步/恢复事务，请在「历史加密备份」中检查或回滚', 'danger');
+    }
+  } catch {
+    // 忽略自检异常
   }
 }).catch(() => {
   if (!unloading) {

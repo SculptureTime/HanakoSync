@@ -1,7 +1,7 @@
 name: HanakoSync build
 on:
   push:
-    branches: ['build/**', main]
+    branches: ['build/**', 'feat/**', main]
   pull_request:
   workflow_dispatch:
 permissions:

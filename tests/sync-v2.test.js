@@ -1,16 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,readFile,readdir,rm,writeFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {collect,openSnapshot,seal,summary} from '../lib/core.js';
-import {applySnapshotToHost} from '../lib/host-store.js';
+import {
+  TX_STATES,
+  applySnapshotToHost,
+  createEncryptedBackupStore,
+  createSyncJournal,
+} from '../lib/host-store.js';
 import {createSyncStateStore,mergeSnapshots} from '../lib/merge.js';
 import {apply} from '../index.js';
 
 const PW = 'test-only-password-123456';
+const CONN = {repo: 'owner/sync-repo', token: 'fake-token-123456789', password: PW};
 
-async function setupFakeHost(prefix) {
+async function setupFakeHost(prefix, {hostVersion = '1.6.60-beta'} = {}) {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const hostHome = join(root, 'hanako-home');
   const dataDir = join(hostHome, 'app-data', 'hanako-sync');
@@ -22,19 +28,20 @@ async function setupFakeHost(prefix) {
   await mkdir(join(hostHome, 'sessions', 'sess-1'), {recursive: true});
   await mkdir(dataDir, {recursive: true});
 
+  await writeFile(join(hostHome, 'version.json'), JSON.stringify({version: hostVersion}));
   await writeFile(join(hostHome, 'models.json'), JSON.stringify({
     providers: {
       openai: {
         baseUrl: 'https://api.openai.example/v1',
         api: 'openai-completions',
         apiKey: 'sk-test-openai-key',
-        models: [{id: 'gpt-5', name: 'GPT-5', contextWindow: 128000, maxTokens: 16384, reasoning: true}],
+        models: [{id: 'gpt-5', name: 'GPT-5', contextWindow: 128000, maxTokens: 16384, reasoning: true, secretLeak: 'drop-me'}],
       },
     },
   }, null, 2));
-  await writeFile(join(hostHome, 'config.json'), JSON.stringify({theme: 'dark', language: 'zh-CN', accessToken: 'must-strip-oauth'}, null, 2));
+  await writeFile(join(hostHome, 'config.json'), JSON.stringify({theme: 'dark', language: 'zh-CN', accessToken: 'must-strip-oauth', cookie: 'strip-cookie'}, null, 2));
   await writeFile(join(hostHome, 'agents', 'hana', 'AGENTS.md'), '# Hana Agent\nFriendly assistant.');
-  await writeFile(join(hostHome, 'agents', 'hana', 'config.yaml'), 'model: openai/gpt-5\n');
+  await writeFile(join(hostHome, 'agents', 'hana', 'config.yaml'), 'model: openai/gpt-5\nrefreshToken: strip-me\n');
   await writeFile(join(hostHome, 'roles', 'reviewer.json'), JSON.stringify({id: 'reviewer', prompt: 'Review code carefully'}));
   await writeFile(join(hostHome, 'skills', 'code-review', 'SKILL.md'), '---\nname: code-review\n---\nCheck diffs.');
   await writeFile(join(hostHome, 'plugins', 'demo-ext', 'manifest.json'), JSON.stringify({id: 'demo-ext', name: 'Demo', version: '1.0.0'}));
@@ -47,276 +54,289 @@ async function setupFakeHost(prefix) {
   return {root, hostHome, dataDir};
 }
 
-test('v2 full-domain collect, gzip seal/open roundtrip, and automatic host write-back with rollback backup', async () => {
-  const src = await setupFakeHost('hanako-sync-src-');
-  const dst = await mkdtemp(join(tmpdir(), 'hanako-sync-dst-'));
-  const dstHome = join(dst, 'hanako-home');
-  const dstData = join(dstHome, 'app-data', 'hanako-sync');
-  await mkdir(dstData, {recursive: true});
-  await writeFile(join(dstHome, 'models.json'), JSON.stringify({providers: {localOnly: {baseUrl: 'https://local.example', models: [{id: 'm-local'}]}}}));
-
-  try {
-    const ctx = {
-      dataDir: src.dataDir,
-      models: {
-        list: async () => ({
-          models: [{provider: 'openai', id: 'gpt-5', contextWindow: 128000, reasoning: true, maxTokens: 16384}],
-        }),
-      },
-      bus: {request: async () => ({})},
-    };
-    const snap = await collect(ctx, ['openai'], {full: true, hostHome: src.hostHome});
-    assert.equal(snap.version, 2);
-    assert.equal(snap.providers[0].modelSpecs['gpt-5'].contextWindow, 128000);
-    assert.equal(snap.providers[0].apiKey, 'sk-test-openai-key');
-    assert.equal(snap.agents.length, 1);
-    assert.equal(snap.roles.length, 1);
-    assert.equal(snap.settings['config.json'].data.theme, 'dark');
-    assert.equal(snap.settings['config.json'].data.accessToken, undefined);
-    assert.equal(snap.skills.length, 1);
-    assert.equal(snap.extensions.length, 1);
-    assert(!snap.extensions[0].files['config.json'].includes('strip-me'));
-    assert.equal(snap.sessions.length, 1);
-
-    const envelope = await seal(snap, PW);
-    assert(!envelope.includes('sk-test-openai-key'));
-    const parsedEnv = JSON.parse(envelope);
-    assert.equal(parsedEnv.version, 2);
-    assert.equal(parsedEnv.encoding, 'gzip');
-    const reopened = await openSnapshot(envelope, PW);
-    assert.deepEqual(reopened, snap);
-    assert(!JSON.stringify(summary(reopened)).includes('sk-test-openai-key'));
-
-    const report = await applySnapshotToHost(ctx, reopened, {hostHome: dstHome, dataDir: dstData, includeKeys: true});
-    assert.equal(report.applied.providers, 1);
-    assert.equal(report.applied.agents, 1);
-    assert.equal(report.applied.roles, 1);
-    assert.equal(report.applied.settings, 1);
-    assert.equal(report.applied.skills, 1);
-    assert.equal(report.applied.extensions, 1);
-    assert.equal(report.applied.sessions, 1);
-    assert.equal(report.restartRecommended, true);
-
-    const writtenModels = JSON.parse(await readFile(join(dstHome, 'models.json'), 'utf8'));
-    assert.equal(writtenModels.providers.openai.apiKey, 'sk-test-openai-key');
-    assert.equal(writtenModels.providers.openai.models[0].contextWindow, 128000);
-    assert.equal(writtenModels.providers.localOnly.baseUrl, 'https://local.example');
-    assert.equal(await readFile(join(dstHome, 'agents', 'hana', 'AGENTS.md'), 'utf8'), '# Hana Agent\nFriendly assistant.');
-    assert.equal(await readFile(join(dstHome, 'skills', 'code-review', 'SKILL.md'), 'utf8'), '---\nname: code-review\n---\nCheck diffs.');
-
-    const backupDirs = await readdir(join(dstData, 'restore-backups'));
-    assert.equal(backupDirs.length, 1);
-    const backedUpModels = JSON.parse(await readFile(join(dstData, 'restore-backups', backupDirs[0], 'models.json'), 'utf8'));
-    assert.equal(backedUpModels.providers.localOnly.baseUrl, 'https://local.example');
-  } finally {
-    await rm(src.root, {recursive: true, force: true});
-    await rm(dst, {recursive: true, force: true});
-  }
-});
-
-test('3-way bidirectional merge combines non-conflicting changes, preserves remote key, merges chat messages, and tracks conflicts', () => {
-  const base = {
-    version: 2,
-    createdAt: '2026-12-12T00:00:00Z',
-    providers: [{id: 'openai', models: ['gpt-4o'], modelSpecs: {'gpt-4o': {id: 'gpt-4o', maxTokens: 4096}}, baseUrl: 'https://api.openai.example/v1', api: 'openai', apiKey: 'sk-old'}],
-    providerFiles: {},
-    agents: [{id: 'hana', profile: null, config: {temp: 0.7}, files: {'AGENTS.md': 'v1'}}],
-    roles: [{id: 'r1', definition: null, files: {'r1.json': '{"a":1}'}}],
-    settings: {'config.json': {format: 'json', data: {theme: 'light', lang: 'zh-CN'}}},
-    skills: [{id: 's1', files: {'SKILL.md': 'base'}}],
-    extensions: [],
-    sessions: [{id: 'chat-1', meta: {title: 'Chat'}, messages: [{id: 'm1', role: 'user', content: 'hi', createdAt: '2026-12-12T00:01:00Z'}], files: {}}],
-  };
-
-  const local = {
-    ...structuredClone(base),
-    createdAt: '2026-12-12T02:00:00Z',
-    providers: [{id: 'openai', models: ['gpt-4o', 'gpt-5'], modelSpecs: {'gpt-4o': {id: 'gpt-4o', maxTokens: 4096}, 'gpt-5': {id: 'gpt-5', maxTokens: 16384}}, baseUrl: 'https://api.openai.example/v1', api: 'openai'}],
-    settings: {'config.json': {format: 'json', data: {theme: 'dark', lang: 'zh-CN'}}},
-    skills: [{id: 's1', files: {'SKILL.md': 'base'}}, {id: 's-local', files: {'SKILL.md': 'local-skill'}}],
-    sessions: [{
-      id: 'chat-1',
-      meta: {title: 'Chat'},
-      messages: [
-        {id: 'm1', role: 'user', content: 'hi', createdAt: '2026-12-12T00:01:00Z'},
-        {id: 'm2', role: 'assistant', content: 'local reply', createdAt: '2026-12-12T00:02:00Z'},
-      ],
-      files: {},
-    }],
-  };
-
-  const remote = {
-    ...structuredClone(base),
-    createdAt: '2026-12-12T01:00:00Z',
-    providers: [{id: 'openai', models: ['gpt-4o', 'o3'], modelSpecs: {'gpt-4o': {id: 'gpt-4o', maxTokens: 8192}, o3: {id: 'o3', reasoning: true}}, baseUrl: 'https://api.openai.example/v1', api: 'openai', apiKey: 'sk-remote-key'}],
-    settings: {'config.json': {format: 'json', data: {theme: 'sepia', lang: 'en-US'}}},
-    skills: [{id: 's1', files: {'SKILL.md': 'base'}}, {id: 's-remote', files: {'SKILL.md': 'remote-skill'}}],
-    sessions: [{
-      id: 'chat-1',
-      meta: {title: 'Chat'},
-      messages: [
-        {id: 'm1', role: 'user', content: 'hi', createdAt: '2026-12-12T00:01:00Z'},
-        {id: 'm3', role: 'user', content: 'remote follow-up', createdAt: '2026-12-12T00:03:00Z'},
-      ],
-      files: {},
-    }],
-  };
-
-  const res = mergeSnapshots(base, local, remote, {strategy: 'newest'});
-  assert.equal(res.localWriteNeeded, true);
-  assert.equal(res.remoteWriteNeeded, true);
-  assert.deepEqual(res.merged.providers[0].models, ['gpt-4o', 'gpt-5', 'o3']);
-  assert.equal(res.merged.providers[0].modelSpecs['gpt-4o'].maxTokens, 8192);
-  assert.equal(res.merged.providers[0].apiKey, 'sk-remote-key');
-  assert.equal(res.merged.settings['config.json'].data.theme, 'dark');
-  assert.equal(res.merged.settings['config.json'].data.lang, 'en-US');
-  assert.deepEqual(res.merged.skills.map((s) => s.id), ['s-local', 's-remote', 's1']);
-  assert.deepEqual(res.merged.sessions[0].messages.map((m) => m.id), ['m1', 'm2', 'm3']);
-  assert(res.conflicts.some((c) => c.path === 'settings.config.json.data.theme' && c.resolution === 'local'));
-});
-
-test('end-to-end sync RPC performs bidirectional merge across two devices and persists encrypted base state', async () => {
-  const devA = await setupFakeHost('hanako-sync-devA-');
-  const devB = await setupFakeHost('hanako-sync-devB-');
-  await writeFile(join(devB.hostHome, 'skills', 'code-review', 'SKILL.md'), '---\nname: code-review\n---\nUpdated on B.');
-  await mkdir(join(devB.hostHome, 'skills', 'only-on-b'), {recursive: true});
-  await writeFile(join(devB.hostHome, 'skills', 'only-on-b', 'SKILL.md'), 'Skill B');
-
-  let sha = null;
-  let content = '';
-  const mockGithub = async (url, opt) => {
+function createMockGithub() {
+  const state = {sha: null, content: '', puts: 0, failNextPutWithCommit: false};
+  const fetch = async (url, opt) => {
     if (!url.includes('/contents/')) {
       return Response.json({private: true, default_branch: 'main'});
     }
     if (opt.method === 'PUT') {
+      state.puts++;
       const body = JSON.parse(opt.body);
-      assert.equal(body.sha ?? null, sha);
-      sha = 'sha-' + (Date.now() + Math.random()).toString(36);
-      content = body.content;
-      return Response.json({content: {sha}});
+      if ((body.sha ?? null) !== state.sha) {
+        return new Response(null, {status: 409});
+      }
+      state.sha = 'sha-' + state.puts;
+      state.content = body.content;
+      if (state.failNextPutWithCommit) {
+        state.failNextPutWithCommit = false;
+        throw new Error('network timeout after commit');
+      }
+      return Response.json({content: {sha: state.sha}});
     }
-    return sha ? Response.json({sha, type: 'file', encoding: 'base64', content, size: content.length}) : new Response(null, {status: 404});
+    return state.sha
+      ? Response.json({sha: state.sha, type: 'file', encoding: 'base64', content: state.content, size: state.content.length})
+      : new Response(null, {status: 404});
   };
+  return {state, fetch};
+}
 
-  async function mountDevice(dev) {
-    const routes = {};
-    await apply({
-      dataDir: dev.dataDir,
-      network: {fetch: mockGithub},
-      models: {list: async () => ({models: [{provider: 'openai', id: 'gpt-5', contextWindow: 128000}]})},
-      bus: {request: async () => ({capabilities: []})},
-      routes: {register: async (fn) => fn({get: (p, h) => { routes[p] = h; }, post: (p, h) => { routes[p] = h; }})},
-    });
-    return async (method, params) => routes['/rpc']({req: {json: async () => ({method, params})}, json: (x) => x});
-  }
+async function mountApp(dev, {githubFetch, modelsList, busRequest} = {}) {
+  const routes = {};
+  await apply({
+    dataDir: dev.dataDir,
+    network: githubFetch ? {fetch: githubFetch} : undefined,
+    models: {
+      list: modelsList || (async () => ({models: [{provider: 'openai', id: 'gpt-5', contextWindow: 128000, maxTokens: 16384, reasoning: true}]})),
+    },
+    bus: {request: busRequest || (async () => ({capabilities: []}))},
+    routes: {register: async (fn) => fn({get: (p, h) => { routes[p] = h; }, post: (p, h) => { routes[p] = h; }})},
+  });
+  return async (method, params = {}) => routes['/rpc']({req: {json: async () => ({method, params})}, json: (x) => x});
+}
 
+test('1 & 2. domain isolation: syncing only providers preserves remote other domains; empty domains rejected', async () => {
+  const devA = await setupFakeHost('hanako-iso-a-');
+  const devB = await setupFakeHost('hanako-iso-b-');
+  const gh = createMockGithub();
   try {
-    const rpcA = await mountDevice(devA);
-    const rpcB = await mountDevice(devB);
-    const conn = {repo: 'owner/sync-repo', token: 'fake-token-123456789', password: PW};
+    const rpcA = await mountApp(devA, {githubFetch: gh.fetch});
+    const rpcB = await mountApp(devB, {githubFetch: gh.fetch});
 
-    // Device A initial sync uploads to empty repo
-    const resA1 = await rpcA('sync', {...conn, includeKeys: ['openai'], hostHome: devA.hostHome});
-    assert.equal(resA1.ok, true);
-    assert.equal(resA1.merge.remoteWriteNeeded, true);
-    assert.equal(resA1.merge.localWriteNeeded, false);
+    // Empty domains must be rejected
+    const bad = await rpcA('sync.preview', {...CONN, domains: [], hostHome: devA.hostHome});
+    assert.equal(bad.ok, false);
 
-    // Device B sync merges A + B and pushes merged snapshot
-    const resB1 = await rpcB('sync', {...conn, includeKeys: ['openai'], hostHome: devB.hostHome});
-    assert.equal(resB1.ok, true);
-    assert.equal(resB1.merge.remoteWriteNeeded, true);
+    // Device A uploads full snapshot (with agents, skills, settings)
+    const r1 = await rpcA('sync', {...CONN, includeKeys: ['openai'], hostHome: devA.hostHome});
+    assert.equal(r1.ok, true);
 
-    // Device A sync pulls B's new skill and writes it back to A's hostHome automatically
-    const resA2 = await rpcA('sync', {...conn, includeKeys: ['openai'], hostHome: devA.hostHome});
-    assert.equal(resA2.ok, true);
-    assert.equal(resA2.merge.localWriteNeeded, true);
-    assert.equal(await readFile(join(devA.hostHome, 'skills', 'only-on-b', 'SKILL.md'), 'utf8'), 'Skill B');
+    // Device B has no skills/agents, syncs ONLY providers
+    await rm(join(devB.hostHome, 'skills'), {recursive: true, force: true});
+    await rm(join(devB.hostHome, 'agents'), {recursive: true, force: true});
+    const r2 = await rpcB('sync', {...CONN, domains: ['providers'], includeKeys: ['openai'], hostHome: devB.hostHome});
+    assert.equal(r2.ok, true);
 
-    // Verify encrypted base state exists and does not store plaintext key
-    const baseStore = createSyncStateStore(devA.dataDir);
-    const loadedBase = await baseStore.load('owner/sync-repo');
-    assert.equal(loadedBase.sha, resA2.sha);
-    const rawVault = await readFile(join(devA.dataDir, 'sync-base.vault.json'), 'utf8');
-    assert(!rawVault.includes('sk-test-openai-key'));
+    // Remote snapshot must STILL have Device A's skills & agents intact!
+    const remoteSnap = await openSnapshot(Buffer.from(gh.state.content, 'base64').toString('utf8'), PW);
+    assert.equal(remoteSnap.skills.length, 1);
+    assert.equal(remoteSnap.agents.length, 1);
   } finally {
     await rm(devA.root, {recursive: true, force: true});
     await rm(devB.root, {recursive: true, force: true});
   }
 });
 
-test('restore RPC supports remote-only, local-only, and merge (local-first / remote-first) modes', async () => {
-  const localDev = await setupFakeHost('hanako-restore-local-');
-  const cloudSnap = {
-    version: 2,
-    createdAt: '2026-12-12T05:00:00Z',
-    providers: [{
-      id: 'anthropic',
-      models: ['claude-sonnet'],
-      modelSpecs: {'claude-sonnet': {id: 'claude-sonnet', maxTokens: 8192}},
-      baseUrl: 'https://api.anthropic.example',
-      api: 'anthropic',
-      apiKey: 'sk-cloud-anthropic',
-    }],
-    providerFiles: {},
-    agents: [],
-    roles: [],
-    settings: {'config.json': {format: 'json', data: {theme: 'light', cloudOnlyFlag: true}}},
-    skills: [{id: 'cloud-skill', files: {'SKILL.md': 'from cloud'}}],
-    extensions: [],
-    sessions: [],
-  };
-  const envelope = await seal(cloudSnap, PW);
+test('3 & 4 & 12. SDK permission denial blocks protected read; corrupted config marks partial/failed without deletion; OAuth stripped', async () => {
+  const dev = await setupFakeHost('hanako-sec-');
+  try {
+    // 3. SDK permission denied must NOT read protected provider files or keys
+    const deniedCtx = {
+      dataDir: dev.dataDir,
+      models: {list: async () => { throw Object.assign(new Error('permission denied'), {code: 'APP_CAPABILITY_DENIED', kind: 'permission'}); }},
+      bus: {request: async () => ({})},
+    };
+    const deniedSnap = await collect(deniedCtx, [], {allowEmpty: true, full: true, domains: ['providers', 'settings'], hostHome: dev.hostHome});
+    assert.equal(deniedSnap.domainStatus.providers, 'failed');
+    assert.equal(deniedSnap.providers.length, 0);
 
-  const routes = {};
-  await apply({
-    dataDir: localDev.dataDir,
-    models: {list: async () => ({models: [{provider: 'openai', id: 'gpt-5', contextWindow: 128000}]})},
-    bus: {request: async () => ({capabilities: []})},
-    routes: {register: async (fn) => fn({get: (p, h) => { routes[p] = h; }, post: (p, h) => { routes[p] = h; }})},
-  });
-  const rpc = async (method, params) => routes['/rpc']({req: {json: async () => ({method, params})}, json: (x) => x});
+    // 4. Corrupted config.json -> never sync raw content, marks settings failed, and merge never deletes remote settings
+    await writeFile(join(dev.hostHome, 'config.json'), '{broken json!!!');
+    const okCtx = {
+      dataDir: dev.dataDir,
+      models: {list: async () => ({models: [{provider: 'openai', id: 'gpt-5', contextWindow: 128000}]})},
+      bus: {request: async () => ({})},
+    };
+    const partialSnap = await collect(okCtx, ['openai'], {full: true, hostHome: dev.hostHome});
+    assert.equal(partialSnap.domainStatus.settings, 'failed');
+    assert.equal(partialSnap.settings['config.json'], undefined);
+
+    // 12. OAuth / cookie / non-whitelist fields stripped
+    assert.equal(partialSnap.providers[0].modelSpecs['gpt-5'].secretLeak, undefined);
+    assert(!partialSnap.agents[0].files['config.yaml'].includes('refreshToken'));
+    assert(!partialSnap.extensions[0].files['config.json'].includes('strip-me'));
+
+    const remoteWithSettings = {
+      ...structuredClone(partialSnap),
+      domainStatus: {...partialSnap.domainStatus, settings: 'complete'},
+      settings: {'config.json': {format: 'json', data: {theme: 'light'}}},
+    };
+    const merged = mergeSnapshots(remoteWithSettings, partialSnap, remoteWithSettings, {strategy: 'local'});
+    assert(merged.blockedDomains.some((b) => b.domain === 'settings'));
+    assert.equal(merged.merged.settings['config.json'].data.theme, 'light');
+  } finally {
+    await rm(dev.root, {recursive: true, force: true});
+  }
+});
+
+test('5 & 6 & 7 & 14. new device sync, conflict detection, explicit deletion, and idempotent second sync', async () => {
+  const devA = await setupFakeHost('hanako-devA-');
+  const devB = await mkdtemp(join(tmpdir(), 'hanako-devB-'));
+  const devBHome = join(devB, 'hanako-home');
+  const devBData = join(devBHome, 'app-data', 'hanako-sync');
+  await mkdir(devBData, {recursive: true});
+  await writeFile(join(devBHome, 'version.json'), JSON.stringify({version: '1.6.60-beta'}));
+  const gh = createMockGithub();
 
   try {
-    // 1. 以本地为准：不修改宿主文件
-    const resLocal = await rpc('restore', {envelope, password: PW, mode: 'local', confirm: true, hostHome: localDev.hostHome});
-    assert.equal(resLocal.ok, true);
-    assert.equal(resLocal.mode, 'local');
-    assert.equal(resLocal.report.filesWritten.length, 0);
-    assert.equal(resLocal.report.preservedLocal, true);
-    assert.equal(JSON.parse(await readFile(join(localDev.hostHome, 'config.json'), 'utf8')).theme, 'dark');
+    const rpcA = await mountApp(devA, {githubFetch: gh.fetch});
+    const rpcB = await mountApp({hostHome: devBHome, dataDir: devBData}, {githubFetch: gh.fetch, modelsList: async () => ({models: []})});
 
-    // 2. 合并云端与本地（以本地为主）：合并双方供应商和技能，冲突设置保留本地 dark
-    const resMergeLocal = await rpc('restore', {envelope, password: PW, mode: 'merge', mergePriority: 'local', confirm: true, hostHome: localDev.hostHome});
-    assert.equal(resMergeLocal.ok, true);
-    assert.equal(resMergeLocal.mode, 'merge');
-    assert.equal(resMergeLocal.mergePriority, 'local');
-    const mergedCfg1 = JSON.parse(await readFile(join(localDev.hostHome, 'config.json'), 'utf8'));
-    assert.equal(mergedCfg1.theme, 'dark');
-    assert.equal(mergedCfg1.cloudOnlyFlag, true);
-    const mergedModels1 = JSON.parse(await readFile(join(localDev.hostHome, 'models.json'), 'utf8'));
-    assert(mergedModels1.providers.openai);
-    assert.equal(mergedModels1.providers.anthropic.apiKey, 'sk-cloud-anthropic');
-    assert.equal(await readFile(join(localDev.hostHome, 'skills', 'cloud-skill', 'SKILL.md'), 'utf8'), 'from cloud');
+    // Device A initial push via sync
+    const a1 = await rpcA('sync', {...CONN, includeKeys: ['openai'], hostHome: devA.hostHome});
+    assert.equal(a1.ok, true);
 
-    // 3. 合并云端与本地（以云端为主）：保留本地 openai，冲突设置采用云端 light
-    const resMergeRemote = await rpc('restore', {envelope, password: PW, mode: 'merge', mergePriority: 'remote', confirm: true, hostHome: localDev.hostHome});
-    assert.equal(resMergeRemote.ok, true);
-    assert.equal(resMergeRemote.mergePriority, 'remote');
-    const mergedCfg2 = JSON.parse(await readFile(join(localDev.hostHome, 'config.json'), 'utf8'));
-    assert.equal(mergedCfg2.theme, 'light');
-    assert.equal(mergedCfg2.language, 'zh-CN');
-    const mergedModels2 = JSON.parse(await readFile(join(localDev.hostHome, 'models.json'), 'utf8'));
-    assert(mergedModels2.providers.openai);
-    assert(mergedModels2.providers.anthropic);
+    // 14. Second consecutive sync on A does nothing (no redundant writes/uploads)
+    const putsBefore = gh.state.puts;
+    const a2 = await rpcA('sync', {...CONN, includeKeys: ['openai'], hostHome: devA.hostHome});
+    assert.equal(a2.ok, true);
+    assert.equal(a2.merge.localWriteNeeded, false);
+    assert.equal(a2.merge.remoteWriteNeeded, false);
+    assert.equal(gh.state.puts, putsBefore);
 
-    // 4. 以云端为准：models.json 供应商按云端覆盖（移除仅本地的 openai）
-    const resRemote = await rpc('restore', {envelope, password: PW, mode: 'remote', confirm: true, hostHome: localDev.hostHome});
-    assert.equal(resRemote.ok, true);
-    assert.equal(resRemote.mode, 'remote');
-    const replacedModels = JSON.parse(await readFile(join(localDev.hostHome, 'models.json'), 'utf8'));
-    assert.equal(replacedModels.providers.openai, undefined);
-    assert.equal(replacedModels.providers.anthropic.apiKey, 'sk-cloud-anthropic');
+    // 5. New device B first sync restores remote config automatically
+    const b1 = await rpcB('sync', {...CONN, hostHome: devBHome});
+    assert.equal(b1.ok, true);
+    assert.equal(b1.merge.localWriteNeeded, true);
+    assert.equal(JSON.parse(await readFile(join(devBHome, 'models.json'), 'utf8')).providers.openai.apiKey, 'sk-test-openai-key');
+
+    // 6. Both A and B edit theme concurrently -> conflict detected in sync.preview, resolved by user decision in sync.commit
+    await writeFile(join(devA.hostHome, 'config.json'), JSON.stringify({theme: 'solarized', language: 'zh-CN'}));
+    await rpcA('sync', {...CONN, includeKeys: ['openai'], hostHome: devA.hostHome});
+
+    await writeFile(join(devBHome, 'config.json'), JSON.stringify({theme: 'nord', language: 'zh-CN'}));
+    const previewB = await rpcB('sync.preview', {...CONN, strategy: 'manual', hostHome: devBHome});
+    assert.equal(previewB.ok, true);
+    assert(previewB.counts.conflicts >= 1);
+    const themeConflict = previewB.conflicts.find((c) => c.id === 'settings.config.json.data.theme');
+    assert(themeConflict);
+
+    // User picks 'remote' ('solarized') in confirmation modal
+    const commitB = await rpcB('sync.commit', {planId: previewB.planId, decisions: {'settings.config.json.data.theme': 'remote'}});
+    assert.equal(commitB.ok, true);
+    assert.equal(JSON.parse(await readFile(join(devBHome, 'config.json'), 'utf8')).theme, 'solarized');
+
+    // 7. Local deletes a model after base sync -> propagated cleanly
+    const modelsJson = JSON.parse(await readFile(join(devA.hostHome, 'models.json'), 'utf8'));
+    modelsJson.providers.openai.models.push({id: 'gpt-4o', maxTokens: 4096});
+    await writeFile(join(devA.hostHome, 'models.json'), JSON.stringify(modelsJson, null, 2));
+    await rpcA('sync', {...CONN, includeKeys: ['openai'], hostHome: devA.hostHome});
+
+    modelsJson.providers.openai.models = modelsJson.providers.openai.models.filter((m) => m.id !== 'gpt-4o');
+    await writeFile(join(devA.hostHome, 'models.json'), JSON.stringify(modelsJson, null, 2));
+    const delRes = await rpcA('sync', {...CONN, includeKeys: ['openai'], hostHome: devA.hostHome});
+    assert.equal(delRes.ok, true);
+    assert(!delRes.snapshot.providers[0].models.includes('gpt-4o'));
   } finally {
-    await rm(localDev.root, {recursive: true, force: true});
+    await rm(devA.root, {recursive: true, force: true});
+    await rm(devB, {recursive: true, force: true});
+  }
+});
+
+test('8 & 9 & 15. transactional rollback on mid-restore failure, crash recovery journal, encrypted backups, and incompatible host block', async () => {
+  const dev = await setupFakeHost('hanako-tx-');
+  try {
+    const origModels = await readFile(join(dev.hostHome, 'models.json'), 'utf8');
+    const origConfig = await readFile(join(dev.hostHome, 'config.json'), 'utf8');
+    const cloudSnap = {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      scope: ['providers', 'settings'],
+      domainStatus: {providers: 'complete', settings: 'complete', agents: 'excluded', roles: 'excluded', skills: 'excluded', extensions: 'excluded', sessions: 'excluded'},
+      providers: [{id: 'anthropic', models: ['claude'], modelSpecs: {claude: {id: 'claude', maxTokens: 8192}}, baseUrl: 'https://api.anthropic.example', api: 'anthropic', apiKey: 'sk-cloud'}],
+      settings: {'config.json': {format: 'json', data: {theme: 'light'}}},
+    };
+
+    // 8. Simulate failure on 2nd file write -> 1st file (models.json) must automatically roll back!
+    let step = 0;
+    await assert.rejects(
+      applySnapshotToHost({dataDir: dev.dataDir}, cloudSnap, {
+        hostHome: dev.hostHome,
+        dataDir: dev.dataDir,
+        domains: ['providers', 'settings'],
+        replace: true,
+        writeHook: async () => {
+          step++;
+          if (step === 2) {
+            throw new Error('simulated disk full');
+          }
+        },
+      }),
+      /自动回滚/,
+    );
+    assert.equal(await readFile(join(dev.hostHome, 'models.json'), 'utf8'), origModels);
+    assert.equal(await readFile(join(dev.hostHome, 'config.json'), 'utf8'), origConfig);
+
+    // Encrypted backup must exist and not contain plaintext API key
+    const backupStore = createEncryptedBackupStore(dev.dataDir);
+    const backups = await backupStore.list();
+    assert.equal(backups.length, 1);
+    const rawEnc = await readFile(join(dev.dataDir, 'restore-backups', backups[0].id + '.enc.json'), 'utf8');
+    assert(!rawEnc.includes('sk-test-openai-key'));
+
+    // 9. Simulate process crash leaving PREPARED journal -> next startup detects RECOVERY_REQUIRED
+    const journal = createSyncJournal(dev.dataDir);
+    await journal.write({txId: 'crashed-tx', type: 'restore', state: TX_STATES.PREPARED, startedAt: new Date().toISOString(), backupId: backups[0].id, hostHome: dev.hostHome});
+    const rpc = await mountApp(dev);
+    const status = await rpc('journal.status');
+    assert.equal(status.ok, true);
+    assert.equal(status.needsRecovery, true);
+    assert.equal(status.journal.state, TX_STATES.RECOVERY_REQUIRED);
+
+    // 15. Incompatible host version blocks automatic restore
+    await writeFile(join(dev.hostHome, 'version.json'), JSON.stringify({version: '2.5.0'}));
+    const env = await seal(cloudSnap, PW);
+    const blocked = await rpc('restore', {envelope: env, password: PW, mode: 'remote', confirm: true, hostHome: dev.hostHome});
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error, /不兼容|超出已验证/);
+  } finally {
+    await rm(dev.root, {recursive: true, force: true});
+  }
+});
+
+test('10 & 11 & 13 & 16. GitHub upload timeout verification, stale SHA rejection, v1 snapshot restore, and restart persistence', async () => {
+  const dev = await setupFakeHost('hanako-net-');
+  const gh = createMockGithub();
+  try {
+    const rpc = await mountApp(dev, {githubFetch: gh.fetch});
+
+    // 10. Simulate GitHub timeout AFTER remote actually committed -> secondary read verifies commit & updates base
+    gh.state.failNextPutWithCommit = true;
+    const syncRes = await rpc('sync', {...CONN, includeKeys: ['openai'], hostHome: dev.hostHome});
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.sha, 'sha-1');
+
+    // 11. Remote SHA changes between sync.preview and sync.commit -> old plan rejected!
+    const preview = await rpc('sync.preview', {...CONN, includeKeys: ['openai'], hostHome: dev.hostHome});
+    assert.equal(preview.ok, true);
+    gh.state.sha = 'sha-external-change';
+    const staleCommit = await rpc('sync.commit', {planId: preview.planId, decisions: {}});
+    assert.equal(staleCommit.ok, false);
+    assert.match(staleCommit.error, /SHA 已发生变化/);
+
+    // 13. Legacy v1 snapshot opens and restores cleanly
+    const v1Snap = {
+      version: 1,
+      createdAt: '2026-12-01T00:00:00Z',
+      providers: [{id: 'deepseek', models: ['deepseek-r1'], baseUrl: 'https://api.deepseek.example', api: 'openai', apiKey: 'sk-v1-key'}],
+    };
+    const v1Env = await seal(v1Snap, PW);
+    const v1Restore = await rpc('restore', {envelope: v1Env, password: PW, mode: 'merge', mergePriority: 'remote', confirm: true, hostHome: dev.hostHome});
+    assert.equal(v1Restore.ok, true);
+    const modelsAfterV1 = JSON.parse(await readFile(join(dev.hostHome, 'models.json'), 'utf8'));
+    assert.equal(modelsAfterV1.providers.deepseek.apiKey, 'sk-v1-key');
+    assert(modelsAfterV1.providers.openai);
+
+    // 16. Extension restart preserves encrypted connection & sync base state
+    await rpc('connection.save', CONN);
+    const rpcRestarted = await mountApp(dev, {githubFetch: gh.fetch});
+    const loadedConn = await rpcRestarted('connection.load');
+    assert.equal(loadedConn.ok, true);
+    assert.equal(loadedConn.connection.repo, CONN.repo);
+    const baseStore = createSyncStateStore(dev.dataDir);
+    const loadedBase = await baseStore.load(CONN.repo);
+    assert.equal(loadedBase.sha, 'sha-1');
+  } finally {
+    await rm(dev.root, {recursive: true, force: true});
   }
 });
