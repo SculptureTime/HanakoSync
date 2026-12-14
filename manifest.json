@@ -2,13 +2,19 @@
   "manifestVersion": 2,
   "id": "hanako-sync",
   "name": "HanakoSync",
-  "version": "0.1.10",
-  "description": "模型配置加密备份、GitHub 私有仓库同步与手动恢复",
+  "version": "0.1.11",
+  "description": "模型配置加密备份、GitHub 私有仓库同步与自动双向合并",
   "minAppVersion": "1.6.60-beta",
   "entry": "index.js",
   "capabilities": [
     "app/models.read",
-    "app/provider.credentials.read"
+    "app/provider.credentials.read",
+    "app/provider.models.manage",
+    "app/agents.read",
+    "app/agents.manage",
+    "app/sessions.read",
+    "app/sessions.manage",
+    "app/runtime.local-machine"
   ],
   "network": {
     "allowedHosts": [

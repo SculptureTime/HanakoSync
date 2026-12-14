@@ -308,10 +308,12 @@ bind('list', async () => {
   $('providers').replaceChildren(...r.snapshot.providers.map((p) => {
     const l = document.createElement('label');
     const i = document.createElement('input');
+    const isOAuth = /oauth|codex/i.test(p.id);
     i.type = 'checkbox';
     i.value = p.id;
-    i.checked = selected.has(p.id);
-    l.append(i, document.createTextNode(' ' + p.id + '（' + p.models.length + ' 个模型 / ' + (p.paramCount || 0) + ' 项参数）'));
+    i.disabled = isOAuth;
+    i.checked = !isOAuth && selected.has(p.id);
+    l.append(i, document.createTextNode(' ' + p.id + '（' + p.models.length + ' 个模型 / ' + (p.paramCount || 0) + ' 项参数' + (isOAuth ? ' · OAuth 自动跳过 Key' : '') + '）'));
     return l;
   }));
   loaded = true;

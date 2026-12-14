@@ -325,7 +325,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.10'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.11'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
