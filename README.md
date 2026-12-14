@@ -20,7 +20,7 @@ HanakoSync 是一款面向 [OpenHanako](https://github.com/liliMozi/openhanako) 
 适用宿主：OpenHanako 1.6.60-beta（v2 App）。
 
 1. 前往本仓库 [Actions 构建产物](https://github.com/SculptureTime/HanakoSync/actions) 下载最新构建的 `HanakoSync-install`。
-2. 解压下载的外层 ZIP，找到 `HanakoSync-v0.1.14-install.zip`。
+2. 解压下载的外层 ZIP，找到 `HanakoSync-v0.2.0-install.zip`。
 3. 在 OpenHanako 的扩展市场选择「本地安装」，导入该安装包。
 4. 安装完成后，从左侧导航栏打开 HanakoSync。
 
@@ -50,9 +50,9 @@ Git 历史会保留旧密文。请妥善保管同步密码；若密码泄露，�
 
 ## 当前限制
 
-- 自动写回与全量数据域同步通过读写本机 `HANA_HOME`（默认 `~/.hanako`）与官方 SDK 协同实现，适用于本地信任安装；写回模型或全局设置后建议重启宿主使配置完全生效。
-- 不迁移 OAuth、登录会话或账号绑定凭据，也不包含二进制附件和大体积缓存文件。
-- 已完成单元测试与双端双向合并模拟测试；真实宿主跨设备恢复仍需在实机进一步验收。
+- `v0.2.0` 采用官方受管 Node.js 运行时（`ctx.runtime.start`，`profile: "local-machine"`）执行随扩展打包的 `scripts/runtime-worker.js`，不分发独立 EXE。因宿主契约要求 `local-machine` 模式显式声明 `app/runtime.execute`、`app/runtime.local-machine`、`app/runtime.network`，但脚本本身不发起任何网络请求，全部远端通信仍由扩展受控网络（仅 `api.github.com`）完成。
+- 数据域按宿主真实生命周期分层恢复：Skills 与头像为 `LIVE`（即时生效）；供应商/模型/普通 API Key（仅更新 `provider-catalog.json` 事实源）与完整普通用户助手为 `RESTART_REQUIRED`（在线原子写入、重启 Hanako 生效并由 SDK 回读验证）；全局设置（`user/preferences.json`）因宿主运行期内存缓存覆盖风险标记为 `OFFLINE_REQUIRED`，首版仅支持读取、备份与对比；OAuth（`auth.json`）、权限账本（`security/*`）、本机封存凭据（`HANA-SECRET-`）与扩展安装授权记录为 `UNSUPPORTED`。
+- 已完成 54 项自动化测试与受管脚本隔离目录测试；真实宿主中的 P0 运行时授权与跨设备恢复仍需在实机进一步验收。
 
 ## 开发与构建
 

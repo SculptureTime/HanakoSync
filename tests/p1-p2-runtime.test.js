@@ -1,0 +1,229 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {dirname,join,resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {runRuntimeApply,runRuntimeCollect} from '../lib/runtime-runner.js';
+import {applySnapshotToHost,createSyncJournal,TX_STATES} from '../lib/host-store.js';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function createRealWorkerCtx(dataDir) {
+  const jobs = new Map();
+  let seq = 0;
+  return {
+    dataDir,
+    runtime: {
+      async start(spec) {
+        const runtimeId = 'rt-' + (++seq);
+        const child = spawn(process.execPath, [resolve(ROOT, spec.entry), ...(spec.args || [])], {cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe']});
+        const rec = {runtimeId, state: 'ready', profile: spec.profile, enforcement: 'none', backend: 'win32-job', exitCode: undefined, child};
+        child.on('exit', (code) => {
+          rec.state = code === 0 ? 'exited' : 'failed';
+          rec.exitCode = code ?? undefined;
+        });
+        jobs.set(runtimeId, rec);
+        return {runtimeId, state: rec.state, profile: rec.profile, enforcement: rec.enforcement, backend: rec.backend};
+      },
+      async get(runtimeId) {
+        const rec = jobs.get(runtimeId);
+        return rec ? {runtimeId: rec.runtimeId, state: rec.state, exitCode: rec.exitCode, profile: rec.profile, enforcement: rec.enforcement, backend: rec.backend} : null;
+      },
+      async stop(runtimeId) {
+        const rec = jobs.get(runtimeId);
+        if (rec) {
+          rec.child.kill();
+          rec.state = 'stopped';
+        }
+        return {runtimeId, state: 'stopped'};
+      },
+    },
+  };
+}
+
+test('P1: complete collection reads catalogVersion 2 providers with opt-in keys, filters agents/settings/extensions/skills, and blocks HANA-SECRET', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'hanako-p1-'));
+  const dataDir = join(work, 'app-data');
+  const hostHome = join(work, 'fake-hanako');
+  await mkdir(dataDir, {recursive: true});
+  await mkdir(join(hostHome, 'agents', 'hanako', 'avatars'), {recursive: true});
+  await mkdir(join(hostHome, 'agents', 'private-bot'), {recursive: true});
+  await mkdir(join(hostHome, 'agents', 'retired-bot'), {recursive: true});
+  await mkdir(join(hostHome, 'user'), {recursive: true});
+  await mkdir(join(hostHome, 'extensions'), {recursive: true});
+  await mkdir(join(hostHome, 'skills', 'demo-skill'), {recursive: true});
+  await mkdir(join(hostHome, 'app-data', 'other-app'), {recursive: true});
+
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  await writeFile(join(hostHome, 'provider-catalog.json'), JSON.stringify({
+    catalogVersion: 2,
+    providers: {
+      deepseek: {base_url: 'https://api.deepseek.com', api_key: 'sk-ds-secret', api: 'openai-completions', enabled: true, headers: {'X-Test': '1'}, models: ['deepseek-chat']},
+      disabled_p: {base_url: 'https://example.invalid', api_key: 'sk-disabled', api: 'openai-completions', enabled: false, models: ['m1']},
+      'openai-codex-oauth': {models: ['gpt-5'], models_hidden: true},
+    },
+    capabilities: {},
+    meta: {},
+  }, null, 2), 'utf8');
+  await writeFile(join(hostHome, 'agents', 'hanako', 'config.yaml'), 'agent:\n  name: "Hanako"\n  yuan: "hanako"\n', 'utf8');
+  await writeFile(join(hostHome, 'agents', 'hanako', 'AGENTS.md'), '# Hanako Persona\n', 'utf8');
+  await writeFile(join(hostHome, 'agents', 'hanako', 'avatars', 'avatar.png'), pngBytes);
+  await writeFile(join(hostHome, 'agents', 'private-bot', 'config.yaml'), 'plugin:\n  visibility: "plugin_private"\n', 'utf8');
+  await writeFile(join(hostHome, 'agents', 'retired-bot', '.deleted-agent.json'), '{"version":1}', 'utf8');
+  await writeFile(join(hostHome, 'user', 'preferences.json'), JSON.stringify({
+    locale: 'zh-CN',
+    primaryAgent: 'hanako',
+    workspace_ui_state: {mountId: 'local-mount', path: 'C:\\secret'},
+  }), 'utf8');
+  await writeFile(join(hostHome, 'extensions', 'installs.json'), JSON.stringify({
+    schemaVersion: 1,
+    records: {
+      'app:demo': {id: 'demo', kind: 'app', version: '1.0.0', hostEnabled: true, location: 'C:\\local\\path', approval: {granted: true}},
+      'app:hanako-sync': {id: 'hanako-sync', kind: 'app', version: '0.2.0', hostEnabled: true},
+    },
+  }), 'utf8');
+  await writeFile(join(hostHome, 'app-data', 'other-app', 'credentials.key'), 'must-never-be-read', 'utf8');
+  await writeFile(join(hostHome, 'skills', 'demo-skill', 'SKILL.md'), '# Demo Skill\n', 'utf8');
+  await writeFile(join(hostHome, 'skills', 'demo-skill', '.api_key'), 'sk-skill-secret', 'utf8');
+
+  try {
+    const ctx = createRealWorkerCtx(dataDir);
+    const col = await runRuntimeCollect(ctx, {
+      hostHome,
+      domains: ['providers', 'agents', 'settings', 'extensions', 'skills'],
+      includeKeys: ['deepseek'],
+    });
+    assert.equal(col.domainMeta.providers.catalogVersion, 2);
+    assert.equal(col.domainMeta.providers.configuredCount, 3);
+    assert.equal(col.domainMeta.providers.enabledCount, 2);
+    const ds = col.providers.find((p) => p.id === 'deepseek');
+    const dis = col.providers.find((p) => p.id === 'disabled_p');
+    const oa = col.providers.find((p) => p.id === 'openai-codex-oauth');
+    assert.equal(ds.apiKey, 'sk-ds-secret');
+    assert.deepEqual(ds.extra.headers, {'X-Test': '1'});
+    assert.equal(dis.enabled, false);
+    assert.equal(dis.apiKey, undefined);
+    assert.equal(oa.isOAuth, true);
+    assert.equal(col.agents.length, 1);
+    assert.equal(col.agents[0].id, 'hanako');
+    assert.equal(col.agents[0].files['AGENTS.md'], '# Hanako Persona\n');
+    assert.equal(col.agents[0].avatars['avatar.png'], pngBytes.toString('base64'));
+    assert.equal(col.settings['preferences.json'].data.locale, 'zh-CN');
+    assert.equal(col.settings['preferences.json'].data.workspace_ui_state, undefined);
+    assert.equal(col.domainMeta.settings.effectMode, 'OFFLINE_REQUIRED');
+    assert.equal(col.extensions.length, 1);
+    assert.equal(col.extensions[0].id, 'demo');
+    assert.equal(col.extensions[0].location, undefined);
+    assert.equal(col.extensions[0].approval, undefined);
+    assert(!JSON.stringify(col).includes('must-never-be-read'));
+    assert(!JSON.stringify(col).includes('sk-skill-secret'));
+    assert.equal(col.skills[0].files['SKILL.md'], '# Demo Skill\n');
+
+    // 封存文件必须拒绝解码并标记 sealed
+    await writeFile(join(hostHome, 'provider-catalog.json'), 'HANA-SECRET-1.ciphertext', 'utf8');
+    const sealedCol = await runRuntimeCollect(ctx, {hostHome, domains: ['providers']});
+    assert.equal(sealedCol.domainStatus.providers, 'sealed');
+    assert.equal(sealedCol.domainMeta.providers.sealed, true);
+    assert.equal(sealedCol.providers.length, 0);
+  } finally {
+    await rm(work, {recursive: true, force: true});
+  }
+});
+
+test('P2: transactional apply updates provider-catalog + agents, skips settings/extensions, enforces hash/seal guards, and rolls back completely on failure', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'hanako-p2-'));
+  const dataDir = join(work, 'app-data');
+  const hostHome = join(work, 'target-hanako');
+  await mkdir(dataDir, {recursive: true});
+  await mkdir(join(hostHome, 'agents', 'hanako'), {recursive: true});
+
+  const origCatalog = JSON.stringify({
+    catalogVersion: 2,
+    providers: {
+      local_only: {base_url: 'https://local.example', api_key: 'sk-local', api: 'openai-completions', models: ['local-m1']},
+    },
+  }, null, 2) + '\n';
+  const origModelsJson = '{"providers":{"derived":true}}\n';
+  await writeFile(join(hostHome, 'provider-catalog.json'), origCatalog, 'utf8');
+  await writeFile(join(hostHome, 'models.json'), origModelsJson, 'utf8');
+  await writeFile(join(hostHome, 'agents', 'hanako', 'AGENTS.md'), '# Original\n', 'utf8');
+
+  try {
+    const ctx = createRealWorkerCtx(dataDir);
+    const snap = {
+      providers: [
+        {id: 'deepseek', baseUrl: 'https://api.deepseek.com', api: 'openai-completions', apiKey: 'sk-cloud', models: ['deepseek-chat']},
+      ],
+      agents: [
+        {id: 'hanako', files: {'AGENTS.md': '# Updated Hanako\n'}},
+        {id: 'yaoyao', files: {'config.yaml': 'agent:\n  name: "Yaoyao"\n', 'AGENTS.md': '# Yaoyao\n'}},
+      ],
+      skills: [{id: 'my-skill', files: {'SKILL.md': '# Live Skill\n', '.api_key': 'must-skip'}}],
+    };
+
+    // 1. 中途失败（第 2 个文件）触发全量回滚，provider-catalog.json 与 AGENTS.md 恢复原样且新建文件被清除
+    await assert.rejects(
+      () => runRuntimeApply(ctx, {hostHome, domains: ['providers', 'agents', 'settings', 'extensions', 'skills'], snapshot: snap, failAtIndex: 2}),
+      /ROLLED_BACK/
+    );
+    assert.equal(await readFile(join(hostHome, 'provider-catalog.json'), 'utf8'), origCatalog);
+    assert.equal(await readFile(join(hostHome, 'agents', 'hanako', 'AGENTS.md'), 'utf8'), '# Original\n');
+
+    // 2. 正常写入成功：保留 local_only、不改派生 models.json、跳过 settings/extensions、标记 PENDING_RESTART
+    const res = await runRuntimeApply(ctx, {hostHome, domains: ['providers', 'agents', 'settings', 'extensions', 'skills'], snapshot: snap});
+    assert.equal(res.ok, true);
+    assert.equal(res.state, 'PENDING_RESTART');
+    assert.equal(res.restartRequired, true);
+    assert.equal(await readFile(join(hostHome, 'models.json'), 'utf8'), origModelsJson);
+    const updatedCatalog = JSON.parse(await readFile(join(hostHome, 'provider-catalog.json'), 'utf8'));
+    assert.equal(updatedCatalog.catalogVersion, 2);
+    assert.equal(updatedCatalog.providers.local_only.api_key, 'sk-local');
+    assert.equal(updatedCatalog.providers.deepseek.api_key, 'sk-cloud');
+    assert.equal(await readFile(join(hostHome, 'agents', 'yaoyao', 'AGENTS.md'), 'utf8'), '# Yaoyao\n');
+    assert(res.skipped.some((s) => s.domain === 'settings' && s.reason.includes('OFFLINE_REQUIRED')));
+    assert(res.skipped.some((s) => s.domain === 'extensions' && s.reason.includes('UNSUPPORTED')));
+
+    // 3. 写前哈希冲突保护
+    await assert.rejects(
+      () => runRuntimeApply(ctx, {hostHome, domains: ['providers'], snapshot: snap, expectedHashes: {'provider-catalog.json': '0000stale'}}),
+      /哈希不一致/
+    );
+  } finally {
+    await rm(work, {recursive: true, force: true});
+  }
+});
+
+test('Legacy fix: SDK multi-agent preflight rejects before mutating agent 1 and persists sdkTouched before write', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'hanako-legacy-sdk-'));
+  const dataDir = join(work, 'app-data');
+  await mkdir(dataDir, {recursive: true});
+  const mutated = [];
+  const ctx = {
+    dataDir,
+    agents: {
+      list: async () => ({agents: [{id: 'a1'}, {id: 'a2'}]}),
+      config: async ({agentId}) => (agentId === 'a2' ? {error: 'a2_unreadable'} : {config: {temp: 0.1}}),
+      updateConfig: async ({agentId}) => {
+        mutated.push(agentId);
+        return {ok: true};
+      },
+    },
+  };
+  try {
+    const snap = {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      scope: ['agents'],
+      domainStatus: {agents: 'complete', providers: 'excluded', roles: 'excluded', settings: 'excluded', skills: 'excluded', extensions: 'excluded', sessions: 'excluded'},
+      providers: [],
+      agents: [{id: 'a1', config: {temp: 0.9}, files: {}}, {id: 'a2', config: {temp: 0.8}, files: {}}],
+    };
+    await assert.rejects(applySnapshotToHost(ctx, snap, {hostHome: join(work, 'missing'), dataDir, domains: ['agents']}), /无法获取助手 a2/);
+    // 两阶段预检确保在 a2 取快照失败时，a1 根本没有被写入
+    assert.deepEqual(mutated, []);
+  } finally {
+    await rm(work, {recursive: true, force: true});
+  }
+});

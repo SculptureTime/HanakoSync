@@ -94,7 +94,7 @@ test('v0.1.13-2: SDK/ResourceIO/NodeFS compatibility separated; historical grant
           return {
             capabilities: [
               {capability: 'app/models.read', status: 'always', enforcement: 'hard'},
-              {capability: 'app/runtime.local-machine', status: 'always', enforcement: 'hard'},
+              {capability: 'app/runtime.native', status: 'always', enforcement: 'hard'},
               {capability: 'app/provider.models.manage', status: 'always', enforcement: 'hard'},
             ],
           };
@@ -107,7 +107,7 @@ test('v0.1.13-2: SDK/ResourceIO/NodeFS compatibility separated; historical grant
   await apply(ctx);
   const diag = await routes['/rpc']({req: {json: async () => ({method: 'diagnostics'})}, json: (x) => x});
   assert.equal(diag.ok, true);
-  assert.deepEqual(diag.diagnostics.capabilityAnalysis.historicalNotInManifest, ['app/provider.models.manage', 'app/runtime.local-machine']);
+  assert.deepEqual(diag.diagnostics.capabilityAnalysis.historicalNotInManifest, ['app/provider.models.manage', 'app/runtime.native']);
   assert(diag.diagnostics.capabilityAnalysis.effective.includes('app/models.read'));
   assert.equal(diag.diagnostics.host.sdkSyncAvailable, true);
   assert(!diag.diagnostics.host.reason.includes('app/runtime.local-machine'));

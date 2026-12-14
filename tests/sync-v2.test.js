@@ -154,7 +154,7 @@ test('3 & 4 & 12. SDK permission denial blocks protected read; corrupted config 
     // 12. OAuth / cookie / non-whitelist fields stripped
     assert.equal(partialSnap.providers[0].modelSpecs['gpt-5'].secretLeak, undefined);
     assert(!partialSnap.agents[0].files['config.yaml'].includes('refreshToken'));
-    assert(!partialSnap.extensions[0].files['config.json'].includes('strip-me'));
+    assert(!JSON.stringify(partialSnap.extensions).includes('strip-me'));
 
     const remoteWithSettings = {
       ...structuredClone(partialSnap),

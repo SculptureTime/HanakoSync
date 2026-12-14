@@ -25,10 +25,24 @@ const MANIFEST_CAPABILITIES = [
   'app/resources.read',
   'app/resources.write',
   'app/tools.expose-to-model',
+  'app/runtime.execute',
+  'app/runtime.local-machine',
+  'app/runtime.network',
 ];
 const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills']);
 import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint} from './lib/merge.js';
 import {runResourceIoProbe} from './lib/resource-probe.js';
+import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
+
+const DOMAIN_EFFECT_MODES = Object.freeze({
+  providers: 'RESTART_REQUIRED',
+  agents: 'RESTART_REQUIRED',
+  settings: 'OFFLINE_REQUIRED',
+  skills: 'LIVE',
+  extensions: 'UNSUPPORTED',
+  roles: 'UNSUPPORTED',
+  sessions: 'UNSUPPORTED',
+});
 
 export const name = 'hanako-sync';
 
@@ -353,7 +367,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.14'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.0'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -464,6 +478,12 @@ export async function apply(ctx) {
           diagnostics.checks.sessions = {ok: false, error: hostFailure(e, 'app/sessions.read'), metadata: errorMetadata(e)};
         }
       }
+      const runtimeGrantMap = {};
+      for (const item of diagnostics.capabilities || []) {
+        runtimeGrantMap[item.capability] = item.status === 'always' || item.status === 'session';
+      }
+      diagnostics.runtime = await detectRuntimeCapability(ctx, Object.keys(runtimeGrantMap).length > 0 ? runtimeGrantMap : null);
+      diagnostics.domainEffectModes = DOMAIN_EFFECT_MODES;
       try {
         diagnostics.host = await inspectHostStatus(ctx, {dataDir: ctx.dataDir});
       } catch {
@@ -473,6 +493,35 @@ export async function apply(ctx) {
     });
 
     route('probe.resources', async (b) => ({probe: await runResourceIoProbe(ctx, {testDir: b.testDir || ''})}));
+    route('runtime.probe', async (b) => ({
+      probe: await runRuntimeProbe(ctx, {
+        probeDir: b.probeDir || null,
+        hostHome: b.hostHome || null,
+        timeoutMs: typeof b.timeoutMs === 'number' ? b.timeoutMs : 20000,
+      }),
+    }));
+    route('runtime.collect', async (b) => ({
+      collected: await runRuntimeCollect(ctx, {
+        hostHome: b.hostHome || null,
+        domains: Array.isArray(b.domains) ? b.domains : ['providers', 'agents', 'settings', 'extensions'],
+        includeKeys: Array.isArray(b.includeKeys) ? b.includeKeys : [],
+      }),
+    }));
+    route('runtime.apply', async (b) => {
+      await assertNoPendingRecovery();
+      if (b.confirm !== true) {
+        throw new SyncError('需明确确认后才能通过受管脚本写入配置');
+      }
+      const applied = await runRuntimeApply(ctx, {
+        hostHome: b.hostHome || null,
+        domains: Array.isArray(b.domains) ? b.domains : [],
+        snapshot: b.snapshot || {},
+        expectedHashes: b.expectedHashes || {},
+        includeKeys: b.includeKeys !== false,
+        replace: b.replace === true,
+      });
+      return {applied};
+    });
 
     route('connection.load', async () => ({connection: await connection.load()}));
     route('connection.save', async (b) => {
@@ -928,7 +977,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.1.14',
+            version: '0.2.0',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

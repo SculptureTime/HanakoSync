@@ -193,7 +193,9 @@ test('phase3-4: legacy fixes (first push filters non-complete, snapshotFingerpri
   // 1. manifest cleanup
   const manifest = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert(!manifest.capabilities.includes('app/provider.models.manage'));
-  assert(!manifest.capabilities.includes('app/runtime.local-machine'));
+  assert(manifest.capabilities.includes('app/runtime.execute'));
+  assert(manifest.capabilities.includes('app/runtime.local-machine'));
+  assert(manifest.capabilities.includes('app/runtime.network'));
   assert(manifest.capabilities.includes('app/resources.read'));
   assert(manifest.capabilities.includes('app/tools.expose-to-model'));
 

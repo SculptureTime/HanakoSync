@@ -155,13 +155,25 @@ test('phase4-3: cross-device missing agent creation via agent:create (isolated t
   };
 
   try {
+    const snapUser = {
+      version: 2,
+      createdAt: '2026-12-14T00:00:00Z',
+      scope: ['agents'],
+      domainStatus: {agents: 'complete', providers: 'excluded', roles: 'excluded', settings: 'excluded', skills: 'excluded', extensions: 'excluded', sessions: 'excluded'},
+      providers: [],
+      agents: [{id: 'test-user-agent', profile: {name: 'Test User Agent'}, config: {memory: {enabled: true}}, files: {}}],
+    };
+    const repUser = await applySnapshotToHost(ctx, snapUser, {hostHome: join(root, 'missing'), dataDir, domains: ['agents']});
+    assert(!created.has('test-user-agent'));
+    assert(repUser.warnings.some((w) => w.includes('禁止通过 plugin_private 伪装创建')));
+
     const snap = {
       version: 2,
       createdAt: '2026-12-14T00:00:00Z',
       scope: ['agents'],
       domainStatus: {agents: 'complete', providers: 'excluded', roles: 'excluded', settings: 'excluded', skills: 'excluded', extensions: 'excluded', sessions: 'excluded'},
       providers: [],
-      agents: [{id: 'test-new-agent', profile: {name: 'Test New Agent'}, config: {memory: {enabled: true}}, files: {}}],
+      agents: [{id: 'test-new-agent', visibility: 'plugin_private', profile: {name: 'Test New Agent'}, config: {memory: {enabled: true}}, files: {}}],
     };
     const rep = await applySnapshotToHost(ctx, snap, {hostHome: join(root, 'missing'), dataDir, domains: ['agents']});
     assert(rep.sdkApplied.includes('agent:create+update-config:test-new-agent'));

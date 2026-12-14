@@ -633,9 +633,25 @@ document.addEventListener('visibilitychange', () => {
 
 bind('diagnostics', async () => {
   const r = await req('diagnostics');
-  $('diagnostic-result').textContent = JSON.stringify(r.diagnostics, null, 2);
-  const failed = Object.values(r.diagnostics.checks).some((x) => !x.ok);
+  const d = r.diagnostics;
+  const rtState = d.runtime?.state || 'unknown';
+  const summaryLines = [
+    '受管脚本运行时：' + rtState + '（' + (d.runtime?.reason || '未知') + '）',
+    '宿主数据目录：' + (d.host?.hostHome || '未知'),
+    '数据域恢复方式：供应商/模型 RESTART_REQUIRED · 助手 RESTART_REQUIRED · 全局设置 OFFLINE_REQUIRED · Skills LIVE · 扩展/角色/聊天 UNSUPPORTED',
+    '',
+    JSON.stringify(d, null, 2),
+  ];
+  $('diagnostic-result').textContent = summaryLines.join('\n');
+  const failed = Object.values(d.checks).some((x) => !x.ok);
   toast(failed ? '自检完成：部分宿主接口失败，请查看具体检查项' : '自检完成：未读取凭据、未联网', failed ? 'danger' : 'success');
+});
+
+bind('probe-runtime', async () => {
+  const probeDir = $('probe-dir').value.trim() || null;
+  const r = await req('runtime.probe', {probeDir});
+  $('diagnostic-result').textContent = JSON.stringify(r.probe, null, 2);
+  toast(r.probe?.ok ? '受管脚本探测通过（' + r.probe.passed + '/' + r.probe.total + '，数据目录：' + (r.probe.dataHome?.path || '未知') + '）' : '受管脚本探测未完全通过，请查看详情', r.probe?.ok ? 'success' : 'danger');
 });
 
 bind('probe-resources', async () => {
