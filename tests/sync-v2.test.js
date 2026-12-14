@@ -137,7 +137,7 @@ test('3 & 4 & 12. SDK permission denial blocks protected read; corrupted config 
       bus: {request: async () => ({})},
     };
     const deniedSnap = await collect(deniedCtx, [], {allowEmpty: true, full: true, domains: ['providers', 'settings'], hostHome: dev.hostHome});
-    assert.equal(deniedSnap.domainStatus.providers, 'failed');
+    assert.equal(deniedSnap.domainStatus.providers, 'denied');
     assert.equal(deniedSnap.providers.length, 0);
 
     // 4. Corrupted config.json -> never sync raw content, marks settings failed, and merge never deletes remote settings

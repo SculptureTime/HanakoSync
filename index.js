@@ -13,7 +13,8 @@ import {
   inspectHostStatus,
   restoreFromEncryptedBackup,
 } from './lib/host-store.js';
-import {createSyncStateStore,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint} from './lib/merge.js';
+import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint} from './lib/merge.js';
+import {runResourceIoProbe} from './lib/resource-probe.js';
 
 export const name = 'hanako-sync';
 
@@ -321,11 +322,11 @@ export async function apply(ctx) {
     return {mode, report, snapshot: summary(cloudSnapshot)};
   }
 
-  return await ctx.routes.register((app) => {
+  const routeReceipt = await ctx.routes.register((app) => {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.11'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.12'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -334,6 +335,9 @@ export async function apply(ctx) {
         modelsAvailable: typeof ctx.models?.listAvailable === 'function' || typeof ctx.models?.list === 'function',
         modelQuery: typeof ctx.models?.listAvailable === 'function' ? 'models.listAvailable / model:list' : 'models.list',
         busAvailable: typeof ctx.bus?.request === 'function',
+        resourcesAvailable: Boolean(ctx.resources && typeof ctx.resources === 'object'),
+        resourcesMethods: ctx.resources && typeof ctx.resources === 'object' ? Object.keys(ctx.resources).filter((k) => typeof ctx.resources[k] === 'function').sort() : [],
+        toolsAvailable: typeof ctx.tools?.register === 'function',
         checks: {},
       };
       try {
@@ -360,11 +364,57 @@ export async function apply(ctx) {
       } catch (e) {
         diagnostics.checks.capabilities = {ok: false, error: hostFailure(e)};
       }
-      const grant = diagnostics.capabilities?.find((x) => x.capability === 'app/models.read');
-      if (grant?.status === 'always') {
-        diagnostics.modelReadGrant = grant.status;
+      const grantOf = (cap) => diagnostics.capabilities?.find((x) => x.capability === cap)?.status;
+      if (grantOf('app/models.read') === 'always') {
+        diagnostics.modelReadGrant = 'always';
         if (diagnostics.checks.models.metadata?.code === 'APP_CAPABILITY_DENIED') {
           diagnostics.permissionMismatch = true;
+        }
+      }
+      // 仅在用户已授权对应能力时执行 SDK 自检，展示脱敏错误码、字段结构和数据数量
+      if (['always', 'session'].includes(grantOf('app/agents.read')) && typeof ctx.agents?.list === 'function') {
+        try {
+          const r = await ctx.agents.list({scope: 'all'});
+          const list = Array.isArray(r?.agents) ? r.agents : (Array.isArray(r) ? r : []);
+          diagnostics.checks.agents = {
+            ok: !r?.error,
+            count: list.length,
+            empty: list.length === 0,
+            fields: [...new Set(list.flatMap((x) => (x && typeof x === 'object' ? Object.keys(x) : [])))].sort(),
+            errorCode: r?.error ? String(r.error).slice(0, 80) : null,
+          };
+        } catch (e) {
+          diagnostics.checks.agents = {ok: false, error: hostFailure(e, 'app/agents.read'), metadata: errorMetadata(e)};
+        }
+      }
+      if (['always', 'session'].includes(grantOf('app/agents.read')) && typeof ctx.roles?.list === 'function') {
+        try {
+          const r = await ctx.roles.list({scope: 'all'});
+          const list = Array.isArray(r?.roles) ? r.roles : (Array.isArray(r) ? r : []);
+          diagnostics.checks.roles = {
+            ok: !r?.error,
+            count: list.length,
+            empty: list.length === 0,
+            fields: [...new Set(list.flatMap((x) => (x && typeof x === 'object' ? Object.keys(x) : [])))].sort(),
+            errorCode: r?.error ? String(r.error).slice(0, 80) : null,
+          };
+        } catch (e) {
+          diagnostics.checks.roles = {ok: false, error: hostFailure(e, 'app/agents.read'), metadata: errorMetadata(e)};
+        }
+      }
+      if (['always', 'session'].includes(grantOf('app/sessions.read')) && typeof ctx.sessions?.list === 'function') {
+        try {
+          const r = await ctx.sessions.list({scope: 'all'});
+          const list = Array.isArray(r?.sessions) ? r.sessions : (Array.isArray(r) ? r : []);
+          diagnostics.checks.sessions = {
+            ok: !r?.error,
+            count: list.length,
+            empty: list.length === 0,
+            fields: [...new Set(list.flatMap((x) => (x && typeof x === 'object' ? Object.keys(x) : [])))].sort(),
+            errorCode: r?.error ? String(r.error).slice(0, 80) : null,
+          };
+        } catch (e) {
+          diagnostics.checks.sessions = {ok: false, error: hostFailure(e, 'app/sessions.read'), metadata: errorMetadata(e)};
         }
       }
       try {
@@ -374,6 +424,8 @@ export async function apply(ctx) {
       }
       return {diagnostics};
     });
+
+    route('probe.resources', async (b) => ({probe: await runResourceIoProbe(ctx, {testDir: b.testDir || ''})}));
 
     route('connection.load', async () => ({connection: await connection.load()}));
     route('connection.save', async (b) => {
@@ -482,8 +534,12 @@ export async function apply(ctx) {
           }
         }
       } else {
-        const incomplete = domains.filter((d) => s.domainStatus?.[d] && s.domainStatus[d] !== 'complete');
-        if (incomplete.length === domains.length) {
+        // 首次上传同样必须过滤非 complete 数据域，防止将读取失败/不完整的域写入空仓库
+        const filtered = filterCompleteDomainsForFirstPush(s, domains);
+        toWrite = filtered.snapshot;
+        blockedDomains = filtered.blockedDomains;
+        appliedDomains = filtered.appliedDomains;
+        if (appliedDomains.length === 0) {
           throw new SyncError('所选数据域均未完整读取，已阻止首次上传');
         }
       }
@@ -531,7 +587,13 @@ export async function apply(ctx) {
         const previewDiff = mergeSnapshots(old, replaced.snapshot, old, {strategy: 'local'});
         items = previewDiff.planItems.map((x) => ({...x, defaultChoice: 'local'}));
       } else {
-        const previewDiff = mergeSnapshots(null, s, null, {strategy: 'local'});
+        const filtered = filterCompleteDomainsForFirstPush(s, domains);
+        blockedDomains = filtered.blockedDomains;
+        appliedDomains = filtered.appliedDomains;
+        if (appliedDomains.length === 0) {
+          throw new SyncError('所选数据域均未完整读取，已阻止首次上传');
+        }
+        const previewDiff = mergeSnapshots(null, filtered.snapshot, null, {strategy: 'local'});
         items = previewDiff.planItems;
       }
       const localFingerprint = snapshotFingerprint(s);
@@ -563,15 +625,16 @@ export async function apply(ctx) {
 
     route('push', async (b) => await executePushCore(b));
 
-    // 重启后配置生效验证：通过官方 SDK 检查写回的模型是否已在宿主实际加载，验证通过后解除待验证标记
-    route('sync.verifyRestart', async (b) => {
+    // 模型加载验证：通过官方 SDK 检查写回的模型是否已在宿主加载（仅验证模型列表，不代表全部配置已生效）
+    async function verifyModelLoadCore(b) {
       const state = await syncState.load(b.repo);
+      const baseMeta = {verificationScope: 'model-load-only', note: '仅验证宿主模型列表是否已加载，不代表全部配置已生效'};
       if (!state || !state.pendingRestartVerification) {
-        return {pending: false, verified: true, missingModels: []};
+        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, missingModels: []};
       }
       if (b.acknowledge === true) {
         await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false});
-        return {pending: false, verified: true, acknowledged: true, missingModels: []};
+        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, acknowledged: true, missingModels: []};
       }
       const live = await listModels(ctx);
       const liveSet = new Set((live?.models || []).map((m) => String(m?.provider || '') + '/' + String(m?.id || '')));
@@ -586,15 +649,20 @@ export async function apply(ctx) {
       }
       if (missingModels.length === 0) {
         await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false});
-        return {pending: false, verified: true, missingModels: []};
+        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, missingModels: []};
       }
       return {
+        ...baseMeta,
         pending: true,
         verified: false,
+        modelLoadVerified: false,
         missingModels,
-        message: '宿主尚未加载全部已写回的模型（缺失 ' + missingModels.length + ' 项），请重启宿主后再验证',
+        message: '模型加载验证未通过：宿主尚未加载全部模型（缺失 ' + missingModels.length + ' 项），请重启宿主后再验证',
       };
-    });
+    }
+
+    route('sync.verifyRestart', verifyModelLoadCore);
+    route('sync.verifyModelLoad', verifyModelLoadCore);
 
     route('sync.preview', async (b) => {
       await assertNoPendingRecovery();
@@ -758,6 +826,106 @@ export async function apply(ctx) {
       }
     });
   });
+
+  // 助手联动：仅注册三个只读/预览工具，返回脱敏摘要和计划编号，绝不暴露原始配置、API Key、Token 或密码，绝不注册写工具
+  if (typeof ctx.tools?.register === 'function') {
+    const asText = (obj) => ({content: [{type: 'text', text: JSON.stringify(obj, null, 2)}]});
+
+    await ctx.tools.register({
+      name: 'hanako_sync_status',
+      description: '只读：获取 HanakoSync 当前脱敏同步状态、各数据域数量与未完成事务状态，不返回凭据或原始配置。',
+      parameters: {type: 'object', properties: {}},
+      sessionPermission: {readOnly: true},
+      execute: async () => {
+        const local = await collect(ctx, [], {allowEmpty: true, full: true, domains: SYNC_DOMAINS});
+        const recovery = await journal.checkRecovery();
+        const saved = await connection.load().catch(() => null);
+        const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
+        return asText({
+          version: '0.1.12',
+          connectionConfigured: Boolean(saved?.repo),
+          domains: summary(local).domains,
+          domainStatus: local.domainStatus || null,
+          needsRecovery: recovery.needsRecovery,
+          pendingModelLoadVerification: Boolean(state?.pendingRestartVerification),
+        });
+      },
+    });
+
+    await ctx.tools.register({
+      name: 'hanako_sync_compare',
+      description: '只读：比较本机与已配置私有仓库的脱敏配置差异统计，不修改任何数据，不返回凭据或配置正文。',
+      parameters: {type: 'object', properties: {domains: {type: 'array', items: {type: 'string'}}}},
+      sessionPermission: {readOnly: true},
+      execute: async (args = {}) => {
+        const saved = await connection.load();
+        if (!saved) {
+          return asText({ok: false, error: '尚未保存同步仓库连接配置'});
+        }
+        const domains = Array.isArray(args?.domains) && args.domains.length > 0 ? args.domains : SYNC_DOMAINS;
+        const remoteRead = await github(saved).read();
+        if (!remoteRead) {
+          return asText({ok: true, remoteExists: false, message: '远端仓库尚未上传快照'});
+        }
+        const remoteSnap = await openSnapshot(remoteRead.envelope, saved.password);
+        const localSnap = await collect(ctx, [], {allowEmpty: true, full: true, domains});
+        const providerDiff = diff(localSnap, remoteSnap).map(({id, state, localModels, remoteModels, remoteHasKey}) => ({
+          id,
+          state,
+          localModelCount: localModels.length,
+          remoteModelCount: remoteModels.length,
+          remoteHasKey,
+        }));
+        return asText({
+          ok: true,
+          remoteExists: true,
+          remoteCreatedAt: remoteSnap.createdAt,
+          localDomains: summary(localSnap).domains,
+          remoteDomains: summary(remoteSnap).domains,
+          providerDiff,
+          domainDiff: diffDomains(localSnap, remoteSnap),
+        });
+      },
+    });
+
+    await ctx.tools.register({
+      name: 'hanako_sync_preview',
+      description: '只读预览：生成双向同步计划编号与脱敏差异统计，不落盘、不上传、不返回敏感值。',
+      parameters: {type: 'object', properties: {domains: {type: 'array', items: {type: 'string'}}, strategy: {type: 'string', enum: ['manual', 'local', 'remote']}}},
+      sessionPermission: {readOnly: true},
+      execute: async (args = {}) => {
+        const saved = await connection.load();
+        if (!saved) {
+          return asText({ok: false, error: '尚未保存同步仓库连接配置'});
+        }
+        const domains = Array.isArray(args?.domains) && args.domains.length > 0 ? args.domains : SYNC_DOMAINS;
+        const strategy = ['manual', 'local', 'remote'].includes(args?.strategy) ? args.strategy : 'manual';
+        const remoteRead = await github(saved).read();
+        const remoteSnap = remoteRead ? await openSnapshot(remoteRead.envelope, saved.password) : null;
+        const localSnap = await collect(ctx, [], {allowEmpty: Boolean(remoteSnap), full: true, domains});
+        const baseState = await syncState.load(saved.repo);
+        const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnap, remoteSnap, {strategy});
+        const planId = storePlan({
+          type: 'sync',
+          expectedSha: remoteRead?.sha || null,
+          localFingerprint: snapshotFingerprint(localSnap),
+          params: {...saved, strategy, domains, includeKeys: []},
+        });
+        return asText({
+          ok: true,
+          planId,
+          counts: countPlanItems(mergeResult.planItems),
+          blockedDomains: mergeResult.blockedDomains,
+          localWriteNeeded: mergeResult.localWriteNeeded,
+          remoteWriteNeeded: mergeResult.remoteWriteNeeded,
+          items: mergeResult.planItems.map(({id, domain, kind, title, detail}) => ({id, domain, kind, title, detail})),
+          note: '预览计划仅作确认参考，需由用户在 HanakoSync 界面手动确认后执行。',
+        });
+      },
+    });
+  }
+
+  return routeReceipt;
 }
 
 export default defineApp(async (sdk) => {

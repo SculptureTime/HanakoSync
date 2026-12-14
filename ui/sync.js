@@ -628,6 +628,14 @@ bind('diagnostics', async () => {
   toast(failed ? '自检完成：部分宿主接口失败，请查看具体检查项' : '自检完成：未读取凭据、未联网', failed ? 'danger' : 'success');
 });
 
+bind('probe-resources', async () => {
+  const testDir = $('probe-dir').value.trim();
+  const r = await req('probe.resources', {testDir});
+  $('diagnostic-result').textContent = JSON.stringify(r.probe, null, 2);
+  const ok = Boolean(r.probe.resourcesAvailable && r.probe.dataDirProbe?.ok);
+  toast(ok ? 'ResourceIO 模拟文件验证通过（不代表真实配置可写）' : 'ResourceIO 验证未完全通过，请查看详情', ok ? 'success' : 'danger');
+});
+
 const ready = Promise.resolve().then(() => hana.ready());
 const bootstrap = ready.then(async () => {
   const h = await bridge.health();
