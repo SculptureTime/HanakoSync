@@ -4,6 +4,7 @@ import {collect,seal,openSnapshot,summary,diff,diffDomains,SyncError,listModels,
 import {client} from './lib/github.js';
 import {createConnectionStore} from './lib/connection-store.js';
 import {
+  DEFAULT_SELECTED_DOMAINS,
   SYNC_DOMAINS,
   TX_STATES,
   applySnapshotToHost,
@@ -13,6 +14,19 @@ import {
   inspectHostStatus,
   restoreFromEncryptedBackup,
 } from './lib/host-store.js';
+
+const MANIFEST_CAPABILITIES = [
+  'app/models.read',
+  'app/provider.credentials.read',
+  'app/agents.read',
+  'app/agents.manage',
+  'app/sessions.read',
+  'app/sessions.manage',
+  'app/resources.read',
+  'app/resources.write',
+  'app/tools.expose-to-model',
+];
+const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills']);
 import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint} from './lib/merge.js';
 import {runResourceIoProbe} from './lib/resource-probe.js';
 
@@ -41,6 +55,7 @@ export async function apply(ctx) {
   const backupStore = createEncryptedBackupStore(ctx.dataDir);
   const journal = createSyncJournal(ctx.dataDir);
   const pendingPlans = new Map();
+  const assistantPreviewPlans = new Map();
   let busy = false;
 
   // 存在未完成的异常事务时，阻断一切新的修改操作，防止覆盖上次事务日志
@@ -326,7 +341,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.12'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.1.13'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -365,6 +380,26 @@ export async function apply(ctx) {
         diagnostics.checks.capabilities = {ok: false, error: hostFailure(e)};
       }
       const grantOf = (cap) => diagnostics.capabilities?.find((x) => x.capability === cap)?.status;
+      // 区分 manifest 当前声明、历史账本残留授权和当前有效权限
+      const declaredSet = new Set(MANIFEST_CAPABILITIES);
+      const effective = [];
+      const historicalNotInManifest = [];
+      for (const item of diagnostics.capabilities || []) {
+        const granted = item.status === 'always' || item.status === 'session';
+        if (!granted) {
+          continue;
+        }
+        if (declaredSet.has(item.capability)) {
+          effective.push(item.capability);
+        } else {
+          historicalNotInManifest.push(item.capability);
+        }
+      }
+      diagnostics.capabilityAnalysis = {
+        declared: [...MANIFEST_CAPABILITIES],
+        effective: effective.sort(),
+        historicalNotInManifest: historicalNotInManifest.sort(),
+      };
       if (grantOf('app/models.read') === 'always') {
         diagnostics.modelReadGrant = 'always';
         if (diagnostics.checks.models.metadata?.code === 'APP_CAPABILITY_DENIED') {
@@ -625,16 +660,24 @@ export async function apply(ctx) {
 
     route('push', async (b) => await executePushCore(b));
 
-    // 模型加载验证：通过官方 SDK 检查写回的模型是否已在宿主加载（仅验证模型列表，不代表全部配置已生效）
+    // 模型加载验证：严格区分 unverified / user_acknowledged / verified，人工确认不得直接标记 modelLoadVerified=true
     async function verifyModelLoadCore(b) {
       const state = await syncState.load(b.repo);
       const baseMeta = {verificationScope: 'model-load-only', note: '仅验证宿主模型列表是否已加载，不代表全部配置已生效'};
       if (!state || !state.pendingRestartVerification) {
-        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, missingModels: []};
+        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, modelLoadStatus: 'verified', missingModels: []};
       }
       if (b.acknowledge === true) {
         await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false});
-        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, acknowledged: true, missingModels: []};
+        return {
+          ...baseMeta,
+          pending: false,
+          verified: false,
+          modelLoadVerified: false,
+          modelLoadStatus: 'user_acknowledged',
+          acknowledged: true,
+          missingModels: [],
+        };
       }
       const live = await listModels(ctx);
       const liveSet = new Set((live?.models || []).map((m) => String(m?.provider || '') + '/' + String(m?.id || '')));
@@ -649,13 +692,14 @@ export async function apply(ctx) {
       }
       if (missingModels.length === 0) {
         await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false});
-        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, missingModels: []};
+        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, modelLoadStatus: 'verified', missingModels: []};
       }
       return {
         ...baseMeta,
         pending: true,
         verified: false,
         modelLoadVerified: false,
+        modelLoadStatus: 'unverified',
         missingModels,
         message: '模型加载验证未通过：宿主尚未加载全部模型（缺失 ' + missingModels.length + ' 项），请重启宿主后再验证',
       };
@@ -827,100 +871,137 @@ export async function apply(ctx) {
     });
   });
 
-  // 助手联动：仅注册三个只读/预览工具，返回脱敏摘要和计划编号，绝不暴露原始配置、API Key、Token 或密码，绝不注册写工具
+  // 助手联动：仅注册三个只读/预览工具；默认不读取 sessions/skills；助手预览编号与可执行计划池严格隔离
   if (typeof ctx.tools?.register === 'function') {
     const asText = (obj) => ({content: [{type: 'text', text: JSON.stringify(obj, null, 2)}]});
+    const resolveAssistantDomains = (args = {}) => {
+      const allowSensitive = args?.includeSensitiveDomains === true;
+      const requested = Array.isArray(args?.domains) && args.domains.length > 0 ? args.domains : [...DEFAULT_SELECTED_DOMAINS];
+      const allowed = [];
+      const excludedSensitive = [];
+      for (const d of requested) {
+        if (!SYNC_DOMAINS.includes(d)) {
+          continue;
+        }
+        if (ASSISTANT_SENSITIVE_DOMAINS.has(d) && !allowSensitive) {
+          excludedSensitive.push(d);
+          continue;
+        }
+        allowed.push(d);
+      }
+      return {domains: allowed.length > 0 ? allowed : ['providers'], excludedSensitive};
+    };
 
     await ctx.tools.register({
       name: 'hanako_sync_status',
-      description: '只读：获取 HanakoSync 当前脱敏同步状态、各数据域数量与未完成事务状态，不返回凭据或原始配置。',
-      parameters: {type: 'object', properties: {}},
+      description: '只读：获取 HanakoSync 当前脱敏同步状态、各数据域数量与未完成事务状态；默认不读取聊天记录与 Skills，不返回凭据或原始配置。',
+      parameters: {type: 'object', properties: {domains: {type: 'array', items: {type: 'string'}}}},
       sessionPermission: {readOnly: true},
-      execute: async () => {
-        const local = await collect(ctx, [], {allowEmpty: true, full: true, domains: SYNC_DOMAINS});
-        const recovery = await journal.checkRecovery();
-        const saved = await connection.load().catch(() => null);
-        const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
-        return asText({
-          version: '0.1.12',
-          connectionConfigured: Boolean(saved?.repo),
-          domains: summary(local).domains,
-          domainStatus: local.domainStatus || null,
-          needsRecovery: recovery.needsRecovery,
-          pendingModelLoadVerification: Boolean(state?.pendingRestartVerification),
-        });
+      execute: async (args = {}) => {
+        try {
+          const {domains, excludedSensitive} = resolveAssistantDomains(args);
+          const local = await collect(ctx, [], {allowEmpty: true, full: true, domains});
+          const recovery = await journal.checkRecovery();
+          const saved = await connection.load().catch(() => null);
+          const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
+          return asText({
+            ok: true,
+            version: '0.1.13',
+            connectionConfigured: Boolean(saved?.repo),
+            queriedDomains: domains,
+            excludedSensitiveDomains: excludedSensitive,
+            domains: summary(local).domains,
+            domainStatus: local.domainStatus || null,
+            needsRecovery: recovery.needsRecovery,
+            pendingModelLoadVerification: Boolean(state?.pendingRestartVerification),
+          });
+        } catch (e) {
+          return asText({ok: false, error: e instanceof SyncError ? e.message : hostFailure(e)});
+        }
       },
     });
 
     await ctx.tools.register({
       name: 'hanako_sync_compare',
-      description: '只读：比较本机与已配置私有仓库的脱敏配置差异统计，不修改任何数据，不返回凭据或配置正文。',
+      description: '只读：比较本机与已配置私有仓库的脱敏配置差异统计；默认不读取聊天记录与 Skills，不返回凭据或配置正文。',
       parameters: {type: 'object', properties: {domains: {type: 'array', items: {type: 'string'}}}},
       sessionPermission: {readOnly: true},
       execute: async (args = {}) => {
-        const saved = await connection.load();
-        if (!saved) {
-          return asText({ok: false, error: '尚未保存同步仓库连接配置'});
+        try {
+          const saved = await connection.load();
+          if (!saved) {
+            return asText({ok: false, error: '尚未保存同步仓库连接配置'});
+          }
+          const {domains, excludedSensitive} = resolveAssistantDomains(args);
+          const remoteRead = await github(saved).read();
+          if (!remoteRead) {
+            return asText({ok: true, remoteExists: false, queriedDomains: domains, excludedSensitiveDomains: excludedSensitive, message: '远端仓库尚未上传快照'});
+          }
+          const remoteSnap = await openSnapshot(remoteRead.envelope, saved.password);
+          const localSnap = await collect(ctx, [], {allowEmpty: true, full: true, domains});
+          const providerDiff = diff(localSnap, remoteSnap).map(({id, state, localModels, remoteModels, remoteHasKey}) => ({
+            id,
+            state,
+            localModelCount: localModels.length,
+            remoteModelCount: remoteModels.length,
+            remoteHasKey,
+          }));
+          return asText({
+            ok: true,
+            remoteExists: true,
+            queriedDomains: domains,
+            excludedSensitiveDomains: excludedSensitive,
+            remoteCreatedAt: remoteSnap.createdAt,
+            localDomains: summary(localSnap).domains,
+            remoteDomains: summary(remoteSnap).domains,
+            providerDiff,
+            domainDiff: diffDomains(localSnap, remoteSnap),
+          });
+        } catch (e) {
+          return asText({ok: false, error: e instanceof SyncError ? e.message : hostFailure(e)});
         }
-        const domains = Array.isArray(args?.domains) && args.domains.length > 0 ? args.domains : SYNC_DOMAINS;
-        const remoteRead = await github(saved).read();
-        if (!remoteRead) {
-          return asText({ok: true, remoteExists: false, message: '远端仓库尚未上传快照'});
-        }
-        const remoteSnap = await openSnapshot(remoteRead.envelope, saved.password);
-        const localSnap = await collect(ctx, [], {allowEmpty: true, full: true, domains});
-        const providerDiff = diff(localSnap, remoteSnap).map(({id, state, localModels, remoteModels, remoteHasKey}) => ({
-          id,
-          state,
-          localModelCount: localModels.length,
-          remoteModelCount: remoteModels.length,
-          remoteHasKey,
-        }));
-        return asText({
-          ok: true,
-          remoteExists: true,
-          remoteCreatedAt: remoteSnap.createdAt,
-          localDomains: summary(localSnap).domains,
-          remoteDomains: summary(remoteSnap).domains,
-          providerDiff,
-          domainDiff: diffDomains(localSnap, remoteSnap),
-        });
       },
     });
 
     await ctx.tools.register({
       name: 'hanako_sync_preview',
-      description: '只读预览：生成双向同步计划编号与脱敏差异统计，不落盘、不上传、不返回敏感值。',
+      description: '只读预览：生成隔离的只读预览编号与脱敏差异统计（不可直接用于提交执行），默认不读取聊天记录与 Skills，不落盘不上传。',
       parameters: {type: 'object', properties: {domains: {type: 'array', items: {type: 'string'}}, strategy: {type: 'string', enum: ['manual', 'local', 'remote']}}},
       sessionPermission: {readOnly: true},
       execute: async (args = {}) => {
-        const saved = await connection.load();
-        if (!saved) {
-          return asText({ok: false, error: '尚未保存同步仓库连接配置'});
+        try {
+          const saved = await connection.load();
+          if (!saved) {
+            return asText({ok: false, error: '尚未保存同步仓库连接配置'});
+          }
+          const {domains, excludedSensitive} = resolveAssistantDomains(args);
+          const strategy = ['manual', 'local', 'remote'].includes(args?.strategy) ? args.strategy : 'manual';
+          const remoteRead = await github(saved).read();
+          const remoteSnap = remoteRead ? await openSnapshot(remoteRead.envelope, saved.password) : null;
+          const localSnap = await collect(ctx, [], {allowEmpty: Boolean(remoteSnap), full: true, domains});
+          const baseState = await syncState.load(saved.repo);
+          const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnap, remoteSnap, {strategy});
+          while (assistantPreviewPlans.size >= 5) {
+            assistantPreviewPlans.delete(assistantPreviewPlans.keys().next().value);
+          }
+          const previewId = 'assistant-preview-' + randomUUID();
+          assistantPreviewPlans.set(previewId, {createdAt: Date.now(), domains, counts: countPlanItems(mergeResult.planItems)});
+          return asText({
+            ok: true,
+            previewId,
+            executable: false,
+            queriedDomains: domains,
+            excludedSensitiveDomains: excludedSensitive,
+            counts: countPlanItems(mergeResult.planItems),
+            blockedDomains: mergeResult.blockedDomains,
+            localWriteNeeded: mergeResult.localWriteNeeded,
+            remoteWriteNeeded: mergeResult.remoteWriteNeeded,
+            items: mergeResult.planItems.map(({id, domain, kind, title, detail}) => ({id, domain, kind, title, detail})),
+            note: '此预览编号仅供展示，不能直接用于执行提交；请在 HanakoSync 界面由用户亲自确认执行。',
+          });
+        } catch (e) {
+          return asText({ok: false, error: e instanceof SyncError ? e.message : hostFailure(e)});
         }
-        const domains = Array.isArray(args?.domains) && args.domains.length > 0 ? args.domains : SYNC_DOMAINS;
-        const strategy = ['manual', 'local', 'remote'].includes(args?.strategy) ? args.strategy : 'manual';
-        const remoteRead = await github(saved).read();
-        const remoteSnap = remoteRead ? await openSnapshot(remoteRead.envelope, saved.password) : null;
-        const localSnap = await collect(ctx, [], {allowEmpty: Boolean(remoteSnap), full: true, domains});
-        const baseState = await syncState.load(saved.repo);
-        const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnap, remoteSnap, {strategy});
-        const planId = storePlan({
-          type: 'sync',
-          expectedSha: remoteRead?.sha || null,
-          localFingerprint: snapshotFingerprint(localSnap),
-          params: {...saved, strategy, domains, includeKeys: []},
-        });
-        return asText({
-          ok: true,
-          planId,
-          counts: countPlanItems(mergeResult.planItems),
-          blockedDomains: mergeResult.blockedDomains,
-          localWriteNeeded: mergeResult.localWriteNeeded,
-          remoteWriteNeeded: mergeResult.remoteWriteNeeded,
-          items: mergeResult.planItems.map(({id, domain, kind, title, detail}) => ({id, domain, kind, title, detail})),
-          note: '预览计划仅作确认参考，需由用户在 HanakoSync 界面手动确认后执行。',
-        });
       },
     });
   }

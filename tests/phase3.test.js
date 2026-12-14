@@ -79,7 +79,7 @@ test('phase3-2: ResourceIO probe validates UTF-8 JSON/YAML, version mismatch rej
   const mockResources = {
     mkdir: async () => ({ok: true}),
     write: async (ref, content) => {
-      if (ref.path.startsWith('D:/tmp-probe') && !externalAllowed) {
+      if (ref.path.replaceAll('\\', '/').includes('tmp-probe') && !externalAllowed) {
         throw Object.assign(new Error('resource_access_denied'), {code: 'RESOURCE_ACCESS_DENIED'});
       }
       store.set(ref.path, {content: String(content), version: {sha256: 'real-sha-' + store.size, mtimeMs: Date.now()}});
@@ -97,11 +97,12 @@ test('phase3-2: ResourceIO probe validates UTF-8 JSON/YAML, version mismatch rej
       return entry ? {size: entry.content.length, version: entry.version} : null;
     },
     list: async (ref) => ({entries: [...store.keys()].filter((k) => k.startsWith(ref.path))}),
-    writeExpectedVersion: async (ref, _content, expected) => {
+    writeExpectedVersion: async (ref, content, expected) => {
       const entry = store.get(ref.path);
       if (!entry || entry.version.sha256 !== expected?.sha256) {
         throw Object.assign(new Error('version mismatch'), {code: 'VERSION_MISMATCH'});
       }
+      store.set(ref.path, {content: String(content), version: {sha256: 'real-sha-' + (store.size + 1), mtimeMs: Date.now()}});
       return {written: true};
     },
     delete: async (ref) => {
@@ -181,7 +182,8 @@ test('phase3-3: 3 read-only assistant tools register cleanly, leak zero secrets,
 
     const previewOut = JSON.parse((await registeredTools[2].execute({domains: ['providers']})).content[0].text);
     assert.equal(previewOut.ok, true);
-    assert(typeof previewOut.planId === 'string' && previewOut.planId.length > 0);
+    assert.equal(previewOut.executable, false);
+    assert(typeof previewOut.previewId === 'string' && previewOut.previewId.startsWith('assistant-preview-'));
   } finally {
     await rm(root, {recursive: true, force: true});
   }

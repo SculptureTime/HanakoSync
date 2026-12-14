@@ -1,0 +1,2 @@
+# 固定 vendored 官方 SDK 文件换行符为 LF，保证 Windows 与 Linux 下 SHA-256 校验一致
+vendor/hana-sdk/** -text eol=lf
