@@ -30,7 +30,7 @@ const MANIFEST_CAPABILITIES = [
   'app/runtime.network',
 ];
 const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills']);
-import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint,normalizeSelection,hasSelection,projectSelection,selectedWriteTarget} from './lib/merge.js';
+import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint,normalizeSelection,hasSelection,projectSelection,selectedWriteTarget,nativeRestorePlan} from './lib/merge.js';
 import {runResourceIoProbe} from './lib/resource-probe.js';
 import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
 
@@ -267,15 +267,28 @@ export async function apply(ctx) {
     return {writable, blocked};
   }
 
+  function restoreFingerprint(s) {
+    return snapshotFingerprint(s)+':'+JSON.stringify(Object.entries(s._runtimeMeta?.fileHashes||{}).sort())+':'+JSON.stringify([...(s._runtimeMeta?.absentPaths||[])].sort());
+  }
+  async function collectForRestore(b, cloudSnapshot, domains) {
+    const opts={allowEmpty:true,full:true,domains,hostHome:b.hostHome};
+    let local=await collect(ctx,[],opts);
+    if (b.includeKeys!==false && local._runtimeMeta?.providerStats?.sourceMode==='runtime-complete' && domains.includes('providers')) {
+      const selected=projectSelection(cloudSnapshot,b.selection);
+      const keyIds=(selected.providers||[]).filter(p=>p.apiKey!==undefined && local._runtimeMeta?.providerKeyStates?.[p.id]?.hasKey).map(p=>p.id);
+      if(keyIds.length)local=await collect(ctx,keyIds,opts);
+    }
+    return local;
+  }
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
     const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : 'local';
     const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
     const cloudSnapshot = await openSnapshot(b.envelope, b.password);
-    const localSnapshot = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
+    const localSnapshot = await collectForRestore(b,cloudSnapshot,domains);
 
-    if (expectedLocalFp && snapshotFingerprint(localSnapshot) !== expectedLocalFp) {
+    if (expectedLocalFp && restoreFingerprint(localSnapshot) !== expectedLocalFp) {
       throw new SyncError('本地配置在确认期间已发生变化，请重新预览恢复计划');
     }
 
@@ -300,7 +313,7 @@ export async function apply(ctx) {
     const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
 
     if (mode === 'merge') {
-      const baseState = b.repo ? await syncState.load(b.repo) : null;
+      const baseState = b.source !== 'offline' && b.repo ? await syncState.load(b.repo) : null;
       const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority, decisions, selection:b.selection});
       if (!mergeResult.localWriteNeeded) {
         return {
@@ -369,9 +382,11 @@ export async function apply(ctx) {
       dataDir: ctx.dataDir,
       domains: writable,
       includeKeys: b.includeKeys !== false,
-      replace: !hasSelection(b.selection),
+      // Explicit source recovery only overwrites chosen settings. Never infer deletion of local-only models from a backup.
+      replace: !b.source && !hasSelection(b.selection),
       expectedHashes: localSnapshot._runtimeMeta?.fileHashes || {},
       expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
+      restoreDefaults: true,
       reason: 'restore-remote',
       writeHook: b.writeHook || null,
       rollbackHook: b.rollbackHook || null,
@@ -383,7 +398,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.7'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.8'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -622,6 +637,17 @@ export async function apply(ctx) {
       return {snapshot: summary(r), diff: diff(l, r), domainDiff: diffDomains(l, r)};
     });
 
+    async function describeRestoreSource(s,b) {
+      const {compatibility}=await getHostAdapter(ctx,{hostHome:b.hostHome,dataDir:ctx.dataDir});
+      return {snapshot:summary(s),inventory:localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities}};
+    }
+    route('restore.inventory',async b=>describeRestoreSource(await openSnapshot(b.envelope,b.password),b));
+    route('restore.cloud',async b=>{
+      const remote=await github(b).read();
+      if(!remote)throw new SyncError('GitHub 仓库暂无备份');
+      const s=await openSnapshot(remote.envelope,b.password);
+      return {envelope:remote.envelope,sha:remote.sha,...await describeRestoreSource(s,b)};
+    });
     route('pull', async (b) => {
       const r = await github(b).read();
       if (!r) {
@@ -885,9 +911,9 @@ export async function apply(ctx) {
       const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : 'local';
       const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
       const cloudSnapshot = await openSnapshot(b.envelope, b.password);
-      const localSnapshot = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
+      const localSnapshot = await collectForRestore(b,cloudSnapshot,domains);
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
-      const baseState = b.repo ? await syncState.load(b.repo) : null;
+      const baseState = b.source !== 'offline' && b.repo ? await syncState.load(b.repo) : null;
 
       let items = [];
       let blockedDomains = [];
@@ -906,8 +932,9 @@ export async function apply(ctx) {
         targetWriteDomains = merged.localWritableDomains;
       } else {
         const merged = mergeSnapshots(localSnapshot, localSnapshot, cloudSnapshot, {strategy: 'remote',selection:b.selection});
-        previewSummary = summary(selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection));
-        items = merged.planItems.map((x) => ({...x, defaultChoice: 'remote'}));
+        const target = selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection);
+        previewSummary = summary(target);
+        items = nativeRestorePlan(localSnapshot,target,merged.planItems.map((x) => ({...x, defaultChoice: 'remote'})));
         const scope = restoreScope(compatibility, domains, cloudSnapshot);
         targetWriteDomains = scope.writable;
         blockedDomains = [...merged.blockedDomains, ...scope.blocked];
@@ -920,7 +947,7 @@ export async function apply(ctx) {
         ? {ok: true, unsupported: [], reason: compatibility.reason}
         : domainsWritableOnHost(compatibility, targetWriteDomains);
 
-      const localFingerprint = snapshotFingerprint(localSnapshot);
+      const localFingerprint = restoreFingerprint(localSnapshot);
       const planId = storePlan({
         type: 'restore',
         localFingerprint,
@@ -1031,7 +1058,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.7',
+            version: '0.2.8',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

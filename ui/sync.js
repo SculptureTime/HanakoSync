@@ -7,6 +7,9 @@ const $ = (id) => document.getElementById(id);
 const feedback = createFeedback(document);
 
 let remote = null;
+let onlineEnvelope = null;
+let sourceState = null;
+let sourceRows = [];
 let pulled = false;
 let loaded = false;
 let busy = false;
@@ -49,13 +52,17 @@ function updateButtons() {
   }
   $('push').disabled = busy || recoveryBlocked || !pulled || !loaded;
   $('reveal').disabled = busy || !$('restore').value;
-  $('auto-restore').disabled = busy || recoveryBlocked || !loaded || !$('envelope').value.trim();
+  $('auto-restore').disabled = busy || recoveryBlocked || !sourceState || $('restore-source').value === 'backup';
+  $('export').disabled = busy || !sourceState || $('restore-source').value !== 'backup';
+  $('source-all').disabled = $('source-none').disabled = busy || !sourceState;
   $('restore-backup').disabled = busy || !$('backup-list').value;
 }
 
 function invalidate() {
   remote = null;
+  onlineEnvelope = null;
   pulled = false;
+  setSelectOptions($('restore'), [], '暂无可查看的供应商凭据');
   hide();
   updateButtons();
 }
@@ -67,7 +74,7 @@ function clear() {
   $('repo').value = '';
   $('token').value = '';
   $('password').value = '';
-  $('envelope').value = '';
+  if ($('restore-source').value === 'cloud') resetSource();
   setSelectOptions($('restore'), [], '暂无可查看的供应商凭据');
   $('diff').textContent = '';
   updateButtons();
@@ -92,7 +99,7 @@ function switchTab(tabId) {
   for (const btn of document.querySelectorAll('.nav-tab')) {
     btn.setAttribute('aria-selected', String(btn.dataset.tab === tabId));
   }
-  for (const id of ['sync', 'history', 'settings']) {
+  for (const id of ['sync', 'restore', 'history', 'settings']) {
     const panel = $('panel-' + id);
     if (panel) {
       panel.hidden = id !== tabId;
@@ -130,15 +137,98 @@ for (const id of ['repo', 'token', 'password']) {
     connectionEdited = true;
     updateConnectionBanner();
     invalidate();
+    if ($('restore-source').value === 'cloud') resetSource();
   });
 }
 updateConnectionBanner();
 
 $('envelope').addEventListener('input', () => {
-  hide();
-  setSelectOptions($('restore'), [], '暂无可查看的供应商凭据');
-  updateButtons();
+  if ($('restore-source').value === 'offline') resetSource();
 });
+$('offline-password').addEventListener('input', () => {
+  if ($('restore-source').value !== 'cloud') resetSource();
+});
+function resetSource() {
+  sourceState=null; sourceRows=[];
+  $('source-inventory').replaceChildren();
+  $('source-inventory').append(Object.assign(document.createElement('p'),{className:'note',textContent:'先读取数据，再选择具体项目。'}));
+  $('restore-result').textContent='';
+  updateButtons();
+}
+function updateSourceUi() {
+  const mode=$('restore-source').value;
+  $('offline-fields').hidden=mode==='cloud';
+  $('restore-options').hidden=mode==='backup';
+  $('auto-restore').hidden=mode==='backup';
+  $('export').hidden=mode!=='backup';
+  $('source-load').textContent=mode==='cloud'?'读取 GitHub 备份':mode==='offline'?'检查离线密文':'读取本地数据';
+  $('source-inventory-title').textContent=mode==='backup'?'备份范围':'恢复范围';
+  $('source-note').textContent=mode==='cloud'?'使用 GitHub 连接单向恢复，不修改云端快照。':mode==='offline'?'仅使用填写的密文和离线密码，不访问 GitHub。':'只读取本地并生成密文，不访问 GitHub。';
+  resetSource();
+}
+$('restore-source').addEventListener('change',updateSourceUi);
+function renderSourceInventory(r) {
+  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置',skills:'Skills 脚本',extensions:'扩展配置',sessions:'聊天记录'};
+  const root=$('source-inventory');root.replaceChildren();sourceRows=[];
+  const isBackup=$('restore-source').value==='backup';
+  const check=(label,disabled=false)=>{
+    const row=document.createElement('label');row.className='detail-item';
+    const input=document.createElement('input');input.type='checkbox';input.checked=!disabled;input.disabled=disabled;
+    row.append(input,document.createTextNode(' '+label));return {row,input};
+  };
+  for(const d of domainIds){
+    const entries=r.inventory?.[d]||[],status=r.snapshot?.domainStatus?.[d];
+    if(!entries.length)continue;
+    const disabled=(!isBackup && r.host?.domainCapabilities?.[d]?.write===false)||['failed','denied','unsupported','excluded'].includes(status);
+    const card=document.createElement('details');card.className='domain-card';card.open=false;
+    const head=document.createElement('summary');
+    const group=check(labels[d]+' · '+entries.length+(disabled?'（仅备份/不可用）':''),disabled);
+    head.append(group.row);card.append(head);
+    group.row.addEventListener('click',e=>e.stopPropagation());
+    const body=document.createElement('div');body.className='detail-scroll';
+    const rows=[];
+    for(const item of entries){
+      const entity=check(item.label||item.id,disabled);
+      body.append(entity.row);
+      const rec={id:item.id,input:entity.input,models:[],key:null};
+      if(d==='providers'){
+        const child=document.createElement('div');child.style.paddingLeft='20px';
+        if(item.hasKey&&!item.isOAuth){const k=check('同步 API Key',disabled);rec.key=k.input;child.append(k.row);}
+        for(const id of item.models||[]){const m=check(id,disabled);rec.models.push({id,input:m.input});child.append(m.row);}
+        body.append(child);
+      }
+      entity.input.onchange=()=>{for(const m of rec.models)m.input.checked=entity.input.checked;if(rec.key)rec.key.checked=entity.input.checked;if(entity.input.checked)group.input.checked=true;};
+      for(const m of [...rec.models.map(x=>x.input),...(rec.key?[rec.key]:[])])m.onchange=()=>{if(m.checked){entity.input.checked=true;group.input.checked=true;}};
+      rows.push(rec);
+    }
+    group.input.onchange=()=>{for(const x of rows){x.input.checked=group.input.checked;for(const m of x.models)m.input.checked=group.input.checked;if(x.key)x.key.checked=group.input.checked;}};
+    card.append(body);root.append(card);sourceRows.push({domain:d,input:group.input,rows,disabled});
+  }
+  updateButtons();
+}
+function sourceSelection(){
+  const domains=[],items=Object.fromEntries(domainIds.map(d=>[d,[]])),models=[],keys=[],includeKeys=[];
+  for(const g of sourceRows){
+    if(g.disabled||!g.input.checked)continue;
+    if(!g.rows.some(x=>x.input.checked))continue;
+    domains.push(g.domain);
+    for(const x of g.rows){
+      if(!x.input.checked)items[g.domain].push(x.id);
+      if(g.domain==='providers'){
+        for(const m of x.models)if(!x.input.checked||!m.input.checked)models.push([x.id,m.id]);
+        if(x.input.checked&&x.key?.checked)includeKeys.push(x.id);
+        else keys.push(x.id);
+      }
+    }
+  }
+  return {domains,includeKeys,selection:{items,models,keys}};
+}
+function sourceBulk(on){
+  if(busy)return;
+  for(const g of sourceRows){if(g.disabled)continue;g.input.checked=on;g.input.onchange();}
+}
+$('source-all').onclick=()=>sourceBulk(true);
+$('source-none').onclick=()=>sourceBulk(false);
 
 function syncRestoreModeUi() {
   $('restore-priority-wrap').hidden = $('restore-mode').value !== 'merge';
@@ -351,7 +441,7 @@ function show(s, d = [], dd = null, extra = '') {
 }
 
 // 冲突与变更确认弹窗：支持逐项选择保留本地/采用云端/跳过；纯覆盖模式仅展示准确差异清单，避免选项与执行不一致
-function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确认执行', readOnlyChoices = false}) {
+function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确认执行', readOnlyChoices = false, sourceLabel = '云端'}) {
   return new Promise((resolve) => {
     const backdrop = $('plan-backdrop');
     const listEl = $('plan-list');
@@ -369,6 +459,7 @@ function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确
     $('plan-accept').textContent = acceptLabel;
     $('plan-all-local').hidden = readOnlyChoices;
     $('plan-all-remote').hidden = readOnlyChoices;
+    $('plan-all-remote').textContent = '全部以'+sourceLabel+'为准';
 
     function updateCounter() {
       if (readOnlyChoices) {
@@ -387,7 +478,7 @@ function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确
           skipCount++;
         }
       }
-      $('plan-counter').textContent = '当前选择：本地 ' + localCount + ' 项，云端 ' + remoteCount + ' 项，跳过 ' + skipCount + ' 项';
+      $('plan-counter').textContent = '当前选择：本地 ' + localCount + ' 项，'+sourceLabel+' ' + remoteCount + ' 项，跳过 ' + skipCount + ' 项';
     }
 
     function renderList() {
@@ -417,14 +508,14 @@ function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确
         const colL = document.createElement('div');
         colL.textContent = '本地：' + item.localSummary;
         const colR = document.createElement('div');
-        colR.textContent = '云端：' + item.remoteSummary;
+        colR.textContent = sourceLabel+'：' + item.remoteSummary;
         cols.append(colL, colR);
 
         card.append(head, cols);
         if (!readOnlyChoices) {
           const choices = document.createElement('div');
           choices.className = 'plan-choices';
-          for (const [val, label] of [['local', '保留本地'], ['remote', '采用云端'], ['skip', '跳过']]) {
+          for (const [val, label] of [['local', '保留本地'], ['remote', '采用'+sourceLabel], ['skip', '跳过']]) {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.textContent = label;
@@ -480,7 +571,7 @@ async function refreshBackupsList() {
 const operationLabels = {
   list: '正在刷新本地数据（会话仅统计）', sync: '正在处理双向同步', pull: '正在拉取并比较',
   push: '正在处理上传', export: '正在生成加密备份', inspect: '正在检查密文',
-  'auto-restore': '正在处理恢复', diagnostics: '正在运行自检',
+  'source-load': '正在读取备份来源', 'auto-restore': '正在处理恢复', diagnostics: '正在运行自检',
   'probe-runtime': '正在运行脚本探测', 'probe-resources': '正在验证 ResourceIO',
 };
 function bind(id, f) {
@@ -542,65 +633,54 @@ bind('list', async () => {
   toast('本地数据刷新完成', 'success');
 });
 
-bind('export', async () => {
-  if (!loaded) {
-    throw Error('请先刷新本地数据');
-  }
-  const domains = selectedDomains();
-  if (domains.length === 0) {
-    throw Error('请至少勾选一个同步数据域');
-  }
-  const epoch = visibilityEpoch;
-  const r = await req('export', {password: inputs().password, includeKeys: keys(), domains, selection:selection()});
-  if (epoch !== visibilityEpoch) {
-    return;
-  }
-  $('envelope').value = r.envelope;
-  show(r.snapshot);
-  toast('加密快照已生成，可以复制密文保存', 'success');
+bind('source-load',async()=>{
+  const mode=$('restore-source').value;
+  resetSource();
+  let r;
+  if(mode==='backup')r=await req('list',{domains:domainIds});
+  else if(mode==='offline'){
+    const envelope=$('envelope').value.trim(),password=$('offline-password').value;
+    if(!envelope)throw Error('请先粘贴离线密文');
+    r=await req('restore.inventory',{envelope,password});
+    r.envelope=envelope;
+  }else r=await req('restore.cloud',inputs());
+  sourceState={...r,mode};
+  renderSourceInventory(r);
+  $('restore-result').textContent=formatDomains(r.snapshot.domains);
+  toast('数据读取完成，请选择范围','success');
 });
 
-bind('inspect', async () => {
-  const epoch = visibilityEpoch;
-  const r = await req('inspect', {envelope: $('envelope').value, password: inputs().password, domains: selectedDomains(), selection:selection()});
-  if (epoch !== visibilityEpoch) {
-    return;
-  }
-  show(r.snapshot, r.diff, r.domainDiff);
-  toast('密文验证成功', 'success');
+bind('export',async()=>{
+  if(sourceState?.mode!=='backup')throw Error('请先读取本地数据');
+  const selected=sourceSelection();
+  if(!selected.domains.length)throw Error('请至少选择一个备份项目');
+  const r=await req('export',{...selected,password:$('offline-password').value});
+  $('envelope').value=r.envelope;
+  $('restore-result').textContent=formatDomains(r.snapshot.domains);
+  toast('离线加密备份已生成，请复制保存密文','success');
 });
 
-bind('auto-restore', async () => {
-  const envelope = $('envelope').value.trim();
-  if (!envelope) {
-    throw Error('请先拉取快照或粘贴加密密文');
-  }
-  const domains = selectedDomains();
-  if (domains.length === 0) {
-    throw Error('请至少勾选一个恢复数据域');
-  }
-  const mode = $('restore-mode').value;
-  const mergePriority = $('restore-priority').value;
-  const preview = await req('restore.preview', {
-    envelope,
-    password: inputs().password,
-    repo: inputs().repo,
-    domains,
-    includeKeys: true,
-    selection:selection(),
-    mode,
-    mergePriority,
+bind('auto-restore',async()=>{
+  const source=$('restore-source').value;
+  if(!sourceState||sourceState.mode!==source||!sourceState.envelope)throw Error('请先读取所选备份来源');
+  const selected=sourceSelection();
+  if(!selected.domains.length)throw Error('请至少选择一个可恢复项目');
+  const mode=$('restore-mode').value,mergePriority=$('restore-priority').value;
+  const preview=await req('restore.preview',{
+    envelope:sourceState.envelope,password:source==='offline'?$('offline-password').value:inputs().password,
+    ...(source==='cloud'?{repo:inputs().repo}:{}),source,...selected,includeKeys:true,mode,mergePriority
   });
   if (!preview.hostCompatible && mode !== 'local') {
     throw Error(preview.hostReason || '当前宿主版本不支持自动写回，请使用下方手动查看兜底');
   }
-  let modeLabel = '1. 以云端为准（覆盖本地）';
+  let modeLabel = '1. 以备份为准（覆盖本地）';
   if (mode === 'local') {
     modeLabel = '2. 以本地为准（不修改宿主）';
   } else if (mode === 'merge') {
-    modeLabel = '3. 合并云端与本地（' + (mergePriority === 'manual' ? '手动确认' : mergePriority === 'local' ? '以本地为主' : '以云端为主') + '）';
+    modeLabel = '3. 合并备份与本地（' + (mergePriority === 'manual' ? '手动确认' : mergePriority === 'local' ? '以本地为主' : '以备份为主') + '）';
   }
   const choice = await askPlanConfirmation({
+    sourceLabel: source === 'cloud' ? 'GitHub 备份' : '离线密文',
     title: '恢复变更确认',
     subtitle: '恢复方式：' + modeLabel + '；确认后将创建加密回滚备份并执行事务恢复。' +
       (preview.blockedDomains?.length ? '；跳过：' + preview.blockedDomains.map(x => x.domain + '（' + x.reason + '）').join('、') : ''),
@@ -631,7 +711,7 @@ bind('auto-restore', async () => {
     for (const warning of rep.warnings || []) lines.push('注意：' + warning);
     for (const blocked of rep.blockedDomains || []) lines.push('跳过：' + blocked.domain + '（' + blocked.reason + '）');
   }
-  show(r.snapshot, [], null, lines.join('\n'));
+  $('restore-result').textContent=lines.join('\n');
   await refreshBackupsList().catch(() => {});
   toast(r.mode === 'local' ? '已按「以本地为准」保留本地数据' : rep.noChanges ? '无差异，无需写入宿主' : '恢复完成' + (rep.restartRecommended ? '，建议重启宿主' : ''), 'success');
 });
@@ -670,7 +750,7 @@ bind('sync', async () => {
   remote = r.sha;
   pulled = true;
   if (r.envelope) {
-    $('envelope').value = r.envelope;
+    onlineEnvelope = r.envelope;
   }
   const notes = [
     '双向同步完成（策略：' + r.merge.strategy + '，冲突：' + r.merge.conflicts.length + '）',
@@ -697,10 +777,10 @@ bind('pull', async () => {
   remote = r.sha;
   pulled = true;
   if (r.exists) {
-    $('envelope').value = r.envelope;
+    onlineEnvelope = r.envelope;
     show(r.snapshot, r.diff, r.domainDiff);
   }
-  toast(r.exists ? '已拉取，可点击「预览并恢复到宿主」或「自动双向同步」' : '仓库无快照，可以首次上传或双向同步', 'success');
+  toast(r.exists ? '已拉取并比较；单向恢复请进入恢复页选择 GitHub' : '仓库无快照，可以首次上传或双向同步', 'success');
   try {
     await req('connection.save',inputs());
   } catch (e) {
@@ -785,7 +865,7 @@ bind('reveal', async () => {
   if (epoch !== visibilityEpoch || document.hidden) {
     return;
   }
-  const r = await req('reveal', {envelope: $('envelope').value, password: inputs().password, id: $('restore').value, confirm: true});
+  const r = await req('reveal', {envelope: onlineEnvelope, password: inputs().password, id: $('restore').value, confirm: true});
   if (epoch !== visibilityEpoch || document.hidden) {
     return;
   }
@@ -840,6 +920,7 @@ window.addEventListener('pagehide', () => {
   unloading = true;
   feedback.clear();
   clear();
+  $('envelope').value=''; $('offline-password').value=''; resetSource();
 });
 
 document.addEventListener('visibilitychange', () => {
@@ -938,4 +1019,5 @@ try {
   // 宿主未提供主题 API 时忽略
 }
 
+updateSourceUi();
 updateButtons();

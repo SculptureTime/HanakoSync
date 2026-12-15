@@ -9,6 +9,7 @@ import {
   sanitizePortablePreferences,
   sanitizeProviderExtra,
   sanitizeModelSpec,
+  restoreNativeModelFields,
 } from '../lib/host/adapter.js';
 
 const SEALED_PREFIX = 'HANA-SECRET-';
@@ -710,8 +711,10 @@ async function handleApply(req) {
         const prior=priorById.get(mid);
         const spec=sanitizeModelSpec({...specs[mid],id:mid});
         if (spec) delete spec.id;
-        return (prior && typeof prior==='object') || (spec && Object.keys(spec).length)
-          ? {...(typeof prior==='object'?prior:{}),...(spec||{}),id:mid} : mid;
+        const authoritative = req.restoreDefaults === true && snapshot.domainStatus?.providers === 'complete' &&
+          p.extra?.localProviderPlugin === true && wanted.includes(mid);
+        const next = restoreNativeModelFields(prior,spec||{},authoritative);
+        return Object.keys(next).length ? {...next,id:mid} : mid;
       });
       const definition = {...previous,id:p.id,displayName:p.extra?.displayName || previous.displayName || p.id,
         authType:previous.authType || 'api-key',defaultBaseUrl:p.baseUrl || previous.defaultBaseUrl || '',

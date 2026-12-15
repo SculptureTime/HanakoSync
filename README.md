@@ -20,7 +20,7 @@ HanakoSync 是一款面向 [OpenHanako](https://github.com/liliMozi/openhanako) 
 适用宿主：OpenHanako 1.6.60-beta（v2 App）。
 
 1. 前往本仓库 [Actions 构建产物](https://github.com/SculptureTime/HanakoSync/actions) 下载最新构建的 `HanakoSync-install`。
-2. 解压下载的外层 ZIP，找到 `HanakoSync-v0.2.7-install.zip`。
+2. 解压下载的外层 ZIP，找到 `HanakoSync-v0.2.8-install.zip`。
 3. 在 OpenHanako 的扩展市场选择「本地安装」，导入该安装包。
 4. 安装完成后，从左侧导航栏打开 HanakoSync。
 
@@ -52,7 +52,7 @@ Git 历史会保留旧密文。请妥善保管同步密码；若密码泄露，�
 
 - `v0.2.0` 采用官方受管 Node.js 运行时（`ctx.runtime.start`，`profile: "local-machine"`）执行随扩展打包的 `scripts/runtime-worker.js`，不分发独立 EXE。因宿主契约要求 `local-machine` 模式显式声明 `app/runtime.execute`、`app/runtime.local-machine`、`app/runtime.network`，但脚本本身不发起任何网络请求，全部远端通信仍由扩展受控网络（仅 `api.github.com`）完成。
 - 数据域按宿主真实生命周期分层恢复：Skills 与头像为 `LIVE`（即时生效）；供应商/模型/普通 API Key（仅更新 `provider-catalog.json` 事实源）与完整普通用户助手为 `RESTART_REQUIRED`（在线原子写入、重启 Hanako 生效并由 SDK 回读验证）；全局设置（`user/preferences.json`）因宿主运行期内存缓存覆盖风险标记为 `OFFLINE_REQUIRED`，首版仅支持读取、备份与对比；OAuth（`auth.json`）、权限账本（`security/*`）、本机封存凭据（`HANA-SECRET-`）与扩展安装授权记录为 `UNSUPPORTED`。
-- v0.2.7：读取本地 provider-plugins 原生定义并合并 Catalog 凭据覆盖项，恢复/回滚纳入定义与 manifest，不修改派生 models.json。
+- v0.2.8：读取本地 provider-plugins 原生定义并合并 Catalog 凭据覆盖项，恢复/回滚纳入定义与 manifest，不修改派生 models.json。
 - v0.2.6：恢复结果统一、不可写数据域跳过、受管历史回滚支持二进制头像与新增文件删除；写入与生效验证分离。旧版本历史备份可能缺少头像及事务哈希，不能补回历史丢失的字节。真实宿主的授权、重启及跨设备恢复仍需实机验收。
 
 ## 开发与构建
@@ -72,3 +72,10 @@ SDK 运行文件随源码提供，并在构建时校验完整性。第三方 SDK
 ## 反馈
 
 欢迎通过 [Issues](https://github.com/SculptureTime/HanakoSync/issues) 提交问题和功能建议。请勿在反馈中包含 Token、API Key、同步密码或其他敏感信息。
+
+
+### v0.2.8 恢复与离线备份
+
+- 在线同步、GitHub 单向恢复、离线备份/恢复分别使用独立的快照来源；在线拉取不会写入离线密文框。
+- 恢复页按备份实际项目选择范围；离线密码独立填写，离线操作不请求 GitHub。
+- 完整原生模型快照支持将未显式设置的已知用户参数恢复为默认值（受管运行时）；旧快照及不完整快照仍保守合并。真实宿主验收仍需进行。

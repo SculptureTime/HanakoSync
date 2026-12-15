@@ -177,7 +177,7 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
 <body>
 <header class="page-heading">
   <div class="heading-left">
-    <h1>HanakoSync <small>0.2.7</small></h1>
+    <h1>HanakoSync <small>0.2.8</small></h1>
     <span class="brand-sub">端到端加密传输</span>
   </div>
   <div class="heading-right">
@@ -188,6 +188,7 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
     </div>
     <nav class="nav-tabs" role="tablist" aria-label="主导航">
       <button type="button" class="nav-tab" role="tab" data-tab="sync" aria-selected="true">同步</button>
+      <button type="button" class="nav-tab" role="tab" data-tab="restore" aria-selected="false">恢复</button>
       <button type="button" class="nav-tab" role="tab" data-tab="history" aria-selected="false">历史</button>
       <button type="button" class="nav-tab" role="tab" data-tab="settings" aria-selected="false">设置</button>
     </nav>
@@ -258,6 +259,59 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
     </div>
   </div>
 
+  <!-- 独立恢复与离线备份，不共享在线同步的快照或密码 -->
+  <div id="panel-restore" class="tab-panel" role="tabpanel" hidden>
+    <div class="single-col">
+      <section class="setting-group">
+        <h2>备份与恢复</h2>
+        <label>操作来源
+          <select id="restore-source">
+            <option value="cloud">从 GitHub 恢复（仅下载，不上传）</option>
+            <option value="offline">从加密密文恢复（不联网）</option>
+            <option value="backup">生成离线加密备份（不联网）</option>
+          </select>
+        </label>
+        <div id="offline-fields" hidden>
+          <label>离线加密密码（至少 16 字符）
+            <input id="offline-password" type="password" autocomplete="off">
+          </label>
+          <label>离线加密密文
+            <textarea id="envelope" placeholder="粘贴或复制本地生成的加密密文"></textarea>
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="source-load" type="button">读取 GitHub 备份</button>
+        </div>
+        <small id="source-note">使用已保存的 GitHub 连接，单向恢复，不修改云端快照。</small>
+      </section>
+      <section class="setting-group">
+        <div class="card-head"><h2 id="source-inventory-title">恢复范围</h2><div class="btn-row"><button id="source-all" type="button">全选</button><button id="source-none" type="button">取消全选</button></div></div>
+        <div id="source-inventory" class="domain-list"><p class="note">先读取备份，再选择具体项目。</p></div>
+        <div id="restore-options">
+          <label>恢复方式
+            <select id="restore-mode">
+              <option value="remote">以所选备份为准（覆盖所选配置）</option>
+              <option value="merge">合并备份与本地</option>
+              <option value="local">保留本地（不写入）</option>
+            </select>
+          </label>
+          <label id="restore-priority-wrap" hidden>合并冲突处理方式
+            <select id="restore-priority">
+              <option value="manual">存在冲突时手动选择</option>
+              <option value="local">以本地为主</option>
+              <option value="remote">以备份为主</option>
+            </select>
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="auto-restore" type="button" class="primary" disabled>预览并恢复到本地</button>
+          <button id="export" type="button" class="primary" hidden disabled>生成加密备份</button>
+        </div>
+        <pre id="restore-result" class="output-box" data-empty="读取备份后在此查看摘要与恢复结果"></pre>
+      </section>
+    </div>
+  </div>
+
   <!-- 页签 2：历史（历史加密备份） -->
   <div id="panel-history" class="tab-panel" role="tabpanel" hidden>
     <div class="single-col">
@@ -312,40 +366,12 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
 
       <!-- 设置 -> 高级（全部默认收起，点击展开） -->
       <div id="subpanel-advanced" class="setting-group" role="tabpanel" hidden>
-        <details class="sub-details">
-          <summary>离线同步</summary>
-          <div class="sub-details-body">
-            <div class="btn-row">
-              <button id="export" type="button">生成加密备份</button>
-              <button id="inspect" type="button">检查粘贴的密文</button>
-            </div>
-            <textarea id="envelope" placeholder="粘贴 HanakoSync 生成的加密密文（请勿粘贴明文 API Key）"></textarea>
-            <div class="sub-divider"></div>
-            <label style="margin:0">恢复方式
-              <select id="restore-mode" style="margin-top:5px">
-                <option value="remote">1. 以云端/密文为准（覆盖本地）</option>
-                <option value="local">2. 以本地为准（保留本地数据，不覆盖）</option>
-                <option value="merge">3. 合并密文与本地</option>
-              </select>
-            </label>
-            <label id="restore-priority-wrap" style="margin:0" hidden>合并冲突处理方式
-              <select id="restore-priority" style="margin-top:5px">
-                <option value="manual">存在冲突时手动选择（推荐）</option>
-                <option value="local">以本地为主（冲突时保留本地）</option>
-                <option value="remote">以密文为主（冲突时采用密文）</option>
-              </select>
-            </label>
-            <div class="btn-row">
-              <button id="auto-restore" type="button" class="primary">恢复到本地</button>
-            </div>
-            <small>无需 GitHub 时可生成端到端加密密文传输至另一台电脑，在此检查并单向恢复到本地（不推送至云端）。</small>
-          </div>
-        </details>
+
 
         <details class="sub-details">
           <summary>查看供应商凭据</summary>
           <div class="sub-details-body">
-            <label style="margin:0">选择已拉取快照中的供应商
+            <label style="margin:0">选择在线已拉取快照中的供应商
               <select id="restore" style="margin-top:5px" disabled><option value="">暂无可查看的供应商凭据</option></select>
             </label>
             <div class="btn-row">

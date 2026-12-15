@@ -7,6 +7,7 @@ import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {runRuntimeApply,runRuntimeCollect,runRuntimeRollback} from '../lib/runtime-runner.js';
 import {applySnapshotToHost,createSyncJournal,createEncryptedBackupStore,TX_STATES} from '../lib/host-store.js';
+import {nativeRestorePlan} from '../lib/merge.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -347,4 +348,40 @@ test('v0.2.7: local provider plugin native definitions and catalog credentials c
     await assert.rejects(readFile(join(target,definitionRel)),/ENOENT/);
     assert.equal((await runRuntimeCollect(ctx,{hostHome:target,domains:['providers']})).providers.length,0);
   } finally { await rm(work,{recursive:true,force:true}); }
+});
+
+
+test('v0.2.8: restoring native model defaults matches preview and preserves unrelated fields', async () => {
+  const work=await mkdtemp(join(tmpdir(),'hanako-defaults-'));
+  const hostHome=join(work,'host'), dataDir=join(work,'app-data');
+  const manifestRel='provider-plugins/sync-test/manifest.json', definitionRel='provider-plugins/sync-test/providers/sync-test.json';
+  try {
+    await mkdir(dataDir,{recursive:true});
+    await mkdir(dirname(join(hostHome,definitionRel)),{recursive:true});
+    await writeFile(join(hostHome,manifestRel),JSON.stringify({id:'sync-test',type:'provider-plugin',schemaVersion:1,provider:'sync-test'}));
+    await writeFile(join(hostHome,definitionRel),JSON.stringify({id:'sync-test',displayName:'sync-test',authType:'api-key',defaultBaseUrl:'https://example.com/v1',defaultApi:'openai-completions',models:[{id:'123',context:1048576,image:true,reasoning:true,maxOutput:262144,hostPrivateMarker:'preserve'}]}));
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{'sync-test':{api_key:'test-only',base_url:'https://example.com/v1',api:'openai-completions'}}}));
+    const ctx=createRealWorkerCtx(dataDir);
+    const col=await runRuntimeCollect(ctx,{hostHome,domains:['providers']});
+    const local={providers:col.providers,domainStatus:{providers:'complete'}};
+    const target=structuredClone(local);
+    delete target.providers[0].modelSpecs['123'].maxOutput;
+    const items=nativeRestorePlan(local,target);
+    assert.equal(items.length,1);
+    assert.equal(items[0].kind,'modify');
+    assert.equal(items[0].detail,'恢复默认值');
+    assert.match(items[0].title,/123.*最大输出/);
+    assert.equal(items[0].localSummary,'262144');
+    assert.match(items[0].remoteSummary,/默认值/);
+    const result=await runRuntimeApply(ctx,{hostHome,domains:['providers'],snapshot:target,restoreDefaults:true,expectedHashes:col.fileHashes});
+    const after=JSON.parse(await readFile(join(hostHome,definitionRel),'utf8'));
+    assert.equal(after.models[0].maxOutput,undefined);
+    assert.equal(after.models[0].context,1048576);
+    assert.equal(after.models[0].hostPrivateMarker,'preserve');
+    await runRuntimeRollback(ctx,{hostHome,backupId:result.backupId});
+    assert.equal(JSON.parse(await readFile(join(hostHome,definitionRel),'utf8')).models[0].maxOutput,262144);
+    target.domainStatus.providers='partial';
+    await runRuntimeApply(ctx,{hostHome,domains:['providers'],snapshot:target,restoreDefaults:true});
+    assert.equal(JSON.parse(await readFile(join(hostHome,definitionRel),'utf8')).models[0].maxOutput,262144);
+  } finally {await rm(work,{recursive:true,force:true});}
 });

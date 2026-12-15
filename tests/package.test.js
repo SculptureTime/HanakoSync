@@ -38,3 +38,17 @@ test('tabbed layout, single-layer scroll panels and password visibility control'
 test('all seven UI domains selected, repo spellcheck disabled and persistent progress feedback',()=>{const html=read('ui/sync.html'),js=read('ui/sync.js');for(const d of ['providers','agents','roles','settings','extensions','skills','sessions'])assert(html.includes('value="'+d+'" checked'));assert(!html.includes('（需确认）'));assert.match(html,/<input id="repo"[^>]*spellcheck="false"/);assert(html.includes('id="operation-progress"'));assert(html.includes('id="refresh-state"'));assert(js.includes('正在读取…'));assert(js.includes('clearInterval(clock)'));});
 
 test('compact inventory uses expandable rows, bulk selections and selection-aware requests',()=>{const html=read('ui/sync.html'),js=read('ui/sync.js');assert(!html.includes('id="local-summary"'));assert(html.includes('id="select-all"'));assert(html.includes('id="select-none"'));assert.equal((html.match(/class="domain-expand"/g)||[]).length,7);assert(js.includes('同步 API Key'));assert(js.includes('全选模型'));assert(js.includes('取消全选模型'));assert(js.includes('selection:selection()'));assert(js.includes('setInventory(r)'));assert(!js.includes("querySelectorAll('input:checked')"));});
+
+
+test('v0.2.8 separates online pull from offline ciphertext and uses source inventory for restore',()=>{
+  const html=read('ui/sync.html'),js=read('ui/sync.js');
+  for(const id of ['panel-restore','restore-source','offline-password','source-inventory','source-load'])assert(html.includes('id="'+id+'"'));
+  const pull=js.slice(js.indexOf("bind('pull'"),js.indexOf("bind('push'"));
+  assert(pull.includes('onlineEnvelope = r.envelope'));
+  assert(!pull.includes("$('envelope').value"));
+  const sync=js.slice(js.indexOf("bind('sync'"),js.indexOf("bind('pull'"));
+  assert(!sync.includes("$('envelope').value"));
+  assert(js.includes("req('restore.inventory',{envelope,password})"));
+  assert(js.includes("req('restore.cloud',inputs())"));
+  assert(js.includes("password:$('offline-password').value"));
+});
