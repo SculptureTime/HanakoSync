@@ -31,7 +31,7 @@ const MANIFEST_CAPABILITIES = [
   'app/runtime.network',
 ];
 const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills']);
-import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint,normalizeSelection,hasSelection,projectSelection,selectedWriteTarget,nativeRestorePlan,planFileRestore} from './lib/merge.js';
+import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint,normalizeSelection,hasSelection,projectSelection,selectedWriteTarget,nativeRestorePlan,planFileRestore,planNativeAgentSync} from './lib/merge.js';
 import {runResourceIoProbe} from './lib/resource-probe.js';
 import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
 import {extensionInstallPlan} from './lib/extension-inventory.js';
@@ -205,7 +205,12 @@ export async function apply(ctx) {
       if (!writableCheck.ok) {
         throw new SyncError(writableCheck.reason);
       }
-      restoreReport = await applySnapshotToHost(ctx, selectedWriteTarget(mergeResult.localTarget,localSnapshot,b.selection), {
+      const target=selectedWriteTarget(mergeResult.localTarget,localSnapshot,b.selection);
+      const nativePlan=planNativeAgentSync(projectSelection(localSnapshot,b.selection),projectSelection(mergeResult.localTarget,b.selection),compatibility.domainCapabilities?.agents,mergeResult.localWritableDomains);
+      if(nativePlan?.mixed||nativePlan?.blocked)throw new SyncError(nativePlan.reason+'，未执行任何写入');
+      if(nativePlan)target.agents=[];
+      restoreReport = await applySnapshotToHost(ctx, target, {
+        nativeAgentChanges:nativePlan?.changes||null,
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
         domains: mergeResult.localWritableDomains,
@@ -432,6 +437,7 @@ export async function apply(ctx) {
         expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
         restoreDefaults: true,
         restoreFileDeletes:filePlan?.deletes||[],
+        fileRestoreOnly:Boolean(filePlan),
         nativeAgentChanges:filePlan?.nativeAgentChanges||null,
         reason: 'restore-merge',
         writeHook: b.writeHook || null,
@@ -472,6 +478,7 @@ export async function apply(ctx) {
       expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
       restoreDefaults: true,
       restoreFileDeletes:filePlan?.deletes||[],
+      fileRestoreOnly:Boolean(filePlan),
       nativeAgentChanges:filePlan?.nativeAgentChanges||null,
       reason: 'restore-remote',
       writeHook: b.writeHook || null,
@@ -956,7 +963,10 @@ export async function apply(ctx) {
       const baseState = await syncState.load(b.repo);
       const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, selection:b.selection});
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
-      const writableCheck = mergeResult.localWriteNeeded
+      const nativePlan=planNativeAgentSync(projectSelection(localSnapshot,b.selection),projectSelection(mergeResult.localTarget,b.selection),compatibility.domainCapabilities?.agents,mergeResult.localWritableDomains);
+      const writableCheck = nativePlan?.blocked||nativePlan?.mixed
+        ? {ok:false,unsupported:['agents'],reason:nativePlan.reason}
+        : mergeResult.localWriteNeeded
         ? domainsWritableOnHost(compatibility, mergeResult.localWritableDomains)
         : {ok: true, unsupported: [], reason: compatibility.reason};
       const extensionPlan=domains.includes('extensions')?extensionInstallPlan(projectSelection(localSnapshot,b.selection).extensions,projectSelection(mergeResult.remoteTarget,b.selection).extensions):[];

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {planFileRestore} from '../lib/merge.js';
+import {planFileRestore,planNativeAgentSync} from '../lib/merge.js';
 import {applySnapshotToHost,restoreFromEncryptedBackup,createEncryptedBackupStore,createSyncJournal,TX_STATES} from '../lib/host-store.js';
 import {nativeAgentConfigFields} from '../lib/native-agents.js';
 import {apply} from '../index.js';
@@ -96,5 +96,38 @@ test('profile write partial failure is compensated and verified',async()=>{
     const ctx={dataDir:root,agents:{list:async()=>({agents:[{id:'a'}]}),profile:async()=>({profile:{name}}),update:async p=>{name=p.name==='After'?'Wrong':p.name;return {ok:true};}}};
     await assert.rejects(applySnapshotToHost(ctx,remote,{hostHome:join(root,'missing'),dataDir:root,domains:['agents'],nativeAgentChanges:plan.nativeAgentChanges}),/回读校验不一致/);
     assert.equal(name,'Before');assert.equal((await createSyncJournal(root).read()).state,TX_STATES.ROLLED_BACK);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+test('resolved three-way target routes native-only change, detects mixed and incomplete plans',()=>{
+  const local=make(1),remote=make(2),caps={nativeConfigLive:true,nativeProfileLive:true};
+  const p=planNativeAgentSync(local,remote,caps,['agents']);
+  assert.equal(p.mixed,false);assert.equal(p.blocked,false);assert.deepEqual(p.changes[0].after,{memory:{token_budget:2}});
+  assert.equal(planNativeAgentSync(local,remote,caps,['agents','providers']).mixed,true);
+  remote.domainStatus.agents='partial';
+  assert.equal(planNativeAgentSync(local,remote,caps,['agents']).blocked,true);
+  remote.domainStatus.agents='complete';
+  remote.agents[0].files['AGENTS.md']='new prompt';
+  assert.equal(planNativeAgentSync(local,remote,caps,['agents']).mixed,true);
+});
+test('sync preview and commit route profile/config-only change through encrypted native backup',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-native-sync-'));
+  try{
+    let value=100,name='Before',writes=0;const routes={};
+    const remote=make(200);remote.agents[0].profile={name:'After'};
+    const password='test-only-password-123456',envelope=await seal(remote,password);
+    const state={sha:'sha-1',content:Buffer.from(envelope).toString('base64')};
+    const fetch=async(url,opt)=>{
+      if(!url.includes('/contents/'))return Response.json({private:true,default_branch:'main'});
+      if(opt.method==='PUT'){const body=JSON.parse(opt.body);assert.equal(body.sha,state.sha);state.sha='sha-2';state.content=body.content;return Response.json({content:{sha:state.sha}});}
+      return Response.json({sha:state.sha,type:'file',encoding:'base64',content:state.content,size:state.content.length});
+    };
+    await apply({dataDir:root,network:{fetch},agents:{list:async()=>({agents:[{id:'a'}]}),config:async()=>({config:{memory:{token_budget:value}}}),profile:async()=>({profile:{name}}),updateConfig:async({partial})=>{writes++;value=partial.memory.token_budget;return {ok:true};},update:async(p)=>{writes++;name=p.name;return {ok:true};}},routes:{register:async fn=>fn({get:(p,h)=>{routes[p]=h;},post:(p,h)=>{routes[p]=h;}})}});
+    const rpc=(method,params)=>routes['/rpc']({req:{json:async()=>({method,params})},json:x=>x});
+    const preview=await rpc('sync.preview',{repo:'owner/sync-repo',token:'fake-token-123456789',password,domains:['agents'],strategy:'remote',hostHome:join(root,'missing')});
+    assert.equal(preview.ok,true,JSON.stringify(preview));assert.equal(preview.hostCompatible,true,JSON.stringify(preview));assert.equal(writes,0);
+    const res=await rpc('sync.commit',{planId:preview.planId,decisions:{}});
+    assert.equal(res.ok,true,JSON.stringify(res));assert.equal(res.restoreReport.effectMode,'LIVE');assert.equal(value,200);assert.equal(name,'After');assert.equal(writes,2);
+    const backup=await createEncryptedBackupStore(root).load(res.restoreReport.backupId);
+    assert.equal(backup.nativeAgents[0].profileBefore.name,'Before');
   }finally{await rm(root,{recursive:true,force:true});}
 });
