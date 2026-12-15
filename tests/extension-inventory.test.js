@@ -28,3 +28,13 @@ test('remote missing extension is checklist only; partial source preserves remot
   const plan=extensionInstallPlan(local.extensions,remote.extensions);assert.equal(plan[0].action,'install');
   assert.deepEqual(mergeSnapshots(null,snap([],'partial'),remote,{strategy:'local'}).remoteTarget.extensions,remote.extensions);
 });
+
+test('portable record changes preserve source and install scope as one tuple',()=>{
+  const a={id:'demo',kind:'app',version:'1',installScope:'device',source:{repo:'owner/a'},inventoryFormat:'install-v1'};
+  const b={...a,version:'2',source:{repo:'owner/b'}};
+  const merged=mergeSnapshots(null,snap([a]),snap([b]),{strategy:'remote'});
+  assert.deepEqual(merged.remoteTarget.extensions,[b]);
+  assert.deepEqual(merged.localTarget.extensions,[a]);
+  assert.equal(merged.localWriteNeeded,false);
+  assert.equal(extensionInstallPlan([a],[b])[0].action,'version');
+});

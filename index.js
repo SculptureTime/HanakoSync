@@ -309,7 +309,7 @@ export async function apply(ctx) {
         conflicts: mergeResult.conflicts,
         skippedIds: mergeResult.skippedIds,
         blockedDomains: mergeResult.blockedDomains,
-        extensionPlan,
+        extensionPlan: domains.includes('extensions')?extensionInstallPlan(projectSelection(localSnapshot,b.selection).extensions,projectSelection(mergeResult.remoteTarget,b.selection).extensions):[],
         localWriteNeeded: mergeResult.localWriteNeeded,
         remoteWriteNeeded: mergeResult.remoteWriteNeeded,
       },
@@ -733,7 +733,9 @@ export async function apply(ctx) {
       const remote=await github(b).read();if(!remote)throw new SyncError('GitHub 仓库暂无备份');
       const backup=await openSnapshot(remote.envelope,b.password);
       const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions'],hostHome:b.hostHome});
-      return {items:extensionInstallPlan(projectSelection(local,b.selection).extensions,projectSelection(backup,b.selection).extensions),localStatus:local.domainStatus?.extensions,remoteStatus:backup.domainStatus?.extensions};
+      const localStatus=local.domainStatus?.extensions,remoteStatus=backup.domainStatus?.extensions??'excluded';
+      const complete=localStatus==='complete'&&remoteStatus==='complete';
+      return {items:complete?extensionInstallPlan(projectSelection(local,b.selection).extensions,projectSelection(backup,b.selection).extensions):[],localStatus,remoteStatus,complete};
     });
     route('pull', async (b) => {
       const r = await github(b).read();
@@ -975,6 +977,7 @@ export async function apply(ctx) {
         items: mergeResult.planItems,
         conflicts: mergeResult.conflicts,
         blockedDomains: mergeResult.blockedDomains,
+        extensionPlan,
         localWriteNeeded: mergeResult.localWriteNeeded,
         remoteWriteNeeded: mergeResult.remoteWriteNeeded,
         hostCompatible: writableCheck.ok,
