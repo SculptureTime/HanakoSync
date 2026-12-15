@@ -48,7 +48,7 @@ const DOMAIN_EFFECT_MODES = Object.freeze({
 // Discover only explicitly exposed host metadata. This does not invoke a
 // settings/role operation, register a handler, or read any settings contents.
 export async function inspectNativeRestoreSurface(ctx, grants = []) {
-  const relevant = /(?:setting|preference|appearance|locale|role|character|config|hook)/i;
+  const relevant = /(?:setting|preference|appearance|locale|role|character|config|hook|agent:update|agents)/i;
   const methodName = /^[A-Za-z][A-Za-z0-9_]{0,79}$/;
   const capabilityName = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,119}$/;
   const methods = value => {
@@ -340,7 +340,7 @@ export async function apply(ctx) {
     return local;
   }
   function fileRestorePlan(b,local,backup,compatibility,domains,decisions={}) {
-    return planFileRestore(local,backup,{mode:b.mode||'remote',strategy:b.mergePriority||'local',decisions,selection:b.selection,domains,allowDeletes:!compatibility.compatible&&compatibility.runtimeAvailable===true});
+    return planFileRestore(local,backup,{mode:b.mode||'remote',strategy:b.mergePriority||'local',decisions,selection:b.selection,domains,allowDeletes:!compatibility.compatible&&compatibility.runtimeAvailable===true,nativeConfig:compatibility.domainCapabilities?.agents?.nativeConfigLive===true});
   }
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
@@ -382,7 +382,7 @@ export async function apply(ctx) {
       const filePlan=b.source?fileRestorePlan({...b,mode,mergePriority},localSnapshot,cloudSnapshot,compatibility,allowedScope.writable,decisions):null;
       if(filePlan)mergeResult.localWritableDomains=[...new Set([...mergeResult.localWritableDomains.filter(d=>!['agents','skills'].includes(d)),...filePlan.changedDomains])];
       mergeResult.localWritableDomains = mergeResult.localWritableDomains.filter(d=>allowedScope.writable.includes(d));
-      mergeResult.blockedDomains.push(...allowedScope.blocked);
+      mergeResult.blockedDomains.push(...allowedScope.blocked,...(filePlan?.nativeBlocked||[]));
       mergeResult.localWriteNeeded=mergeResult.localWritableDomains.length>0;
       if (!mergeResult.localWriteNeeded) {
         return {
@@ -419,6 +419,7 @@ export async function apply(ctx) {
       target.providers=target.providers.filter(p=>sourceIds.has(p.id));
       target.providerFiles={};
       if(filePlan)for(const d of ['agents','skills'])target[d]=filePlan.target[d];
+      if(filePlan?.nativeAgentChanges.length && (mergeResult.localWritableDomains.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length))throw new SyncError('原生助手配置与文件恢复需分开确认，请仅选择助手配置恢复');
       const report = await applySnapshotToHost(ctx, target, {
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
@@ -429,6 +430,7 @@ export async function apply(ctx) {
         expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
         restoreDefaults: true,
         restoreFileDeletes:filePlan?.deletes||[],
+        nativeAgentChanges:filePlan?.nativeAgentChanges||null,
         reason: 'restore-merge',
         writeHook: b.writeHook || null,
         rollbackHook: b.rollbackHook || null,
@@ -455,6 +457,8 @@ export async function apply(ctx) {
     const target = selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection);
     const filePlan=b.source?fileRestorePlan({...b,mode},localSnapshot,cloudSnapshot,compatibility,writable):null;
     if(filePlan)for(const d of ['agents','skills'])target[d]=filePlan.target[d];
+    blocked.push(...(filePlan?.nativeBlocked||[]));
+    if(filePlan?.nativeAgentChanges.length && (writable.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length))throw new SyncError('原生助手配置与文件恢复需分开确认，请仅选择助手配置恢复');
     const report = await applySnapshotToHost(ctx, target, {
       hostHome: b.hostHome,
       dataDir: ctx.dataDir,
@@ -466,6 +470,7 @@ export async function apply(ctx) {
       expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
       restoreDefaults: true,
       restoreFileDeletes:filePlan?.deletes||[],
+      nativeAgentChanges:filePlan?.nativeAgentChanges||null,
       reason: 'restore-remote',
       writeHook: b.writeHook || null,
       rollbackHook: b.rollbackHook || null,
@@ -477,7 +482,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.13'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.14'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -1022,6 +1027,8 @@ export async function apply(ctx) {
         const scope=restoreScope(compatibility,domains,cloudSnapshot);
         const filePlan=fileRestorePlan({...b,mode,mergePriority},localSnapshot,cloudSnapshot,compatibility,scope.writable);
         items=[...items.filter(x=>!['agents','skills'].includes(x.domain)),...filePlan.items];
+        blockedDomains.push(...filePlan.nativeBlocked);
+        if(filePlan.nativeAgentChanges.length&&(targetWriteDomains.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length))blockedDomains.push({domain:'agents',reason:'原生配置与文件恢复需分开确认'});
         if(mode==='merge')targetWriteDomains=[...new Set([...targetWriteDomains.filter(d=>!['agents','skills'].includes(d)),...filePlan.changedDomains,...(mergePriority==='manual'?filePlan.items.map(x=>x.domain):[])])];
       }
       const writableCheck = mode === 'remote' && targetWriteDomains.length === 0
@@ -1141,7 +1148,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.13',
+            version: '0.2.14',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

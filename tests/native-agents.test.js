@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm,readFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {planFileRestore} from '../lib/merge.js';
+import {applySnapshotToHost,restoreFromEncryptedBackup,createEncryptedBackupStore,createSyncJournal,TX_STATES} from '../lib/host-store.js';
+import {nativeAgentConfigFields} from '../lib/native-agents.js';
+const make=(n)=>({version:2,createdAt:'2026-12-15T00:00:00Z',scope:['agents'],domainStatus:{agents:'complete'},providers:[],agents:[{id:'a',config:{memory:{token_budget:n}},files:{}}]});
+test('native config-only restore appears in plan and respects priority and selection',()=>{
+  const options={domains:['agents'],nativeConfig:true,mode:'merge'};
+  const local=make(100),remote=make(200);
+  const preferLocal=planFileRestore(local,remote,{...options,strategy:'local'});
+  assert.equal(preferLocal.nativeAgentChanges.length,0);
+  const plan=planFileRestore(local,remote,{...options,strategy:'remote'});
+  assert.equal(plan.items.length,1);assert.deepEqual(plan.changedDomains,['agents']);
+  assert.deepEqual(plan.nativeAgentChanges,[{id:'a',before:{memory:{token_budget:100}},after:{memory:{token_budget:200}}}]);
+  assert.deepEqual(planFileRestore(local,remote,{...options,strategy:'remote',selection:{items:{agents:['a']}}}).nativeAgentChanges,[]);
+  remote.agents[0].files['config.yaml']='memory: test';
+  const filePlan=planFileRestore(local,remote,{...options,strategy:'remote'});
+  assert.equal(filePlan.nativeAgentChanges.length,0);
+});
+test('native config is restricted to reversible portable sections',()=>{
+  assert.deepEqual(nativeAgentConfigFields({memory:{token_budget:100},plugin:{enabled:false},token:'secret'},{memory:{token_budget:200,extra:true},plugin:{enabled:true},token:'other',newField:1}),[]);
+});
+test('native restore prefers SDK before runtime, verifies and restores encrypted history',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-native-agent-'));
+  try{
+    const dataDir=root,hostHome=join(root,'missing');let value=100,calls=0;
+    const ctx={dataDir,agents:{list:async()=>({agents:[{id:'a'}]}),config:async()=>({config:{memory:{token_budget:value}}}),updateConfig:async({partial})=>{calls++;value=partial.memory.token_budget;return {ok:true};}},runtime:{start:async()=>{throw Error('runtime write must not run');}}};
+    const changes=planFileRestore(make(100),make(200),{domains:['agents'],nativeConfig:true}).nativeAgentChanges;
+    const result=await applySnapshotToHost(ctx,make(200),{hostHome,dataDir,domains:['agents'],nativeAgentChanges:changes});
+    assert.equal(value,200);assert.equal(calls,1);assert.equal(result.restartRecommended,false);assert.equal(result.sdkVerified,true);
+    const backup=await createEncryptedBackupStore(dataDir).load(result.backupId);
+    assert.deepEqual(backup.nativeAgents,changes);
+    assert(!(await readFile(join(dataDir,'sync-journal.json'),'utf8')).includes('token_budget'));
+    await restoreFromEncryptedBackup({ctx,dataDir,backupId:result.backupId,hostHome});
+    assert.equal(value,100);
+    await assert.rejects(applySnapshotToHost(ctx,make(200),{hostHome,dataDir,domains:['agents','skills'],nativeAgentChanges:changes}),/分开确认/);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+test('native failure compensates, and private agents are rejected before mutation',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-native-comp-'));
+  try{
+    let value=100,priv=false,calls=0;
+    const ctx={dataDir:root,agents:{list:async()=>({agents:[{id:'a',visibility:priv?'plugin_private':'user'}]}),config:async()=>({config:{memory:{token_budget:value}}}),updateConfig:async({partial})=>{calls++;value=partial.memory.token_budget===200?199:partial.memory.token_budget;return {ok:true};}}};
+    const changes=planFileRestore(make(100),make(200),{domains:['agents'],nativeConfig:true}).nativeAgentChanges;
+    const opts={hostHome:join(root,'missing'),dataDir:root,domains:['agents'],nativeAgentChanges:changes};
+    await assert.rejects(applySnapshotToHost(ctx,make(200),opts),/回读校验不一致/);
+    assert.equal(value,100);assert.equal((await createSyncJournal(root).read()).state,TX_STATES.ROLLED_BACK);
+    priv=true;const prev=calls;await assert.rejects(applySnapshotToHost(ctx,make(200),opts),/普通用户助手/);assert.equal(calls,prev);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
