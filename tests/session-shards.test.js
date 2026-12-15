@@ -48,3 +48,15 @@ test('incremental collection reuses only unchanged session metadata, refreshes c
   const second=await collectHostDomains(ctx,null,['sessions'],{sessionCache:cache});assert.equal(calls,3);assert.equal(second.domainDiagnostics.sessions.reused,1);
   stamp='2026-12-15T01:00:00Z';await collectHostDomains(ctx,null,['sessions'],{sessionCache:cache});assert.equal(calls,5);
 });
+
+test('orphan shards after interrupted upload cannot block a fresh retry',async()=>{
+  const initial=await seal(snapshot(),password,{shardSessions:true});
+  const a=JSON.parse(initial);
+  const one=JSON.parse(await seal(snapshot(1),password,{shardSessions:true,previousEnvelope:initial}));
+  const two=JSON.parse(await seal(snapshot(1),password,{shardSessions:true,previousEnvelope:initial}));
+  const freshOne=one.root.refs.filter(id=>!a.root.refs.includes(id));
+  const freshTwo=two.root.refs.filter(id=>!a.root.refs.includes(id));
+  assert(freshOne.length>0);assert(freshTwo.length>0);
+  assert(freshOne.every(id=>!freshTwo.includes(id)));
+  assert.deepEqual(await openSnapshot(JSON.stringify(two),password),snapshot(1));
+});
