@@ -304,7 +304,8 @@ function updateCounts() {
         label=count(selected.length,all.length)+' 家 · '+count(chosen,total)+' 模型';
       }else label=count(selected.length,all.length)+' 项';
       const st=inventoryStatus[d];
-      if(['failed','denied','unsupported'].includes(st))label='不可读取';
+      if(d==='roles'&&st==='unsupported')label='角色库未验证';
+      else if(['failed','denied','unsupported'].includes(st))label='不可读取';
       else if(st==='partial'&&d!=='sessions')label+='（部分）';
       else if(inventoryCaps[d]?.write===false)label+=' · 仅备份';
     }

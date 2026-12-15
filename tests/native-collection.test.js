@@ -4,6 +4,7 @@ import {mkdtemp,mkdir,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {collectHostDomains} from '../lib/host-store.js';
+import {mergeSnapshots} from '../lib/merge.js';
 
 test('role:list is not a user role source; accessible empty role dir is distinct from unavailable', async () => {
   const root = await mkdtemp(join(tmpdir(), 'hana-role-'));
@@ -41,4 +42,13 @@ test('unavailable or malformed session entries never produce complete snapshots'
     const snap=await collectHostDomains({sessions:{list:async()=>({sessions:[{id:'s'}]}),entries}},null,['sessions']);
     assert.equal(snap.domainStatus.sessions,'partial');
   }
+});
+
+test('native session merge retains selected entry order and matching leaf', () => {
+  const make = (messages,leafId) => ({version:2,createdAt:'2026-12-15T00:00:00Z',scope:['sessions'],domainStatus:{sessions:'complete'},providers:[],sessions:[{id:'s',meta:{leafId,syncEntryFormat:'session:entries'},messages,files:{}}]});
+  const base=make([{id:'root'}],'root');
+  const local=make([{id:'root'},{id:'b',parentId:'root',timestamp:'2026-12-15T03:00:00Z'},{id:'a',parentId:'root',timestamp:'2026-12-15T01:00:00Z'}],'a');
+  const remote=make([{id:'root'},{id:'r',parentId:'root'}],'r');
+  const merged=mergeSnapshots(base,local,remote,{strategy:'local'});
+  assert.deepEqual(merged.remoteTarget.sessions[0],local.sessions[0]);
 });

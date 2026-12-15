@@ -10,6 +10,7 @@ import {
   applySnapshotToHost,
   createEncryptedBackupStore,
   createSyncJournal,
+  collectHostDomains,
   getHostAdapter,
   inspectHostStatus,
   restoreFromEncryptedBackup,
@@ -557,8 +558,8 @@ export async function apply(ctx) {
         }
       }
       // role:list 仅返回本 App 模板，不能用于判断用户角色数量。
-      diagnostics.checks.roles = {ok: false, count: null, empty: false,
-        source: 'user-role-library', errorCode: 'USER_ROLE_LIBRARY_NOT_VERIFIED'};
+      diagnostics.checks.roles = {ok: true, skipped: true, count: null, empty: false,
+        source: 'user-role-library', status: 'unsupported', errorCode: 'USER_ROLE_LIBRARY_NOT_VERIFIED'};
       if (['always', 'session'].includes(grantOf('app/sessions.read')) && typeof ctx.sessions?.list === 'function') {
         try {
           const r = await ctx.sessions.list({scope: 'all'});
@@ -582,6 +583,12 @@ export async function apply(ctx) {
       diagnostics.domainEffectModes = DOMAIN_EFFECT_MODES;
       try {
         diagnostics.host = await inspectHostStatus(ctx, {dataDir: ctx.dataDir});
+        if (diagnostics.host.exists) {
+          const roles = await collectHostDomains(ctx, diagnostics.host.hostHome, ['roles']);
+          const detail = roles.domainDiagnostics.roles;
+          diagnostics.checks.roles = {...detail, ok: !['failed','denied'].includes(detail.status),
+            skipped: detail.status === 'unsupported', count: detail.status === 'unsupported' ? null : detail.count};
+        }
       } catch {
         diagnostics.host = {exists: false, compatible: false};
       }

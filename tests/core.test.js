@@ -25,14 +25,14 @@ test('custom headers survive encryption and merge without plaintext in previews'
  assert.equal(diff(local,remote)[0].state,'请求头有差异');
  assert.equal(sanitizeProviderExtra({headers:{Authorization:'HANA-SECRET-1.x'}}).headers,undefined);
 });
-test('lightweight list refresh counts 557 sessions without history; full snapshot still reads content',async()=>{
- let historyCalls=0,listCalls=0;const sessions=Array.from({length:557},(_,i)=>({sessionId:'s'+i,title:'session '+i}));
- const ctx={sessions:{list:async()=>{listCalls++;return {sessions};},history:async()=>{historyCalls++;return {messages:[{id:'m',content:'test message'}]};}}};
+test('lightweight list refresh counts 557 sessions without entries; full snapshot reads entries',async()=>{
+ let entryCalls=0,listCalls=0;const sessions=Array.from({length:557},(_,i)=>({sessionId:'s'+i,title:'session '+i}));
+ const ctx={sessions:{list:async()=>{listCalls++;return {sessions};},entries:async()=>{entryCalls++;return {entries:[{id:'m',content:'test message'}],leafId:'m'};}}};
  const opts={allowEmpty:true,full:true,domains:['sessions']};const light=await collect(ctx,[],{...opts,sessionListOnly:true});
- assert.equal(historyCalls,0);assert.equal(listCalls,1);assert.equal(light.sessions.length,0);assert.equal(light.domainStatus.sessions,'partial');assert.equal(summary(light).domains.sessions,557);assert.equal(summary(light).sessionStats.listStatus,'complete');
- const full=await collect(ctx,[],opts);assert.equal(historyCalls,557);assert.equal(full.sessions.length,557);assert.equal(full.sessions[0].messages[0].content,'test message');
+ assert.equal(entryCalls,0);assert.equal(listCalls,1);assert.equal(light.sessions.length,0);assert.equal(light.domainStatus.sessions,'partial');assert.equal(summary(light).domains.sessions,557);assert.equal(summary(light).sessionStats.listStatus,'complete');
+ const full=await collect(ctx,[],opts);assert.equal(entryCalls,557);assert.equal(full.sessions.length,557);assert.equal(full.sessions[0].messages[0].content,'test message');
  const routes={};await apply({...ctx,routes:{register:async f=>f({get:(p,h)=>routes[p]=h,post:(p,h)=>routes[p]=h})}});
- const res=await routes['/rpc']({req:{json:async()=>({method:'list',params:{domains:['sessions']}})},json:x=>x});assert.equal(res.ok,true);assert.equal(res.snapshot.domains.sessions,557);assert.equal(res.inventory.sessions.length,557);assert.deepEqual(res.inventory.sessions[0],{id:'s0',label:'session 0'});assert(!JSON.stringify(res.snapshot).includes('session 0'));assert.equal(historyCalls,557);
+ const res=await routes['/rpc']({req:{json:async()=>({method:'list',params:{domains:['sessions']}})},json:x=>x});assert.equal(res.ok,true);assert.equal(res.snapshot.domains.sessions,557);assert.equal(res.inventory.sessions.length,557);assert.deepEqual(res.inventory.sessions[0],{id:'s0',label:'session 0'});assert(!JSON.stringify(res.snapshot).includes('session 0'));assert.equal(entryCalls,557);
 });
 
 test('item/model/key exclusions preserve both sides and base; first push and export omit unchecked records',()=>{

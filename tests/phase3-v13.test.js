@@ -117,7 +117,7 @@ test('v0.1.13-3: sessions collects all 557 items without 200 cap; incomplete pag
   const all557 = Array.from({length: 557}, (_, i) => ({id: 'sess-' + i, title: 'Chat ' + i}));
   const ctxFull = {
     models: {list: async () => ({models: []})},
-    sessions: {list: async () => ({sessions: all557})},
+    sessions: {list: async () => ({sessions: all557}), entries: async () => ({entries: [], leafId: null})},
     bus: {request: async () => ({})},
   };
   const snap557 = await collect(ctxFull, [], {allowEmpty: true, full: true, domains: ['sessions']});
