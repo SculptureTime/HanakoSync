@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {runRuntimeApply,runRuntimeCollect,runRuntimeRollback} from '../lib/runtime-runner.js';
-import {applySnapshotToHost,createSyncJournal,createEncryptedBackupStore,TX_STATES} from '../lib/host-store.js';
+import {applySnapshotToHost,createSyncJournal,createEncryptedBackupStore,restoreFromEncryptedBackup,TX_STATES} from '../lib/host-store.js';
 import {nativeRestorePlan,mergeSnapshots,selectedWriteTarget,planFileRestore} from '../lib/merge.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -502,5 +502,31 @@ test('v0.2.11: assistant and skill restore chooses atomic file values, observes 
     await assert.rejects(readFile(join(hostHome,'skills/s/scripts/new.js')),/ENOENT/);
     await writeFile(join(hostHome,'skills/s/scripts/old.js'),'changed after preview');
     await assert.rejects(runRuntimeApply(ctx,{hostHome,domains:plan.changedDomains,snapshot:{...local,...plan.target},restoreFileDeletes:plan.deletes,reason:'restore-merge',expectedHashes:col.fileHashes}),/变化|修改|冲突/);
+  }finally{await rm(work,{recursive:true,force:true});}
+});
+
+test('mixed SDK and managed file restore share one encrypted backup and rollback',async()=>{
+  const work=await mkdtemp(join(tmpdir(),'hanako-mixed-agent-')),dataDir=join(work,'app-data'),hostHome=join(work,'fake-hanako');
+  try{
+    await mkdir(dataDir,{recursive:true});await mkdir(join(hostHome,'agents','a'),{recursive:true});
+    await writeFile(join(hostHome,'agents','a','config.yaml'),'agent:\n  name: Before\n');
+    const prompt=join(hostHome,'agents','a','AGENTS.md');await writeFile(prompt,'old prompt');
+    const ctx=createRealWorkerCtx(dataDir);let name='Before',fail=false;
+    ctx.agents={list:async()=>({agents:[{id:'a',visibility:'user'}]}),profile:async()=>({profile:{name}}),update:async p=>{name=fail&&p.name==='After'?'Wrong':p.name;return {ok:true};}};
+    const snapshot={version:2,domainStatus:{agents:'complete'},agents:[{id:'a',files:{'AGENTS.md':'new prompt'}}]};
+    const changes=[{id:'a',before:{},after:{},profileBefore:{name:'Before'},profileAfter:{name:'After'}}];
+    const opts={hostHome,dataDir,domains:['agents'],nativeAgentChanges:changes,fileRestoreOnly:true};
+    const result=await applySnapshotToHost(ctx,snapshot,opts);
+    assert.equal(name,'After');assert.equal(await readFile(prompt,'utf8'),'new prompt');assert.equal(result.restartRecommended,true);
+    const stored=await createEncryptedBackupStore(dataDir).load(result.backupId);
+    assert.deepEqual(stored.nativeAgents,changes);assert.equal(stored.files['agents/a/AGENTS.md'],'old prompt');assert.equal(stored.meta.runtime,true);
+    await restoreFromEncryptedBackup({ctx,dataDir,hostHome,backupId:result.backupId});
+    assert.equal(name,'Before');assert.equal(await readFile(prompt,'utf8'),'old prompt');assert.equal((await createSyncJournal(dataDir).read()).state,TX_STATES.ROLLED_BACK);
+    fail=true;
+    await assert.rejects(applySnapshotToHost(ctx,snapshot,opts),/回读校验不一致/);
+    assert.equal(name,'Before');assert.equal(await readFile(prompt,'utf8'),'old prompt');assert.equal((await createSyncJournal(dataDir).read()).state,TX_STATES.ROLLED_BACK);
+    snapshot.agents[0].files['config.yaml']='agent: invalid';
+    await assert.rejects(applySnapshotToHost(ctx,snapshot,opts),/重复写入/);
+    assert.equal(await readFile(prompt,'utf8'),'old prompt');
   }finally{await rm(work,{recursive:true,force:true});}
 });

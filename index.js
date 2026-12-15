@@ -349,6 +349,7 @@ export async function apply(ctx) {
   function fileRestorePlan(b,local,backup,compatibility,domains,decisions={}) {
     return planFileRestore(local,backup,{mode:b.mode||'remote',strategy:b.mergePriority||'local',decisions,selection:b.selection,domains,allowDeletes:!compatibility.compatible&&compatibility.runtimeAvailable===true,nativeConfig:compatibility.domainCapabilities?.agents?.nativeConfigLive===true,nativeProfile:compatibility.domainCapabilities?.agents?.nativeProfileLive===true});
   }
+  function mixedAgentRestoreAvailable(compatibility,domains){return compatibility.runtimeAvailable===true&&domains.every(d=>['providers','agents','skills'].includes(d));}
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
@@ -426,7 +427,7 @@ export async function apply(ctx) {
       target.providers=target.providers.filter(p=>sourceIds.has(p.id));
       target.providerFiles={};
       if(filePlan)for(const d of ['agents','skills'])target[d]=filePlan.target[d];
-      if(filePlan?.nativeAgentChanges.length && (mergeResult.localWritableDomains.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length))throw new SyncError('原生助手配置与文件恢复需分开确认，请仅选择助手配置恢复');
+      if(filePlan?.nativeAgentChanges.length && (mergeResult.localWritableDomains.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length)&&!mixedAgentRestoreAvailable(compatibility,mergeResult.localWritableDomains))throw new SyncError('原生助手配置与文件恢复需分开确认，请仅选择助手配置恢复');
       const report = await applySnapshotToHost(ctx, target, {
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
@@ -466,7 +467,7 @@ export async function apply(ctx) {
     const filePlan=b.source?fileRestorePlan({...b,mode},localSnapshot,cloudSnapshot,compatibility,writable):null;
     if(filePlan)for(const d of ['agents','skills'])target[d]=filePlan.target[d];
     blocked.push(...(filePlan?.nativeBlocked||[]));
-    if(filePlan?.nativeAgentChanges.length && (writable.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length))throw new SyncError('原生助手配置与文件恢复需分开确认，请仅选择助手配置恢复');
+    if(filePlan?.nativeAgentChanges.length && (writable.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length)&&!mixedAgentRestoreAvailable(compatibility,writable))throw new SyncError('原生助手配置与文件恢复需分开确认，请仅选择助手配置恢复');
     const report = await applySnapshotToHost(ctx, target, {
       hostHome: b.hostHome,
       dataDir: ctx.dataDir,
@@ -1052,10 +1053,10 @@ export async function apply(ctx) {
         items=[...items.filter(x=>!['agents','skills'].includes(x.domain)),...filePlan.items];
         blockedDomains.push(...filePlan.nativeBlocked);
         nativeMixed=Boolean(filePlan.nativeAgentChanges.length&&(targetWriteDomains.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length));
-        if(nativeMixed)blockedDomains.push({domain:'agents',reason:'原生配置与文件恢复需分开确认'});
+        if(nativeMixed&&!mixedAgentRestoreAvailable(compatibility,targetWriteDomains))blockedDomains.push({domain:'agents',reason:'当前宿主缺少支持混合事务的受管运行时'});
         if(mode==='merge')targetWriteDomains=[...new Set([...targetWriteDomains.filter(d=>!['agents','skills'].includes(d)),...filePlan.changedDomains,...(mergePriority==='manual'?filePlan.items.map(x=>x.domain):[])])];
       }
-      const writableCheck = nativeMixed && readOnlyChoices
+      const writableCheck = nativeMixed && readOnlyChoices && !mixedAgentRestoreAvailable(compatibility,targetWriteDomains)
         ? {ok:false,unsupported:['agents'],reason:'原生助手配置与文件恢复需分开确认；请单独选择助手并排除其他写入项目'}
         : mode === 'remote' && targetWriteDomains.length === 0
         ? {ok: false, unsupported: domains, reason: '没有可恢复的数据域：' + compatibility.reason}

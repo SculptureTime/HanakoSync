@@ -626,9 +626,15 @@ async function handleApply(req) {
   const skipped = [];
   const appliedDomains = [];
   let restartRequired = false;
+  let originalMixedBackup=null;
+  const nativeAgents=req.action==='apply'&&Array.isArray(req.nativeAgents)&&req.nativeAgents.length?req.nativeAgents:null;
 
   if (req.action === 'rollback') {
     const loaded = await backupStore.load(req.backupId);
+    if(req.preserveMixedBackup){
+      if(!req.recovery||!loaded.meta?.runtime||!Array.isArray(loaded.nativeAgents)||!loaded.nativeAgents.length)throw Error('无效的混合事务回滚备份');
+      originalMixedBackup=loaded.meta;
+    }
     if (!loaded.meta?.hostHome || resolve(loaded.meta.hostHome) !== hostHome) throw new Error('历史备份不属于当前宿主目录');
     if (req.recovery && !loaded.expectedAfter) throw new Error('旧版备份缺少事务写后校验信息，不能安全自动回滚；请先检查当前文件');
     const allowed = rel => rel === 'provider-catalog.json' ||
@@ -864,8 +870,13 @@ async function handleApply(req) {
     }
   }
 
-  if (operations.length === 0) {
-    if (req.action === 'rollback' && req.recovery) {
+  if(nativeAgents){
+    const ids=new Set(nativeAgents.map(x=>String(x.id).toLowerCase()));
+    if(operations.some(op=>{const parts=op.relPath.toLowerCase().split('/');return parts[0]==='agents'&&ids.has(parts[1])&&parts[2]==='config.yaml';}))throw Error('同一助手禁止 SDK 与 config.yaml 重复写入');
+    if(skipped.length)throw Error('混合事务存在无法执行的文件项目，未写入');
+  }
+  if (operations.length === 0 && !nativeAgents) {
+    if (req.action === 'rollback' && req.recovery && !originalMixedBackup) {
       const current = await journal.read();
       if (current?.backupId === req.backupId) await journal.write({...current, state: TX_STATES.ROLLED_BACK, error: null});
     }
@@ -893,13 +904,14 @@ async function handleApply(req) {
   }
 
   const expectedAfter = Object.fromEntries(operations.map(op => [op.relPath, op.remove ? null : sha256(op.buf)]));
-  const backupMeta = await backupStore.create({
+  const backupMeta = originalMixedBackup || await backupStore.create({
     hostHome,
     reason: req.action === 'rollback' ? 'rollback:' + req.backupId : (req.reason || 'runtime-apply'),
     files: backupFiles,
     absentPaths: absentBefore,
     runtime: true,
     expectedAfter,
+    nativeAgents,
   });
 
   await journal.write({
@@ -966,7 +978,7 @@ async function handleApply(req) {
         rollbackVerified = false;
       }
     }
-    const failState = rollbackVerified ? TX_STATES.ROLLED_BACK : TX_STATES.RECOVERY_REQUIRED;
+    const failState = rollbackVerified && !originalMixedBackup ? TX_STATES.ROLLED_BACK : TX_STATES.RECOVERY_REQUIRED;
     await journal.write({
       txId,
       type: 'runtime-apply',
@@ -981,7 +993,7 @@ async function handleApply(req) {
     throw err;
   }
 
-  const finalState = req.finalizeJournal === false ? TX_STATES.LOCAL_APPLIED : TX_STATES.COMPLETED;
+  const finalState = req.finalizeJournal === false || originalMixedBackup ? TX_STATES.LOCAL_APPLIED : TX_STATES.COMPLETED;
   await journal.write({
     txId,
     type: 'runtime-apply',
