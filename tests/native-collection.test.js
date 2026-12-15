@@ -52,3 +52,15 @@ test('native session merge retains selected entry order and matching leaf', () =
   const merged=mergeSnapshots(base,local,remote,{strategy:'local'});
   assert.deepEqual(merged.remoteTarget.sessions[0],local.sessions[0]);
 });
+
+test('partial role/session projections cannot replace a cloud snapshot or trigger a redundant second push', () => {
+  const make = (status, roles, sessions) => ({version:2,createdAt:'2026-12-15T00:00:00Z',scope:['roles','sessions'],domainStatus:{providers:'excluded',agents:'excluded',settings:'excluded',skills:'excluded',extensions:'excluded',roles:status,sessions:status},providers:[],roles,sessions});
+  const local=make('partial',[{id:'role-local'}],[{id:'session-local'}]);
+  const remote=make('complete',[{id:'role-remote'}],[{id:'session-remote'}]);
+  const result=mergeSnapshots(remote,local,remote,{strategy:'local'});
+  assert.deepEqual(result.remoteTarget.roles,remote.roles);
+  assert.deepEqual(result.remoteTarget.sessions,remote.sessions);
+  assert.equal(result.remoteWriteNeeded,false);
+  const excluded=make('excluded',[],[]);
+  assert.equal(mergeSnapshots(excluded,local,excluded,{strategy:'local'}).remoteWriteNeeded,false);
+});
