@@ -44,6 +44,62 @@ const DOMAIN_EFFECT_MODES = Object.freeze({
   sessions: 'UNSUPPORTED',
 });
 
+// Discover only explicitly exposed host metadata. This does not invoke a
+// settings/role operation, register a handler, or read any settings contents.
+export async function inspectNativeRestoreSurface(ctx, grants = []) {
+  const relevant = /(?:setting|preference|appearance|locale|role|character|config|hook)/i;
+  const methodName = /^[A-Za-z][A-Za-z0-9_]{0,79}$/;
+  const capabilityName = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,119}$/;
+  const methods = value => {
+    if (!value || typeof value !== 'object') return [];
+    return Object.entries(Object.getOwnPropertyDescriptors(value))
+      .filter(([k,d]) => methodName.test(k) && typeof d.value === 'function')
+      .map(([k]) => k).sort().slice(0,100);
+  };
+  const surfaces = {};
+  for (const [key,descriptor] of Object.entries(Object.getOwnPropertyDescriptors(ctx || {}))) {
+    if (!methodName.test(key) || !relevant.test(key)) continue;
+    const list = methods(descriptor.value);
+    if (list.length) surfaces[key] = list;
+  }
+  // The public SDK may expose a bus catalog; if absent, do not guess verbs.
+  const busMethods = methods(ctx?.bus);
+  const result = {
+    mode: 'read-only-discovery',
+    surfaces,
+    busMethods,
+    catalogState: 'unavailable',
+    systemCapabilities: [],
+    grants: (Array.isArray(grants)?grants:[]).filter(x=>typeof x?.capability==='string'&&capabilityName.test(x.capability)&&relevant.test(x.capability))
+      .map(x=>({capability:x.capability,status:['always','session','denied','ask','not_granted','unsupported'].includes(x.status)?x.status:'unknown'})).slice(0,100),
+    settingsWriteVerified: false,
+    rolesWriteVerified: false,
+  };
+  if (!busMethods.includes('listCapabilities')) return result;
+  try {
+    const response = await ctx.bus.listCapabilities();
+    const rows = Array.isArray(response) ? response : response?.capabilities;
+    if (!Array.isArray(rows)) {result.catalogState='unknown-shape';return result;}
+    result.catalogState='available';
+    for (const x of rows) {
+      if (x?.owner!=='system'||typeof x.type!=='string'||!capabilityName.test(x.type)||!relevant.test(x.type))continue;
+      const properties = x.inputSchema?.properties;
+      result.systemCapabilities.push({
+        type:x.type,
+        available:typeof x.available==='boolean'?x.available:null,
+        permission:typeof x.permission==='string'&&capabilityName.test(x.permission)?x.permission:null,
+        inputFields:properties&&typeof properties==='object'&&!Array.isArray(properties)?Object.keys(properties).filter(k=>methodName.test(k)).sort().slice(0,100):[],
+        requiredFields:Array.isArray(x.inputSchema?.required)?x.inputSchema.required.filter(k=>typeof k==='string'&&methodName.test(k)).slice(0,100):[],
+      });
+      if(result.systemCapabilities.length>=100)break;
+    }
+    result.systemCapabilities.sort((a,b)=>a.type.localeCompare(b.type));
+  } catch { result.catalogState='denied-or-failed'; }
+  // Discovery is not proof of a supported writer: even a registered handler
+  // needs a documented request contract, grant and read-back verification.
+  return result;
+}
+
 export const name = 'hanako-sync';
 
 function countPlanItems(items) {
@@ -418,7 +474,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.11'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.12'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -456,6 +512,7 @@ export async function apply(ctx) {
       } catch (e) {
         diagnostics.checks.capabilities = {ok: false, error: hostFailure(e)};
       }
+      diagnostics.nativeRestore = await inspectNativeRestoreSurface(ctx, diagnostics.capabilities);
       const grantOf = (cap) => diagnostics.capabilities?.find((x) => x.capability === cap)?.status;
       // 区分 manifest 当前声明、历史账本残留授权和当前有效权限
       const declaredSet = new Set(MANIFEST_CAPABILITIES);
@@ -1086,7 +1143,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.11',
+            version: '0.2.12',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

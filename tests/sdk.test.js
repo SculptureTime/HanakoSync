@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
-import app from '../index.js';
+import app,{inspectNativeRestoreSurface} from '../index.js';
 const vendor=new URL('../vendor/hana-sdk/',import.meta.url);
 test('vendored official SDK byte integrity matches provenance',()=>{
  const p=JSON.parse(readFileSync(new URL('SDK_PROVENANCE.json',vendor),'utf8'));
@@ -32,4 +32,34 @@ test('model:list uses official SDK bus and reports actual denial metadata; no fa
  assert.equal(result.diagnostics.permissionMismatch,true);
  assert.equal(nativeCalls,0);assert.deepEqual(verbs,['model:list','app:capabilities']);
  assert(!JSON.stringify(result).includes('private detail'));
+});
+
+
+test('native restore discovery reports metadata only and never invokes writers or unregistered verbs',async()=>{
+ const calls=[];
+ const ctx={
+   settings:{save:()=>{throw Error('writer must not be called');},read:()=>{throw Error('reader must not be called');},value:'private-settings-content'},
+   hooks:{on:()=>{throw Error('hook must not be registered');}},
+   roles:{list:()=>{throw Error('role list must not be called');}},
+   bus:{request:()=>{throw Error('no speculative request');},listCapabilities:async()=>{
+     calls.push('catalog');return [
+       {owner:'system',type:'preferences:save',permission:'settings.write',available:true,inputSchema:{properties:{patch:{default:'secret-example'},expectedRevision:{type:'string'}},required:['patch']},description:'secret-description'},
+       {owner:'system',type:'role:list',permission:'agent.read',available:true},
+       {owner:'plugin',type:'preferences:fake',available:true},
+       {owner:'system',type:'session:list',available:true}
+     ];
+   }}
+ };
+ const r=await inspectNativeRestoreSurface(ctx,[{capability:'app/settings.write',status:'denied',value:'private-grant-content'}]);
+ assert.deepEqual(calls,['catalog']);
+ assert.deepEqual(r.surfaces.settings,['read','save']);
+ assert.deepEqual(r.surfaces.hooks,['on']);
+ assert.equal(r.catalogState,'available');
+ assert.deepEqual(r.systemCapabilities.map(x=>x.type),['preferences:save','role:list']);
+ assert.deepEqual(r.systemCapabilities[0].inputFields,['expectedRevision','patch']);
+ assert.equal(r.settingsWriteVerified,false);assert.equal(r.rolesWriteVerified,false);
+ assert(!JSON.stringify(r).includes('secret-'));
+ assert(!JSON.stringify(r).includes('private-'));
+ assert.equal((await inspectNativeRestoreSurface({bus:{request:()=>{throw Error('no probing');}}})).catalogState,'unavailable');
+ assert.equal((await inspectNativeRestoreSurface({bus:{listCapabilities:async()=>{throw Error('denied');}}})).catalogState,'denied-or-failed');
 });
