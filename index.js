@@ -120,6 +120,7 @@ function countPlanItems(items) {
 }
 
 export async function apply(ctx) {
+  const sessionCache = new Map();
   const github = (b) => client(b.repo, b.token, ctx.network?.fetch?.bind(ctx.network));
   const connection = createConnectionStore(ctx.dataDir);
   const syncState = createSyncStateStore(ctx.dataDir);
@@ -187,6 +188,7 @@ export async function apply(ctx) {
       full: true,
       domains,
       hostHome: b.hostHome,
+      sessionCache: expectedLocalFp ? null : sessionCache,
     });
     if (expectedLocalFp && snapshotFingerprint(localSnapshot) !== expectedLocalFp) {
       throw new SyncError('本地配置在确认期间已发生变化，请重新预览');
@@ -224,7 +226,7 @@ export async function apply(ctx) {
     let remoteVerified = !mergeResult.remoteWriteNeeded;
 
     if (mergeResult.remoteWriteNeeded) {
-      nextEnvelope = await seal(mergeResult.remoteTarget, b.password);
+      nextEnvelope = await seal(mergeResult.remoteTarget, b.password, {shardSessions:true,previousEnvelope:remoteRead?.envelope});
       await journal.write({
         txId,
         type: 'sync',
@@ -698,7 +700,7 @@ export async function apply(ctx) {
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
       const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome});
       const selected = projectSelection(s,b.selection);
-      return {envelope: await seal(selected, b.password), snapshot: summary(selected)};
+      return {envelope: await seal(selected, b.password, {shardSessions:true}), snapshot: summary(selected)};
     });
 
     route('inspect', async (b) => {
@@ -743,7 +745,7 @@ export async function apply(ctx) {
         throw new SyncError('至少选择一个同步数据域');
       }
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
-      const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome});
+      const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome, sessionCache: expectedLocalFp ? null : sessionCache});
       if (expectedLocalFp && snapshotFingerprint(s) !== expectedLocalFp) {
         throw new SyncError('本地配置在确认期间已发生变化，请重新预览上传计划');
       }
@@ -782,7 +784,7 @@ export async function apply(ctx) {
           throw new SyncError('所选数据域均未完整读取，已阻止首次上传');
         }
       }
-      const written = await gh.write(await seal(toWrite, b.password), expectedSha);
+      const written = await gh.write(await seal(toWrite, b.password, {shardSessions:true,previousEnvelope:current?.envelope}), expectedSha);
       const prevBase = await syncState.load(b.repo);
       const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, appliedDomains,b.selection).snapshot : toWrite;
       await syncState.save(b.repo, written.sha, nextBase);
@@ -798,7 +800,7 @@ export async function apply(ctx) {
         throw new SyncError('至少选择一个同步数据域');
       }
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
-      const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome});
+      const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome, sessionCache});
       const gh = github(b);
       const current = await gh.read();
       if ((current?.sha || null) !== b.expectedSha) {
@@ -934,6 +936,7 @@ export async function apply(ctx) {
         full: true,
         domains,
         hostHome: b.hostHome,
+        sessionCache,
       });
       const baseState = await syncState.load(b.repo);
       const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, selection:b.selection});
