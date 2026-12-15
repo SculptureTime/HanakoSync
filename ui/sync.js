@@ -602,7 +602,8 @@ bind('auto-restore', async () => {
   }
   const choice = await askPlanConfirmation({
     title: '恢复变更确认',
-    subtitle: '恢复方式：' + modeLabel + '；确认后将创建加密回滚备份并执行事务恢复。',
+    subtitle: '恢复方式：' + modeLabel + '；确认后将创建加密回滚备份并执行事务恢复。' +
+      (preview.blockedDomains?.length ? '；跳过：' + preview.blockedDomains.map(x => x.domain + '（' + x.reason + '）').join('、') : ''),
     counts: preview.counts,
     items: preview.items,
     acceptLabel: '确认恢复',
@@ -620,13 +621,15 @@ bind('auto-restore', async () => {
   } else if (rep.noChanges) {
     lines.push('本地与合并结果完全一致，未执行文件写入。');
   } else {
-    lines.push('写入 ' + rep.filesWritten.length + ' 个文件，删除 ' + (rep.filesDeleted?.length || 0) + ' 个文件');
+    lines.push('写入 ' + (rep.filesWritten || rep.writtenFiles || []).length + ' 个文件，删除 ' + (rep.filesDeleted?.length || 0) + ' 个文件');
     if (rep.backupId) {
       lines.push('已生成加密回滚备份：' + rep.backupId);
     }
     if (rep.restartRecommended) {
-      lines.push('提示：已更新模型或全局设置，建议重启宿主使配置生效。');
+      lines.push('提示：文件已写入并校验，需重启宿主确认配置生效。');
     }
+    for (const warning of rep.warnings || []) lines.push('注意：' + warning);
+    for (const blocked of rep.blockedDomains || []) lines.push('跳过：' + blocked.domain + '（' + blocked.reason + '）');
   }
   show(r.snapshot, [], null, lines.join('\n'));
   await refreshBackupsList().catch(() => {});
@@ -760,6 +763,9 @@ bind('restore-backup', async () => {
     return;
   }
   const r = await req('backups.restore', {backupId, confirm: true});
+  const status = await req('journal.status');
+  recoveryBlocked = status.needsRecovery;
+  updateButtons();
   await refreshBackupsList().catch(() => {});
   toast('已回滚 ' + r.result.filesRestored.length + ' 个文件，建议重启宿主', 'success');
 });

@@ -549,7 +549,10 @@ function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKey
 // 统一使用现有 createEncryptedBackupStore（加密落盘，绝不留明文备份）与 createSyncJournal（统一 sync-journal.json）
 async function handleApply(req) {
   const hostHome = await validateHostHomeArg(req.hostHome);
-  const dataDir = resolve(String(req.dataDir || ''));
+  if (typeof req.dataDir !== 'string' || !req.dataDir.trim()) {
+    throw new Error('缺少 App 私有数据目录 dataDir');
+  }
+  const dataDir = resolve(req.dataDir);
   if (!dataDir) {
     throw new Error('缺少 App 私有数据目录 dataDir');
   }
@@ -560,11 +563,39 @@ async function handleApply(req) {
   const txId = String(req.txId || randomBytes(8).toString('hex'));
 
   const operations = [];
+  const backupStore = createEncryptedBackupStore(dataDir);
+  const journal = createSyncJournal(dataDir);
   const skipped = [];
   const appliedDomains = [];
   let restartRequired = false;
 
-  if (domains.includes('providers') && Array.isArray(snapshot.providers)) {
+  if (req.action === 'rollback') {
+    const loaded = await backupStore.load(req.backupId);
+    if (!loaded.meta?.hostHome || resolve(loaded.meta.hostHome) !== hostHome) throw new Error('历史备份不属于当前宿主目录');
+    if (req.recovery && !loaded.expectedAfter) throw new Error('旧版备份缺少事务写后校验信息，不能安全自动回滚；请先检查当前文件');
+    const allowed = rel => rel === 'provider-catalog.json' ||
+      /^agents\/[^/]+\/(?:config\.yaml|identity\.md|AGENTS\.md|AGENTS\.public\.md|description\.md|avatars\/[^/]+\.(?:png|jpg|jpeg|webp|svg))$/i.test(rel) ||
+      /^skills\/[^/]+\/.+/.test(rel);
+    const paths = new Set([...Object.keys(loaded.files || {}), ...(loaded.absentPaths || [])]);
+    for (const rel of paths) {
+      if (!allowed(rel) || isForbiddenHostRel(rel) || FORBIDDEN_SECRET_FILE_RE.test(basename(rel))) throw new Error('历史备份包含不支持的路径：' + rel);
+      const full = await assertNoSymlinkOrEscape(hostHome, rel);
+      const exists = await pathExists(full);
+      const live = exists ? await readFile(full) : null;
+      if (rel === 'provider-catalog.json' && live?.toString('utf8').trimStart().startsWith(SEALED_PREFIX)) throw new Error('目标配置已封存，禁止历史回滚覆盖');
+      const hasOriginal = Object.hasOwn(loaded.files || {}, rel);
+      const val = loaded.files?.[rel];
+      const binary = /^agents\/[^/]+\/avatars\//.test(rel);
+      if (hasOriginal && typeof val !== 'string' && !(binary && val?.encoding === 'base64' && typeof val.data === 'string')) throw new Error('历史备份文件格式不合法：' + rel);
+      const buf = hasOriginal ? (typeof val === 'string' ? Buffer.from(val, 'utf8') : Buffer.from(val.data, 'base64')) : null;
+      const before = buf === null ? null : sha256(buf);
+      const actual = live === null ? null : sha256(live);
+      if (actual === before) continue;
+      if (req.recovery && (!Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
+      operations.push({relPath: rel, buf, binary, remove: !hasOriginal, observedHash: actual, effectMode: 'RESTART_REQUIRED'});
+    }
+    restartRequired = operations.length > 0;
+  } else if (domains.includes('providers') && Array.isArray(snapshot.providers)) {
     const catalogPath = await assertNoSymlinkOrEscape(hostHome, 'provider-catalog.json');
     let existingObj = null;
     if (await pathExists(catalogPath)) {
@@ -598,7 +629,7 @@ async function handleApply(req) {
     restartRequired = true;
   }
 
-  if (domains.includes('agents') && Array.isArray(snapshot.agents)) {
+  if (req.action !== 'rollback' && domains.includes('agents') && Array.isArray(snapshot.agents)) {
     for (const agent of snapshot.agents) {
       if (!agent?.id || !isSafeRelSegment(agent.id)) {
         continue;
@@ -656,14 +687,14 @@ async function handleApply(req) {
     }
   }
 
-  if (domains.includes('settings')) {
+  if (req.action !== 'rollback' && domains.includes('settings')) {
     skipped.push({domain: 'settings', reason: 'OFFLINE_REQUIRED：user/preferences.json 存在宿主运行期整文件内存缓存覆盖风险，首版仅支持读取、备份和对比'});
   }
-  if (domains.includes('extensions')) {
+  if (req.action !== 'rollback' && domains.includes('extensions')) {
     skipped.push({domain: 'extensions', reason: 'UNSUPPORTED：extensions/installs.json 含本机安装批准记录，仅支持清单备份与对比'});
   }
 
-  if (domains.includes('skills') && Array.isArray(snapshot.skills)) {
+  if (req.action !== 'rollback' && domains.includes('skills') && Array.isArray(snapshot.skills)) {
     for (const sk of snapshot.skills) {
       if (!sk?.id || !isSafeRelSegment(sk.id) || !sk.files || typeof sk.files !== 'object') {
         continue;
@@ -691,12 +722,14 @@ async function handleApply(req) {
   }
 
   if (operations.length === 0) {
-    return {ok: true, appliedDomains: [], writtenFiles: [], skipped, restartRequired: false, state: 'NOOP', dataHome: {path: hostHome}};
+    if (req.action === 'rollback' && req.recovery) {
+      const current = await journal.read();
+      if (current?.backupId === req.backupId) await journal.write({...current, state: TX_STATES.ROLLED_BACK, error: null});
+    }
+    return {ok: true, appliedDomains: [], writtenFiles: [], filesDeleted: [], skipped, restartRequired: false, state: 'NOOP', dataHome: {path: hostHome}};
   }
 
   // 事务阶段 1：复用现有加密备份库（零明文落盘）与统一 sync-journal.json
-  const backupStore = createEncryptedBackupStore(dataDir);
-  const journal = createSyncJournal(dataDir);
   const backupFiles = {};
   const absentBefore = [];
   const origRawMap = new Map();
@@ -708,19 +741,22 @@ async function handleApply(req) {
       const oldBuf = await readFile(full);
       origRawMap.set(op.relPath, oldBuf);
       origHashMap.set(op.relPath, sha256(oldBuf));
-      if (!op.binary) {
-        backupFiles[op.relPath] = oldBuf.toString('utf8');
-      }
+      if (Object.hasOwn(op, 'observedHash') && op.observedHash !== sha256(oldBuf)) throw new Error('回滚前文件已变化：' + op.relPath);
+      backupFiles[op.relPath] = op.binary ? {encoding: 'base64', data: oldBuf.toString('base64')} : oldBuf.toString('utf8');
     } else {
+      if (Object.hasOwn(op, 'observedHash') && op.observedHash !== null) throw new Error('回滚前文件已被删除：' + op.relPath);
       absentBefore.push(op.relPath);
     }
   }
 
+  const expectedAfter = Object.fromEntries(operations.map(op => [op.relPath, op.remove ? null : sha256(op.buf)]));
   const backupMeta = await backupStore.create({
     hostHome,
-    reason: req.reason || 'runtime-apply',
+    reason: req.action === 'rollback' ? 'rollback:' + req.backupId : (req.reason || 'runtime-apply'),
     files: backupFiles,
     absentPaths: absentBefore,
+    runtime: true,
+    expectedAfter,
   });
 
   await journal.write({
@@ -747,15 +783,16 @@ async function handleApply(req) {
         throw new Error('模拟第 ' + idx + ' 个文件写入失败');
       }
       const full = await assertNoSymlinkOrEscape(hostHome, op.relPath);
-      const expectHash = sha256(op.buf);
+      const expectHash = op.remove ? null : sha256(op.buf);
       const liveExists = await pathExists(full);
       if (origHashMap.has(op.relPath) ? (!liveExists || sha256(await readFile(full)) !== origHashMap.get(op.relPath)) : liveExists) {
         throw new Error('并发冲突：写前文件已变化，已停止写入 ' + op.relPath);
       }
-      await atomicWriteBuffer(full, op.buf);
+      if (op.remove) await rm(full, {force: true});
+      else await atomicWriteBuffer(full, op.buf);
       written.push(op.relPath);
       writtenHashes[op.relPath] = expectHash;
-      const actualHash = sha256(await readFile(full));
+      const actualHash = await pathExists(full) ? sha256(await readFile(full)) : null;
       if (actualHash !== expectHash) {
         throw new Error('原子写入回读哈希不一致：' + op.relPath);
       }
@@ -766,7 +803,7 @@ async function handleApply(req) {
       try {
         const target = await assertNoSymlinkOrEscape(hostHome, rel);
         // 安全回滚检查：仅当目标文件当前内容仍等于本次写入的哈希时才回滚，防止覆盖第三方随后修改的文件
-        if (!(await pathExists(target)) || sha256(await readFile(target)) !== writtenHashes[rel]) {
+        if ((await pathExists(target) ? sha256(await readFile(target)) : null) !== writtenHashes[rel]) {
           rollbackVerified = false;
           continue;
         }
@@ -801,7 +838,7 @@ async function handleApply(req) {
     throw err;
   }
 
-  const finalState = restartRequired ? TX_STATES.LOCAL_APPLIED : TX_STATES.COMPLETED;
+  const finalState = req.finalizeJournal === false ? TX_STATES.LOCAL_APPLIED : TX_STATES.COMPLETED;
   await journal.write({
     txId,
     type: 'runtime-apply',
@@ -819,7 +856,8 @@ async function handleApply(req) {
     txId,
     backupId: backupMeta.id,
     appliedDomains,
-    writtenFiles: written,
+    writtenFiles: written.filter(rel => writtenHashes[rel] !== null),
+    filesDeleted: written.filter(rel => writtenHashes[rel] === null),
     writtenHashes,
     skipped,
     restartRequired,
@@ -976,7 +1014,7 @@ async function main() {
         result = await handleProbe(req, dirname(resolve(keyPath)));
       } else if (req.action === 'collect') {
         result = await handleCollect(req);
-      } else if (req.action === 'apply') {
+      } else if (req.action === 'apply' || req.action === 'rollback') {
         result = await handleApply(req);
       } else {
         throw new Error('不支持的运行时动作：' + String(req.action || 'empty'));

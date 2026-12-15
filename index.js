@@ -256,6 +256,17 @@ export async function apply(ctx) {
     };
   }
 
+  function restoreScope(compatibility, domains, cloudSnapshot) {
+    const writable = [], blocked = [];
+    for (const domain of domains) {
+      const status = cloudSnapshot.domainStatus?.[domain] ?? (cloudSnapshot.version === 1 && domain !== 'providers' ? 'excluded' : 'complete');
+      if (!['complete','partial'].includes(status)) blocked.push({domain, reason: '云端快照状态：' + status});
+      else if (!compatibility?.domainCapabilities?.[domain]?.write) blocked.push({domain, reason: '当前宿主不支持自动写回'});
+      else writable.push(domain);
+    }
+    return {writable, blocked};
+  }
+
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
@@ -327,6 +338,8 @@ export async function apply(ctx) {
         domains: mergeResult.localWritableDomains,
         includeKeys: b.includeKeys !== false,
         replace: !hasSelection(b.selection),
+        expectedHashes: localSnapshot._runtimeMeta?.fileHashes || {},
+        expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
         reason: 'restore-merge',
         writeHook: b.writeHook || null,
         rollbackHook: b.rollbackHook || null,
@@ -347,30 +360,30 @@ export async function apply(ctx) {
       };
     }
 
-    // 纯云端覆盖模式（mode === 'remote'）：按所选数据域独立检查可写能力，不因无关 FS 限制阻断 SDK 域
-    const writableCheck = domainsWritableOnHost(compatibility, domains);
-    if (!writableCheck.ok) {
-      throw new SyncError(writableCheck.reason);
-    }
+    // 不可写或未备份的数据域不得阻断其他可恢复数据域，也不得被误写。
+    const {writable, blocked} = restoreScope(compatibility, domains, cloudSnapshot);
+    if (!writable.length) throw new SyncError('没有可恢复的数据域：' + compatibility.reason);
     const target = selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection);
     const report = await applySnapshotToHost(ctx, target, {
       hostHome: b.hostHome,
       dataDir: ctx.dataDir,
-      domains,
+      domains: writable,
       includeKeys: b.includeKeys !== false,
       replace: !hasSelection(b.selection),
+      expectedHashes: localSnapshot._runtimeMeta?.fileHashes || {},
+      expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
       reason: 'restore-remote',
       writeHook: b.writeHook || null,
       rollbackHook: b.rollbackHook || null,
     });
-    return {mode, report, snapshot: summary(target)};
+    return {mode, report: {...report, blockedDomains: blocked}, snapshot: summary(target)};
   }
 
   const routeReceipt = await ctx.routes.register((app) => {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.5'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.6'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -569,8 +582,7 @@ export async function apply(ctx) {
         return {resolved: true};
       }
       if (b.action === 'rollback' && cur.backupId) {
-        const rolled = await restoreFromEncryptedBackup({dataDir: ctx.dataDir, backupId: cur.backupId, hostHome: b.hostHome || cur.hostHome});
-        await journal.write({...cur, state: TX_STATES.ROLLED_BACK, error: null});
+        const rolled = await restoreFromEncryptedBackup({ctx, dataDir: ctx.dataDir, backupId: cur.backupId, hostHome: b.hostHome || cur.hostHome, recovery: true});
         return {resolved: true, rolledBack: rolled};
       }
       await journal.write({...cur, state: TX_STATES.FAILED, error: '用户已确认忽略未完成事务'});
@@ -582,7 +594,9 @@ export async function apply(ctx) {
       if (b.confirm !== true) {
         throw new SyncError('需明确确认后才能从历史备份恢复');
       }
-      const result = await restoreFromEncryptedBackup({dataDir: ctx.dataDir, backupId: b.backupId, hostHome: b.hostHome});
+      const pending = await journal.checkRecovery();
+      if (pending.needsRecovery && pending.journal?.backupId !== b.backupId) throw new SyncError('存在未完成事务，请先回滚该事务对应的备份');
+      const result = await restoreFromEncryptedBackup({ctx, dataDir: ctx.dataDir, backupId: b.backupId, hostHome: b.hostHome, recovery: pending.needsRecovery});
       return {result};
     });
 
@@ -894,10 +908,15 @@ export async function apply(ctx) {
         const merged = mergeSnapshots(localSnapshot, localSnapshot, cloudSnapshot, {strategy: 'remote',selection:b.selection});
         previewSummary = summary(selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection));
         items = merged.planItems.map((x) => ({...x, defaultChoice: 'remote'}));
-        blockedDomains = merged.blockedDomains;
+        const scope = restoreScope(compatibility, domains, cloudSnapshot);
+        targetWriteDomains = scope.writable;
+        blockedDomains = [...merged.blockedDomains, ...scope.blocked];
+        items = items.filter(x => targetWriteDomains.includes(x.domain));
       }
 
-      const writableCheck = mode === 'local' || targetWriteDomains.length === 0
+      const writableCheck = mode === 'remote' && targetWriteDomains.length === 0
+        ? {ok: false, unsupported: domains, reason: '没有可恢复的数据域：' + compatibility.reason}
+        : mode === 'local' || targetWriteDomains.length === 0
         ? {ok: true, unsupported: [], reason: compatibility.reason}
         : domainsWritableOnHost(compatibility, targetWriteDomains);
 
@@ -915,6 +934,7 @@ export async function apply(ctx) {
         counts: countPlanItems(items),
         items,
         blockedDomains,
+        writableDomains: targetWriteDomains,
         hostCompatible: writableCheck.ok,
         hostReason: writableCheck.reason,
         snapshot: previewSummary,
@@ -1011,7 +1031,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.5',
+            version: '0.2.6',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

@@ -5,8 +5,8 @@ import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {runRuntimeApply,runRuntimeCollect} from '../lib/runtime-runner.js';
-import {applySnapshotToHost,createSyncJournal,TX_STATES} from '../lib/host-store.js';
+import {runRuntimeApply,runRuntimeCollect,runRuntimeRollback} from '../lib/runtime-runner.js';
+import {applySnapshotToHost,createSyncJournal,createEncryptedBackupStore,TX_STATES} from '../lib/host-store.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -246,4 +246,40 @@ test('Legacy fix: SDK multi-agent preflight rejects before mutating agent 1 and 
   } finally {
     await rm(work, {recursive: true, force: true});
   }
+});
+
+
+test('v0.2.6: managed historical rollback restores binary bytes and removes new files; standalone restart does not block recovery', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'hanako-rollback-'));
+  const dataDir = join(work, 'app-data');
+  const hostHome = join(work, 'host');
+  const avatar = join(hostHome, 'agents', 'hanako', 'avatars', 'avatar.png');
+  const newFile = join(hostHome, 'agents', 'hanako', 'AGENTS.md');
+  const oldBytes = Buffer.from([0,255,1,128,22]);
+  const newBytes = Buffer.from([255,0,99,2]);
+  try {
+    await mkdir(dataDir, {recursive:true});
+    await mkdir(dirname(avatar), {recursive:true});
+    await writeFile(avatar, oldBytes);
+    const ctx = createRealWorkerCtx(dataDir);
+    const applied = await runRuntimeApply(ctx, {hostHome, domains:['agents'], snapshot:{agents:[
+      {id:'hanako', files:{'AGENTS.md':'new'}, avatars:{'avatar.png':newBytes.toString('base64')}}
+    ]}});
+    assert.equal(applied.restartRequired, true);
+    assert.equal((await createSyncJournal(dataDir).checkRecovery()).needsRecovery, false);
+    const backup = await createEncryptedBackupStore(dataDir).load(applied.backupId);
+    assert.deepEqual(backup.files['agents/hanako/avatars/avatar.png'], {encoding:'base64', data:oldBytes.toString('base64')});
+    assert.deepEqual(await readFile(avatar), newBytes);
+    const rolled = await runRuntimeRollback(ctx, {hostHome, backupId:applied.backupId});
+    assert(rolled.filesDeleted.includes('agents/hanako/AGENTS.md'));
+    assert.deepEqual(await readFile(avatar), oldBytes);
+    await assert.rejects(readFile(newFile), /ENOENT/);
+    const reversed = await runRuntimeRollback(ctx, {hostHome, backupId:rolled.backupId});
+    assert(reversed.writtenFiles.includes('agents/hanako/AGENTS.md'));
+    assert.deepEqual(await readFile(avatar), newBytes);
+    assert.equal(await readFile(newFile,'utf8'),'new');
+    await writeFile(avatar, Buffer.from([7,8,9]));
+    await assert.rejects(runRuntimeRollback(ctx, {hostHome, backupId:applied.backupId, recovery:true}), /恢复冲突/);
+    assert.deepEqual(await readFile(avatar), Buffer.from([7,8,9]));
+  } finally { await rm(work,{recursive:true,force:true}); }
 });
