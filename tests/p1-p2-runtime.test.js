@@ -102,7 +102,7 @@ test('P1: complete collection reads catalogVersion 2 providers with opt-in keys,
     const dis = col.providers.find((p) => p.id === 'disabled_p');
     const oa = col.providers.find((p) => p.id === 'openai-codex-oauth');
     assert.equal(ds.apiKey, 'sk-ds-secret');
-    assert.deepEqual(ds.extra.headers, {'X-Test': '1'});
+    assert.equal(ds.extra.headers, undefined);
     assert.equal(dis.enabled, false);
     assert.equal(dis.apiKey, undefined);
     assert.equal(oa.isOAuth, true);
@@ -143,6 +143,9 @@ test('P2: transactional apply updates provider-catalog + agents, skips settings/
     catalogVersion: 2,
     providers: {
       local_only: {base_url: 'https://local.example', api_key: 'sk-local', api: 'openai-completions', models: ['local-m1']},
+      'openai-codex': {authType: 'oauth', accessToken: 'local-oauth-only', models: ['local-oauth-model']},
+      custom_login: {auth_type: 'oauth', models: ['local-custom'], refreshToken: 'local-refresh-only'},
+      deepseek: {api_key: 'keep-unselected', models: [{id: 'deepseek-chat', customLocal: true}], customField: 'keep-local'},
     },
   }, null, 2) + '\n';
   const origModelsJson = '{"providers":{"derived":true}}\n';
@@ -181,6 +184,22 @@ test('P2: transactional apply updates provider-catalog + agents, skips settings/
     assert.equal(updatedCatalog.catalogVersion, 2);
     assert.equal(updatedCatalog.providers.local_only.api_key, 'sk-local');
     assert.equal(updatedCatalog.providers.deepseek.api_key, 'sk-cloud');
+    // Overwrite mode must not erase unrelated providers or mutate protected accounts.
+    await runRuntimeApply(ctx, {hostHome, domains: ['providers'], replace: true, includeKeys: false,
+      snapshot: {providers: [
+        {id: 'deepseek', baseUrl: 'https://api.deepseek.com', api: 'openai-completions', apiKey: 'do-not-restore', models: ['deepseek-chat'], extra: {headers: {Authorization: 'must-not-import'}}},
+        {id: 'custom_login', api: 'openai-completions', models: ['foreign']},
+        {id: 'sdk-only', api: '', baseUrl: '', models: ['projection']},
+      ]}});
+    const overwritten = JSON.parse(await readFile(join(hostHome, 'provider-catalog.json'), 'utf8'));
+    assert.equal(overwritten.providers.local_only.api_key, 'sk-local');
+    assert.equal(overwritten.providers['openai-codex'].accessToken, 'local-oauth-only');
+    assert.deepEqual(overwritten.providers.custom_login.models, ['local-custom']);
+    assert.equal(overwritten.providers.deepseek.api_key, 'sk-cloud');
+    assert.equal(overwritten.providers.deepseek.customField, 'keep-local');
+    assert.equal(overwritten.providers.deepseek.models[0].customLocal, true);
+    assert.equal(overwritten.providers.deepseek.headers, undefined);
+    assert.equal(overwritten.providers['sdk-only'], undefined);
     assert.equal(await readFile(join(hostHome, 'agents', 'yaoyao', 'AGENTS.md'), 'utf8'), '# Yaoyao\n');
     assert(res.skipped.some((s) => s.domain === 'settings' && s.reason.includes('OFFLINE_REQUIRED')));
     assert(res.skipped.some((s) => s.domain === 'extensions' && s.reason.includes('UNSUPPORTED')));

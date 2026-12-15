@@ -7,13 +7,15 @@ import {
   createSyncJournal,
   sanitizePortableExtensionRecord,
   sanitizePortablePreferences,
+  sanitizeProviderExtra,
+  sanitizeModelSpec,
 } from '../lib/host/adapter.js';
 
 const SEALED_PREFIX = 'HANA-SECRET-';
 const SUPPORTED_CATALOG_VERSIONS = new Set([1, 2]);
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 1024 * 1024;
-const AGENT_TEXT_FILES = ['config.yaml', 'identity.md', 'AGENTS.md', 'AGENTS.public.md', 'description.md', 'pinned.md', 'pinned-memory.json'];
+const AGENT_TEXT_FILES = ['config.yaml', 'identity.md', 'AGENTS.md', 'AGENTS.public.md', 'description.md'];
 const FORBIDDEN_SECRET_FILE_RE = /(^\.api_key$|^\.env(\..+)?$|\.key$|\.pem$|^credentials(\..+)?$|^auth\.json$)/i;
 const FORBIDDEN_HOST_PREFIXES = ['security/', 'auth.json', 'data-epoch.json', 'node-key.json', 'server-node.json', 'server-info.json', 'extensions/installs.json'];
 
@@ -210,9 +212,17 @@ async function inspectHostMetadataReadonly(hostHome) {
   return meta;
 }
 
+function isProtectedProvider(id, entry) {
+  if (/oauth|codex/i.test(String(id)) || entry?.isOAuth === true || entry?.oauth) return true;
+  if ([entry?.authType, entry?.auth_type, entry?.type].some(v => typeof v === 'string' && /oauth/i.test(v))) return true;
+  if (Object.keys(entry || {}).some(k => /^(access|refresh|id)[_-]?token$|^account[_-]?id$/i.test(k))) return true;
+  const key = entry?.api_key ?? entry?.apiKey;
+  return typeof key === 'string' && key.trimStart().startsWith(SEALED_PREFIX);
+}
+
 function normalizeCatalogProvider(id, rawEntry, includeKeySet) {
   const entry = rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry) ? rawEntry : {};
-  const isOAuth = /oauth|codex/i.test(id) || entry.authType === 'oauth';
+  const isOAuth = isProtectedProvider(id, entry);
   const baseUrl = typeof entry.base_url === 'string' ? entry.base_url : (typeof entry.baseUrl === 'string' ? entry.baseUrl : '');
   const api = typeof entry.api === 'string' ? entry.api : '';
   const rawKey = typeof entry.api_key === 'string' ? entry.api_key : (typeof entry.apiKey === 'string' ? entry.apiKey : '');
@@ -226,21 +236,19 @@ function normalizeCatalogProvider(id, rawEntry, includeKeySet) {
       } else if (m && typeof m === 'object' && typeof m.id === 'string' && m.id.trim()) {
         const mid = m.id.trim();
         models.push(mid);
-        const spec = {...m};
-        delete spec.id;
-        if (Object.keys(spec).length > 0) {
-          modelSpecs[mid] = spec;
+        const spec = sanitizeModelSpec({...m, id: mid});
+        if (spec) {
+          delete spec.id;
+          if (Object.keys(spec).length > 0) modelSpecs[mid] = spec;
         }
       }
     }
   }
-  const extra = {};
-  for (const [k, v] of Object.entries(entry)) {
-    if (['base_url', 'baseUrl', 'api_key', 'apiKey', 'api', 'models'].includes(k)) {
-      continue;
-    }
-    extra[k] = v;
-  }
+  // Only portable allowlisted metadata leaves the catalog. In particular,
+  // arbitrary headers and account-specific fields can contain credentials.
+  const extra = sanitizeProviderExtra(entry);
+  extra.enabled = entry.enabled !== false;
+  if (isOAuth) extra.authType = 'oauth';
   const provider = {
     id,
     baseUrl,
@@ -491,14 +499,16 @@ function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKey
     throw new Error('目标 provider-catalog.json catalogVersion 不受支持：' + String(existingCatalogVersion));
   }
   const origProviders = existingObj?.providers && typeof existingObj.providers === 'object' && !Array.isArray(existingObj.providers) ? existingObj.providers : {};
-  const nextProviders = replace ? {} : {...origProviders};
+  // No implicit provider deletion, even in overwrite mode. Local-only and protected accounts survive.
+  const nextProviders = {...origProviders};
 
   for (const p of snapshotProviders || []) {
-    if (!p?.id || /oauth|codex/i.test(p.id) || p.isOAuth) {
-      continue;
-    }
-    const prev = origProviders[p.id] && typeof origProviders[p.id] === 'object' ? origProviders[p.id] : {};
-    const merged = {...prev, ...(p.extra || {})};
+    if (!p?.id || typeof p.id !== 'string' || ['__proto__', 'constructor', 'prototype'].includes(p.id)) continue;
+    const prev = Object.hasOwn(origProviders, p.id) && origProviders[p.id] && typeof origProviders[p.id] === 'object' ? origProviders[p.id] : {};
+    if (isProtectedProvider(p.id, p) || isProtectedProvider(p.id, p.extra) || isProtectedProvider(p.id, prev)) continue;
+    // A legacy SDK-only projection has no reliable catalog configuration.
+    if (!Object.hasOwn(origProviders, p.id) && !p.baseUrl && !p.api) continue;
+    const merged = {...prev, ...sanitizeProviderExtra(p.extra)};
     if (p.baseUrl) {
       merged.base_url = p.baseUrl;
     }
@@ -508,18 +518,21 @@ function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKey
     if (typeof p.enabled === 'boolean') {
       merged.enabled = p.enabled;
     }
-    const prevKey = typeof prev.api_key === 'string' ? prev.api_key : (typeof prev.apiKey === 'string' ? prev.apiKey : '');
-    if (includeKeys && typeof p.apiKey === 'string' && p.apiKey && !p.apiKey.startsWith(SEALED_PREFIX)) {
+    if (includeKeys && typeof p.apiKey === 'string' && p.apiKey && !p.apiKey.trimStart().startsWith(SEALED_PREFIX)) {
       merged.api_key = p.apiKey;
-    } else if (prevKey) {
-      merged.api_key = prevKey;
+      delete merged.apiKey;
     }
+    // Otherwise the original key and its field spelling remain untouched.
     const specs = p.modelSpecs && typeof p.modelSpecs === 'object' ? p.modelSpecs : {};
     const ids = [...new Set([...(Array.isArray(p.models) ? p.models : []), ...Object.keys(specs)])].sort();
     if (ids.length > 0) {
+      const priorModels = new Map((Array.isArray(prev.models) ? prev.models : []).map(m => [typeof m === 'string' ? m : m?.id, m]));
       merged.models = ids.map((mid) => {
-        const spec = specs[mid];
-        return spec && typeof spec === 'object' && Object.keys(spec).length > 0 ? {id: mid, ...spec} : mid;
+        const prior = priorModels.get(mid);
+        const spec = sanitizeModelSpec({...specs[mid], id: mid});
+        if (spec) delete spec.id;
+        if (prior && typeof prior === 'object') return {...prior, ...(spec || {}), id: mid};
+        return spec && Object.keys(spec).length > 0 ? {...spec, id: mid} : mid;
       });
     }
     nextProviders[p.id] = merged;
@@ -590,7 +603,12 @@ async function handleApply(req) {
         continue;
       }
       const cfgText = agent.files?.['config.yaml'] || '';
-      if (/visibility:\s*["']?plugin_private["']?/i.test(cfgText)) {
+      const existingConfig = await assertNoSymlinkOrEscape(hostHome, 'agents/' + agent.id + '/config.yaml');
+      const retiredMarker = await assertNoSymlinkOrEscape(hostHome, 'agents/' + agent.id + '/.deleted-agent.json');
+      const targetConfig = (await pathExists(existingConfig)) ? await readFile(existingConfig, 'utf8') : '';
+      if (agent.visibility === 'plugin_private' || agent.profile?.ownerPluginId || agent.profile?.deletedAt ||
+          /visibility:\s*["']?plugin_private["']?/i.test(cfgText) ||
+          /visibility:\s*["']?plugin_private["']?/i.test(targetConfig) || await pathExists(retiredMarker)) {
         skipped.push({domain: 'agents', id: agent.id, reason: '跳过 plugin_private 扩展私有助手'});
         continue;
       }
@@ -707,7 +725,7 @@ async function handleApply(req) {
   await journal.write({
     txId,
     type: 'runtime-apply',
-    state: TX_STATES.APPLYING,
+    state: TX_STATES.PREPARED,
     startedAt: new Date().toISOString(),
     backupId: backupMeta.id,
     hostHome,
@@ -729,13 +747,17 @@ async function handleApply(req) {
       }
       const full = await assertNoSymlinkOrEscape(hostHome, op.relPath);
       const expectHash = sha256(op.buf);
+      const liveExists = await pathExists(full);
+      if (origHashMap.has(op.relPath) ? (!liveExists || sha256(await readFile(full)) !== origHashMap.get(op.relPath)) : liveExists) {
+        throw new Error('并发冲突：写前文件已变化，已停止写入 ' + op.relPath);
+      }
       await atomicWriteBuffer(full, op.buf);
+      written.push(op.relPath);
+      writtenHashes[op.relPath] = expectHash;
       const actualHash = sha256(await readFile(full));
       if (actualHash !== expectHash) {
         throw new Error('原子写入回读哈希不一致：' + op.relPath);
       }
-      written.push(op.relPath);
-      writtenHashes[op.relPath] = actualHash;
     }
   } catch (writeErr) {
     let rollbackVerified = true;
@@ -743,12 +765,9 @@ async function handleApply(req) {
       try {
         const target = await assertNoSymlinkOrEscape(hostHome, rel);
         // 安全回滚检查：仅当目标文件当前内容仍等于本次写入的哈希时才回滚，防止覆盖第三方随后修改的文件
-        if (await pathExists(target)) {
-          const liveNowHash = sha256(await readFile(target));
-          if (liveNowHash !== writtenHashes[rel]) {
-            rollbackVerified = false;
-            continue;
-          }
+        if (!(await pathExists(target)) || sha256(await readFile(target)) !== writtenHashes[rel]) {
+          rollbackVerified = false;
+          continue;
         }
         if (origRawMap.has(rel)) {
           const oldBuf = origRawMap.get(rel);

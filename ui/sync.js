@@ -315,8 +315,9 @@ bind('list', async () => {
     : (layers.nodeFs?.kind === 'access_denied' ? 'Node FS 沙箱隔离（正常）' : 'Node FS 不可用');
   const ps = r.snapshot.providerStats;
   const statsLine = ps
-    ? '\n供应商/模型统计：已配置供应商 ' + ps.configuredProviders + '（已启用 ' + ps.enabledProviders + ' / 当前可用 ' + ps.availableProviders + '） · 已配置模型 ' + ps.configuredModels + '（当前可用 ' + ps.availableModels + '） · 来源 ' + ps.sourceMode
+    ? '\n供应商/模型统计：已配置供应商 ' + ps.configuredProviders + '（已启用 ' + ps.enabledProviders + ' / 当前可用 ' + ps.availableProviders + '） · 已配置模型 ' + ps.configuredModels + '（当前可用 ' + ps.availableModels + '） · SDK 独有模型 ' + (ps.sdkOnlyModels ?? 0) + '（仅展示统计，不写回） · 来源 ' + ps.sourceMode
     : '';
+  const agentStatsLine = r.snapshot.agentStats ? '\n助手目录候选 ' + r.snapshot.agentStats.directoryCandidates + ' · 已确认同步 ' + r.snapshot.agentStats.selected + ' · 未确认排除 ' + r.snapshot.agentStats.unconfirmed : '';
   const homeLine = '\n真实数据目录：' + (r.snapshot.dataHome?.path || host.hostHome || '未定位') + '（' + (r.snapshot.dataHome?.source || host.source || 'unknown') + '）';
   const domainStatusLine = r.snapshot.domainStatus
     ? '\n采集完整度：' + Object.entries(r.snapshot.domainStatus).map(([k, v]) => k + '=' + v).join(' · ')
@@ -325,13 +326,13 @@ bind('list', async () => {
     ? '\n分域能力与生效：' + Object.entries(host.domainCapabilities).map(([k, v]) => k + '(' + (v.read ? '读' : '-') + '/' + (v.write ? '写' : '仅备份') + ':' + (v.effectMode || '-') + ')').join(' · ')
     : '';
   $('local-summary').textContent = formatDomains(r.snapshot.domains)
-    + statsLine + homeLine
+    + statsLine + agentStatsLine + homeLine
     + '\n运行通道：' + sdkText + ' · ' + resText + ' · ' + rtText + ' · ' + fsText
     + domainStatusLine + capSummary;
   $('providers').replaceChildren(...r.snapshot.providers.map((p) => {
     const l = document.createElement('label');
     const i = document.createElement('input');
-    const isOAuth = /oauth|codex/i.test(p.id);
+    const isOAuth = p.isOAuth === true || /oauth|codex/i.test(p.id);
     i.type = 'checkbox';
     i.value = p.id;
     i.disabled = isOAuth;

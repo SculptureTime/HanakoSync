@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {apply} from '../index.js';
-import {collect,summary,hostFailure} from '../lib/core.js';
+import {collect,summary,hostFailure,seal,openSnapshot} from '../lib/core.js';
 import {applySnapshotToHost,createEncryptedBackupStore,createSyncJournal,TX_STATES} from '../lib/host-store.js';
 import {resolveRealHostHome,runRuntimeApply,runRuntimeProbe} from '../lib/runtime-runner.js';
 
@@ -206,13 +206,21 @@ test('v0.2.1-3: unified collect merges runtime complete config with SDK stats, a
     },
   }), 'utf8');
   await writeFile(join(realHome, 'agents', 'hanako', 'AGENTS.md'), '# Persona\n', 'utf8');
+  await mkdir(join(realHome, 'agents', 'orphan'), {recursive: true});
+  await writeFile(join(realHome, 'agents', 'orphan', 'AGENTS.md'), '# Must not sync\n', 'utf8');
+  await writeFile(join(realHome, 'agents', 'hanako', 'pinned.md'), '# Private memory\n', 'utf8');
   await writeFile(join(realHome, 'user', 'preferences.json'), JSON.stringify({locale: 'zh-CN', workspace_ui_state: {mountId: 'm1'}}), 'utf8');
   await writeFile(join(realHome, 'extensions', 'installs.json'), JSON.stringify({schemaVersion: 1, records: {'app:demo': {id: 'demo', kind: 'app', version: '1.0.0', location: 'C:\\x'}}}), 'utf8');
 
   try {
     const ctxOk = {
       dataDir,
-      models: {listAvailable: async () => ({models: [{provider: 'deepseek', id: 'deepseek-chat', contextWindow: 64000}]})},
+      models: {listAvailable: async () => ({models: [
+        {provider: 'deepseek', id: 'deepseek-chat', contextWindow: 64000},
+        {provider: 'deepseek', id: 'sdk-only-model'},
+        {provider: 'sdk-only-provider', id: 'sdk-only-model'},
+        {provider: 'sdk-only-provider', id: 'sdk-only-model'},
+      ]})},
       agents: {list: async () => ({agents: [{id: 'hanako', name: 'Hanako'}]}), profile: async () => ({}), config: async () => ({config: {}})},
       runtime: createRealWorkerRuntime(),
     };
@@ -220,9 +228,20 @@ test('v0.2.1-3: unified collect merges runtime complete config with SDK stats, a
     const sum = summary(snap);
     assert.equal(sum.providerStats.configuredProviders, 2);
     assert.equal(sum.providerStats.enabledProviders, 1);
-    assert.equal(sum.providerStats.availableProviders, 1);
+    assert.equal(sum.providerStats.availableProviders, 2);
     assert.equal(sum.providerStats.configuredModels, 2);
-    assert.equal(sum.providerStats.availableModels, 1);
+    assert.equal(sum.providerStats.availableModels, 3);
+    assert.equal(sum.providerStats.sdkOnlyProviders, 1);
+    assert.equal(sum.providerStats.sdkOnlyModels, 2);
+    assert.deepEqual(snap.providers.map(p => p.id), ['deepseek', 'disabled_p']);
+    assert.deepEqual(snap.providers[0].models, ['deepseek-chat']);
+    assert.deepEqual(snap.agents.map(a => a.id), ['hanako']);
+    assert.equal(sum.agentStats.unconfirmed, 1);
+    assert(!Object.hasOwn(snap.agents[0].files, 'pinned.md'));
+    const envelope = await seal(snap, 'test-password-123456');
+    assert(!envelope.includes('sk-ds'));
+    const decoded = await openSnapshot(envelope, 'test-password-123456');
+    assert.deepEqual(decoded, JSON.parse(JSON.stringify(snap)));
     assert.equal(sum.domains.settings, 1);
     assert.equal(sum.domains.extensions, 1);
     assert.equal(snap.domainStatus.providers, 'complete');
