@@ -870,6 +870,10 @@ async function handleApply(req) {
     }
   }
 
+  if(req.validateOnly){
+    if(req.action!=='rollback'||!originalMixedBackup)throw Error('仅允许混合备份的只读回滚预检');
+    return {ok:true,checked:operations.length,appliedDomains:[],writtenFiles:[],filesDeleted:[],restartRequired:false,state:'VALIDATED'};
+  }
   if(nativeAgents){
     const ids=new Set(nativeAgents.map(x=>String(x.id).toLowerCase()));
     if(operations.some(op=>{const parts=op.relPath.toLowerCase().split('/');return parts[0]==='agents'&&ids.has(parts[1])&&parts[2]==='config.yaml';}))throw Error('同一助手禁止 SDK 与 config.yaml 重复写入');

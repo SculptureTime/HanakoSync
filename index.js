@@ -207,8 +207,8 @@ export async function apply(ctx) {
       }
       const target=selectedWriteTarget(mergeResult.localTarget,localSnapshot,b.selection);
       const nativePlan=planNativeAgentSync(projectSelection(localSnapshot,b.selection),projectSelection(mergeResult.localTarget,b.selection),compatibility.domainCapabilities?.agents,mergeResult.localWritableDomains);
-      if(nativePlan?.mixed||nativePlan?.blocked)throw new SyncError(nativePlan.reason+'，未执行任何写入');
-      if(nativePlan)target.agents=[];
+      if(nativePlan?.blocked||(nativePlan?.mixed&&!(nativePlan.mixedEligible&&mixedAgentRestoreAvailable(compatibility,mergeResult.localWritableDomains))))throw new SyncError(nativePlan.reason+'，未执行任何写入');
+      if(nativePlan)target.agents=nativePlan.mixed?nativePlan.fileTarget:[];
       restoreReport = await applySnapshotToHost(ctx, target, {
         nativeAgentChanges:nativePlan?.changes||null,
         hostHome: b.hostHome,
@@ -965,7 +965,7 @@ export async function apply(ctx) {
       const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, selection:b.selection});
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
       const nativePlan=planNativeAgentSync(projectSelection(localSnapshot,b.selection),projectSelection(mergeResult.localTarget,b.selection),compatibility.domainCapabilities?.agents,mergeResult.localWritableDomains);
-      const writableCheck = nativePlan?.blocked||nativePlan?.mixed
+      const writableCheck = nativePlan?.blocked||(nativePlan?.mixed&&!(nativePlan.mixedEligible&&mixedAgentRestoreAvailable(compatibility,mergeResult.localWritableDomains)))
         ? {ok:false,unsupported:['agents'],reason:nativePlan.reason}
         : mergeResult.localWriteNeeded
         ? domainsWritableOnHost(compatibility, mergeResult.localWritableDomains)

@@ -520,6 +520,10 @@ test('mixed SDK and managed file restore share one encrypted backup and rollback
     assert.equal(name,'After');assert.equal(await readFile(prompt,'utf8'),'new prompt');assert.equal(result.restartRecommended,true);
     const stored=await createEncryptedBackupStore(dataDir).load(result.backupId);
     assert.deepEqual(stored.nativeAgents,changes);assert.equal(stored.files['agents/a/AGENTS.md'],'old prompt');assert.equal(stored.meta.runtime,true);
+    await writeFile(prompt,'third-party prompt');
+    await assert.rejects(restoreFromEncryptedBackup({ctx,dataDir,hostHome,backupId:result.backupId}),/恢复冲突/);
+    assert.equal(name,'After');assert.equal(await readFile(prompt,'utf8'),'third-party prompt');
+    await writeFile(prompt,'new prompt');
     await restoreFromEncryptedBackup({ctx,dataDir,hostHome,backupId:result.backupId});
     assert.equal(name,'Before');assert.equal(await readFile(prompt,'utf8'),'old prompt');assert.equal((await createSyncJournal(dataDir).read()).state,TX_STATES.ROLLED_BACK);
     fail=true;

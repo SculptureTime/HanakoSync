@@ -107,7 +107,11 @@ test('resolved three-way target routes native-only change, detects mixed and inc
   assert.equal(planNativeAgentSync(local,remote,caps,['agents']).blocked,true);
   remote.domainStatus.agents='complete';
   remote.agents[0].files['AGENTS.md']='new prompt';
-  assert.equal(planNativeAgentSync(local,remote,caps,['agents']).mixed,true);
+  const mixed=planNativeAgentSync(local,remote,caps,['agents']);
+  assert.equal(mixed.mixed,true);assert.equal(mixed.mixedEligible,true);
+  assert.deepEqual(mixed.fileTarget[0].files,{'AGENTS.md':'new prompt'});
+  local.agents[0].files['description.md']='local';
+  assert.equal(planNativeAgentSync(local,remote,caps,['agents']).mixedEligible,false);
 });
 test('sync preview and commit route profile/config-only change through encrypted native backup',async()=>{
   const root=await mkdtemp(join(tmpdir(),'hanako-native-sync-'));
