@@ -6,6 +6,8 @@ import {join} from 'node:path';
 import {planFileRestore} from '../lib/merge.js';
 import {applySnapshotToHost,restoreFromEncryptedBackup,createEncryptedBackupStore,createSyncJournal,TX_STATES} from '../lib/host-store.js';
 import {nativeAgentConfigFields} from '../lib/native-agents.js';
+import {apply} from '../index.js';
+import {seal} from '../lib/core.js';
 const make=(n)=>({version:2,createdAt:'2026-12-15T00:00:00Z',scope:['agents'],domainStatus:{agents:'complete'},providers:[],agents:[{id:'a',config:{memory:{token_budget:n}},files:{}}]});
 test('native config-only restore appears in plan and respects priority and selection',()=>{
   const options={domains:['agents'],nativeConfig:true,mode:'merge'};
@@ -49,5 +51,21 @@ test('native failure compensates, and private agents are rejected before mutatio
     await assert.rejects(applySnapshotToHost(ctx,make(200),opts),/回读校验不一致/);
     assert.equal(value,100);assert.equal((await createSyncJournal(root).read()).state,TX_STATES.ROLLED_BACK);
     priv=true;const prev=calls;await assert.rejects(applySnapshotToHost(ctx,make(200),opts),/普通用户助手/);assert.equal(calls,prev);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('explicit offline restore RPC routes config-only change through SDK and reports live success',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-native-rpc-'));
+  try{
+    let value=100;const routes={};
+    await apply({dataDir:root,agents:{list:async()=>({agents:[{id:'a'}]}),config:async()=>({config:{memory:{token_budget:value}}}),updateConfig:async({partial})=>{value=partial.memory.token_budget;return {ok:true};}},routes:{register:async fn=>fn({get:(p,h)=>{routes[p]=h;},post:(p,h)=>{routes[p]=h;}})}});
+    const rpc=(method,params)=>routes['/rpc']({req:{json:async()=>({method,params})},json:x=>x});
+    const password='test-only-password-123456';
+    const envelope=await seal(make(200),password);
+    const preview=await rpc('restore.preview',{source:'offline',envelope,password,mode:'remote',domains:['agents'],hostHome:join(root,'missing')});
+    assert.equal(preview.ok,true);assert.equal(preview.hostCompatible,true);
+    assert(preview.items.some(x=>x.id==='restore-agent-config:'+JSON.stringify(['a','memory'])));
+    const report=await rpc('restore.commit',{planId:preview.planId,decisions:{}});
+    assert.equal(report.ok,true);assert.equal(report.report.effectMode,'LIVE');assert.equal(value,200);
   }finally{await rm(root,{recursive:true,force:true});}
 });

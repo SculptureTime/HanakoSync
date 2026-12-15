@@ -1023,15 +1023,19 @@ export async function apply(ctx) {
         items = items.filter(x => targetWriteDomains.includes(x.domain));
       }
 
+      let nativeMixed=false;
       if(b.source && mode!=='local'){
         const scope=restoreScope(compatibility,domains,cloudSnapshot);
         const filePlan=fileRestorePlan({...b,mode,mergePriority},localSnapshot,cloudSnapshot,compatibility,scope.writable);
         items=[...items.filter(x=>!['agents','skills'].includes(x.domain)),...filePlan.items];
         blockedDomains.push(...filePlan.nativeBlocked);
-        if(filePlan.nativeAgentChanges.length&&(targetWriteDomains.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length))blockedDomains.push({domain:'agents',reason:'原生配置与文件恢复需分开确认'});
+        nativeMixed=Boolean(filePlan.nativeAgentChanges.length&&(targetWriteDomains.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length));
+        if(nativeMixed)blockedDomains.push({domain:'agents',reason:'原生配置与文件恢复需分开确认'});
         if(mode==='merge')targetWriteDomains=[...new Set([...targetWriteDomains.filter(d=>!['agents','skills'].includes(d)),...filePlan.changedDomains,...(mergePriority==='manual'?filePlan.items.map(x=>x.domain):[])])];
       }
-      const writableCheck = mode === 'remote' && targetWriteDomains.length === 0
+      const writableCheck = nativeMixed && readOnlyChoices
+        ? {ok:false,unsupported:['agents'],reason:'原生助手配置与文件恢复需分开确认；请单独选择助手并排除其他写入项目'}
+        : mode === 'remote' && targetWriteDomains.length === 0
         ? {ok: false, unsupported: domains, reason: '没有可恢复的数据域：' + compatibility.reason}
         : mode === 'local' || targetWriteDomains.length === 0
         ? {ok: true, unsupported: [], reason: compatibility.reason}

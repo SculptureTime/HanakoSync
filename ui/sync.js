@@ -567,7 +567,7 @@ function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确
 
 async function refreshBackupsList() {
   const r = await req('backups.list');
-  setSelectOptions($('backup-list'), (r.backups || []).map((b) => new Option(b.createdAt + ' · ' + b.reason + '（' + b.fileCount + ' 文件）', b.id)), '暂无历史备份');
+  setSelectOptions($('backup-list'), (r.backups || []).map((b) => new Option(b.createdAt + ' · ' + b.reason + '（' + (b.nativeAgentCount ? b.nativeAgentCount + ' 助手原生配置' : b.fileCount + ' 文件') + '）', b.id)), '暂无历史备份');
   updateButtons();
 }
 
@@ -705,7 +705,9 @@ bind('auto-restore',async()=>{
   } else if (rep.noChanges) {
     lines.push('本地与合并结果完全一致，未执行文件写入。');
   } else {
-    lines.push('写入 ' + (rep.filesWritten || rep.writtenFiles || []).length + ' 个文件，删除 ' + (rep.filesDeleted?.length || 0) + ' 个文件');
+    if(rep.effectMode==='LIVE'&&rep.sdkApplied?.length){
+      lines.push('原生配置已恢复并回读校验：' + rep.sdkApplied.length + ' 个助手，无需重启。');
+    }else lines.push('写入 ' + (rep.filesWritten || rep.writtenFiles || []).length + ' 个文件，删除 ' + (rep.filesDeleted?.length || 0) + ' 个文件');
     if (rep.backupId) {
       lines.push('已生成加密回滚备份：' + rep.backupId);
     }
@@ -713,8 +715,8 @@ bind('auto-restore',async()=>{
       lines.push('提示：文件已写入并校验，需重启宿主确认配置生效。');
     }
     for (const warning of rep.warnings || []) lines.push('注意：' + warning);
-    for (const blocked of rep.blockedDomains || []) lines.push('跳过：' + blocked.domain + '（' + blocked.reason + '）');
   }
+  for (const blocked of [...(rep.blockedDomains || []),...(r.merge?.blockedDomains || [])]) lines.push('跳过：' + blocked.domain + '（' + blocked.reason + '）');
   $('restore-result').textContent=lines.join('\n');
   await refreshBackupsList().catch(() => {});
   toast(r.mode === 'local' ? '已按「以本地为准」保留本地数据' : rep.noChanges ? '无差异，无需写入宿主' : '恢复完成' + (rep.restartRecommended ? '，建议重启宿主' : ''), 'success');
