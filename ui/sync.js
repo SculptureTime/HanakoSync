@@ -168,7 +168,7 @@ function updateSourceUi() {
 }
 $('restore-source').addEventListener('change',updateSourceUi);
 function renderSourceInventory(r) {
-  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置',skills:'Skills 脚本',extensions:'扩展配置',sessions:'聊天记录'};
+  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置',skills:'Skills 脚本',extensions:'扩展清单',sessions:'聊天记录'};
   const root=$('source-inventory');root.replaceChildren();sourceRows=[];
   const isBackup=$('restore-source').value==='backup';
   const check=(label,disabled=false)=>{
@@ -378,6 +378,7 @@ function renderDomain(d) {
   // detailToolbar(d,body,()=>renderDomain(d)); // [legacy] 移除重复全选按钮
   if(inventoryCaps[d]?.write===false){body.append(node('p','domain-note','当前仅支持备份，不支持自动恢复'));}
   if(d==='sessions'){body.append(node('p','domain-note','这里只展示会话名称，同步时读取正文'));}
+  if(d==='extensions'){body.append(action('查看远端安装差异',async()=>{try{const r=await req('extensions.plan',{...inputs(),selection:selection()});const detail=node('div','domain-note');detail.textContent='本地：'+(r.localStatus||'未知')+' · 远端：'+(r.remoteStatus||'未知');const labels={install:'待安装',version:'版本不同',enabled:'启用状态不同',source:'市场来源不同',review:'安装类型/范围不同', 'local-only':'仅本地'};for(const x of r.items||[])detail.append(node('p','', (labels[x.action]||x.action)+'：'+x.id+'（'+(x.local||'无')+' → '+(x.remote||'无')+'）'));if(!r.items?.length)detail.append(node('p','','没有发现安装清单差异'));body.append(detail);}catch(e){toast(e.message,'error');}}));}
   const list=node('div','detail-scroll');
   if(entries(d).length>30){
     const search=node('input','detail-search');search.type='search';search.placeholder='搜索项目';search.oninput=()=>{const q=search.value.toLowerCase();for(const e of list.children)e.hidden=!e.textContent.toLowerCase().includes(q);};body.append(search);

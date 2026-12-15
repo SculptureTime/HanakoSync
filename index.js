@@ -34,6 +34,7 @@ const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills']);
 import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint,normalizeSelection,hasSelection,projectSelection,selectedWriteTarget,nativeRestorePlan,planFileRestore} from './lib/merge.js';
 import {runResourceIoProbe} from './lib/resource-probe.js';
 import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
+import {extensionInstallPlan} from './lib/extension-inventory.js';
 
 const DOMAIN_EFFECT_MODES = Object.freeze({
   providers: 'RESTART_REQUIRED',
@@ -308,6 +309,7 @@ export async function apply(ctx) {
         conflicts: mergeResult.conflicts,
         skippedIds: mergeResult.skippedIds,
         blockedDomains: mergeResult.blockedDomains,
+        extensionPlan,
         localWriteNeeded: mergeResult.localWriteNeeded,
         remoteWriteNeeded: mergeResult.remoteWriteNeeded,
       },
@@ -482,7 +484,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.14'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.15'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -727,6 +729,12 @@ export async function apply(ctx) {
       const s=await openSnapshot(remote.envelope,b.password);
       return {envelope:remote.envelope,sha:remote.sha,...await describeRestoreSource(s,b)};
     });
+    route('extensions.plan',async b=>{
+      const remote=await github(b).read();if(!remote)throw new SyncError('GitHub 仓库暂无备份');
+      const backup=await openSnapshot(remote.envelope,b.password);
+      const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions'],hostHome:b.hostHome});
+      return {items:extensionInstallPlan(projectSelection(local,b.selection).extensions,projectSelection(backup,b.selection).extensions),localStatus:local.domainStatus?.extensions,remoteStatus:backup.domainStatus?.extensions};
+    });
     route('pull', async (b) => {
       const r = await github(b).read();
       if (!r) {
@@ -736,7 +744,7 @@ export async function apply(ctx) {
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
       const local = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
       const left=projectSelection(local,b.selection), right=projectSelection(s,b.selection);
-      return {exists: true, sha: r.sha, envelope: r.envelope, snapshot: summary(right), diff: diff(left, right), domainDiff: diffDomains(left, right)};
+      return {exists: true, sha: r.sha, envelope: r.envelope, snapshot: summary(right), diff: diff(left, right), domainDiff: diffDomains(left, right), extensionPlan:domains.includes('extensions')?extensionInstallPlan(left.extensions,right.extensions):[]};
     });
 
     // 强制覆盖上传：仅允许 complete 状态的数据域覆盖远端，partial/failed/excluded/unsupported 保留远端
@@ -949,6 +957,7 @@ export async function apply(ctx) {
       const writableCheck = mergeResult.localWriteNeeded
         ? domainsWritableOnHost(compatibility, mergeResult.localWritableDomains)
         : {ok: true, unsupported: [], reason: compatibility.reason};
+      const extensionPlan=domains.includes('extensions')?extensionInstallPlan(projectSelection(localSnapshot,b.selection).extensions,projectSelection(mergeResult.remoteTarget,b.selection).extensions):[];
       const localFingerprint = snapshotFingerprint(localSnapshot);
       const expectedSha = remoteRead?.sha || null;
       const planId = storePlan({
@@ -1152,7 +1161,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.14',
+            version: '0.2.15',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

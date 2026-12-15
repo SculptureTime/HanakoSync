@@ -12,13 +12,15 @@ import {
   restoreNativeModelFields,
 } from '../lib/host/adapter.js';
 
+import {collectExtensionInventory} from '../lib/extension-inventory.js';
+
 const SEALED_PREFIX = 'HANA-SECRET-';
 const SUPPORTED_CATALOG_VERSIONS = new Set([1, 2]);
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 1024 * 1024;
 const AGENT_TEXT_FILES = ['config.yaml', 'identity.md', 'AGENTS.md', 'AGENTS.public.md', 'description.md'];
 const FORBIDDEN_SECRET_FILE_RE = /(^\.api_key$|^\.env(\..+)?$|\.key$|\.pem$|^credentials(\..+)?$|^auth\.json$)/i;
-const FORBIDDEN_HOST_PREFIXES = ['security/', 'auth.json', 'data-epoch.json', 'node-key.json', 'server-node.json', 'server-info.json', 'extensions/installs.json'];
+const FORBIDDEN_HOST_PREFIXES = ['security/', 'auth.json', 'data-epoch.json', 'node-key.json', 'server-node.json', 'server-info.json', 'extensions/installs.json','extensions/studio-installs.json','extensions/studio-local-installs.json','extensions/market-sources.json'];
 
 function sha256(buf) {
   return createHash('sha256').update(buf).digest('hex');
@@ -514,24 +516,10 @@ async function handleCollect(req) {
   }
 
   if (domainSet.has('extensions')) {
-    const installsPath = join(hostHome, 'extensions', 'installs.json');
-    if (await pathExists(installsPath)) {
-      const buf = await readFile(installsPath);
-      fileHashes['extensions/installs.json'] = sha256(buf);
-      const parsed = JSON.parse(buf.toString('utf8'));
-      const rawRecords = parsed?.records && typeof parsed.records === 'object' ? Object.values(parsed.records) : [];
-      const items = [];
-      for (const rec of rawRecords) {
-        const clean = sanitizePortableExtensionRecord(rec);
-        if (clean && clean.id !== 'hanako-sync') {
-          items.push(clean);
-        }
-      }
-      items.sort((a, b) => a.id.localeCompare(b.id));
-      result.extensions = items;
-    }
-    domainStatus.extensions = 'complete';
-    domainMeta.extensions = {sourceMode: 'runtime-complete', effectMode: 'UNSUPPORTED', count: result.extensions.length};
+    const inventory=await collectExtensionInventory(hostHome);
+    result.extensions=inventory.items;
+    domainStatus.extensions=inventory.status;
+    domainMeta.extensions={sourceMode:'runtime-inventory',effectMode:'UNSUPPORTED',count:inventory.items.length,sources:inventory.sources,warnings:inventory.warnings};
   }
 
   if (domainSet.has('skills')) {
