@@ -60,3 +60,33 @@ test('orphan shards after interrupted upload cannot block a fresh retry',async()
   assert(freshOne.every(id=>!freshTwo.includes(id)));
   assert.deepEqual(await openSnapshot(JSON.stringify(two),password),snapshot(1));
 });
+
+test('shards support raw snapshots over the old 8 MiB limit and preserve UTF-8 boundaries',async()=>{
+  const s=snapshot();
+  s.sessions[0].messages=[{id:'huge',content:'中文🙂abc'.repeat(900000)}];
+  assert(Buffer.byteLength(JSON.stringify(s))>8*1024*1024);
+  await assert.rejects(seal(s,password),/快照过大/);
+  const encrypted=await seal(s,password,{shardSessions:true});
+  assert.deepEqual(await openSnapshot(encrypted,password),s);
+});
+test('failed shard upload leaves the prior root intact, and a retry publishes a complete root',async()=>{
+  let seq=0,fail=false;const files=new Map();
+  const fetch=async(url,opt)=>{
+    const path=url.split('/contents/')[1];if(!path)return Response.json({private:true,default_branch:'main'});
+    const old=files.get(path);
+    if(opt.method==='PUT'){
+      if(fail&&path==='hanako-sync.v1.enc')return new Response(null,{status:503});
+      const body=JSON.parse(opt.body);if((body.sha??null)!==(old?.sha??null))return new Response(null,{status:409});
+      const sha='sha-'+(++seq);files.set(path,{sha,content:body.content});return Response.json({content:{sha}});
+    }
+    return old?Response.json({...old,type:'file',encoding:'base64',size:Buffer.from(old.content,'base64').length}):new Response(null,{status:404});
+  };
+  const gh=client('owner/private','fake-token-123456789',fetch);
+  const initial=await seal(snapshot(),password,{shardSessions:true});const first=await gh.write(initial,null);
+  fail=true;await assert.rejects(gh.write(await seal(snapshot(1),password,{shardSessions:true,previousEnvelope:initial}),first.sha));
+  assert.equal((await gh.read()).sha,first.sha);
+  assert.deepEqual(await openSnapshot((await gh.read()).envelope,password),snapshot());
+  fail=false;const retry=await seal(snapshot(1),password,{shardSessions:true,previousEnvelope:initial});
+  const next=await gh.write(retry,first.sha);assert.notEqual(next.sha,first.sha);
+  assert.deepEqual(await openSnapshot((await gh.read()).envelope,password),snapshot(1));
+});
