@@ -550,7 +550,7 @@ async function handleCollect(req) {
   return result;
 }
 
-function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKeys = true, replace = false, preserveLocalModels = false} = {}) {
+function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKeys = true, replace = false, preserveLocalModels = false, restoreFields = false} = {}) {
   const existingCatalogVersion = existingObj && typeof existingObj.catalogVersion === 'number' ? existingObj.catalogVersion : 2;
   if (!SUPPORTED_CATALOG_VERSIONS.has(existingCatalogVersion)) {
     throw new Error('目标 provider-catalog.json catalogVersion 不受支持：' + String(existingCatalogVersion));
@@ -565,12 +565,15 @@ function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKey
     if (isProtectedProvider(p.id, p) || isProtectedProvider(p.id, p.extra) || isProtectedProvider(p.id, prev)) continue;
     // A legacy SDK-only projection has no reliable catalog configuration.
     if (!Object.hasOwn(origProviders, p.id) && !p.baseUrl && !p.api) continue;
-    const merged = {...prev, ...sanitizeProviderExtra(p.extra)};
-    if (p.baseUrl) {
-      merged.base_url = p.baseUrl;
+    const merged = {...prev};
+    if (restoreFields) for(const key of Object.keys(sanitizeProviderExtra(prev))) delete merged[key];
+    Object.assign(merged,sanitizeProviderExtra(p.extra));
+    if (p.baseUrl || restoreFields) {
+      delete merged.baseUrl;
+      if(p.baseUrl)merged.base_url = p.baseUrl;else delete merged.base_url;
     }
-    if (p.api) {
-      merged.api = p.api;
+    if (p.api || restoreFields) {
+      if(p.api)merged.api = p.api;else delete merged.api;
     }
     if (typeof p.enabled === 'boolean') {
       merged.enabled = p.enabled;
@@ -589,8 +592,9 @@ function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKey
         const prior = priorModels.get(mid);
         const spec = sanitizeModelSpec({...specs[mid], id: mid});
         if (spec) delete spec.id;
-        if (prior && typeof prior === 'object') return {...prior, ...(spec || {}), id: mid};
-        return spec && Object.keys(spec).length > 0 ? {...spec, id: mid} : mid;
+        if(!ids.includes(mid))return prior;
+        const next=restoreNativeModelFields(prior,spec||{},restoreFields);
+        return Object.keys(next).length ? {...next,id:mid} : mid;
       });
     }
     nextProviders[p.id] = merged;
@@ -679,6 +683,7 @@ async function handleApply(req) {
       includeKeys: req.includeKeys !== false,
       replace: req.replace === true,
       preserveLocalModels: req.reason === 'restore-remote' || req.reason === 'restore-merge',
+      restoreFields: req.restoreDefaults === true && snapshot.version === 2 && snapshot.domainStatus?.providers === 'complete' && req.reason === 'restore-merge',
     });
     const localPlugins = await readProviderPlugins(hostHome);
     for (const p of snapshot.providers) {
@@ -718,9 +723,10 @@ async function handleApply(req) {
         const next = restoreNativeModelFields(prior,spec||{},authoritative);
         return Object.keys(next).length ? {...next,id:mid} : mid;
       });
-      const definition = {...previous,id:p.id,displayName:p.extra?.displayName || previous.displayName || p.id,
-        authType:previous.authType || 'api-key',defaultBaseUrl:p.baseUrl || previous.defaultBaseUrl || '',
-        defaultApi:p.api || previous.defaultApi || 'openai-completions',models};
+      const exactProvider=req.restoreDefaults===true && snapshot.domainStatus?.providers==='complete' && p.extra?.localProviderPlugin===true && req.reason==='restore-merge';
+      const definition = {...previous,id:p.id,displayName:p.extra?.displayName || (exactProvider?p.id:previous.displayName) || p.id,
+        authType:previous.authType || 'api-key',defaultBaseUrl:exactProvider?(p.baseUrl||''):(p.baseUrl || previous.defaultBaseUrl || ''),
+        defaultApi:exactProvider?(p.api||'openai-completions'):(p.api || previous.defaultApi || 'openai-completions'),models};
       const manifest = plugin?.manifest || {id:storageId,type:'provider-plugin',schemaVersion:1,provider:p.id};
       for (const [rel,value,hash] of [[manifestRel,manifest,plugin?.manifestHash??null],[definitionRel,definition,plugin?.definitionHash??null]]) {
         const buf=Buffer.from(JSON.stringify(value,null,2)+'\n','utf8');

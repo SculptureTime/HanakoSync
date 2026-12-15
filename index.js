@@ -315,7 +315,11 @@ export async function apply(ctx) {
 
     if (mode === 'merge') {
       const baseState = !b.source && b.repo ? await syncState.load(b.repo) : null;
-      const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority, decisions, selection:b.selection});
+      const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority, decisions:mergePriority==='manual'?decisions:{}, selection:b.selection,restoreMerge:true});
+      const allowedScope = restoreScope(compatibility,domains,cloudSnapshot);
+      mergeResult.localWritableDomains = mergeResult.localWritableDomains.filter(d=>allowedScope.writable.includes(d));
+      mergeResult.blockedDomains.push(...allowedScope.blocked);
+      mergeResult.localWriteNeeded=mergeResult.localWritableDomains.length>0;
       if (!mergeResult.localWriteNeeded) {
         return {
           mode,
@@ -346,14 +350,19 @@ export async function apply(ctx) {
       if (!writableCheck.ok) {
         throw new SyncError(writableCheck.reason);
       }
-      const report = await applySnapshotToHost(ctx, selectedWriteTarget(mergeResult.localTarget,localSnapshot,b.selection), {
+      const target = selectedWriteTarget(mergeResult.localTarget,localSnapshot,b.selection);
+      const sourceIds=new Set(projectSelection(cloudSnapshot,b.selection).providers.map(p=>p.id));
+      target.providers=target.providers.filter(p=>sourceIds.has(p.id));
+      target.providerFiles={};
+      const report = await applySnapshotToHost(ctx, target, {
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
         domains: mergeResult.localWritableDomains,
         includeKeys: b.includeKeys !== false,
-        replace: !b.source && !hasSelection(b.selection),
+        replace: false,
         expectedHashes: localSnapshot._runtimeMeta?.fileHashes || {},
         expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
+        restoreDefaults: true,
         reason: 'restore-merge',
         writeHook: b.writeHook || null,
         rollbackHook: b.rollbackHook || null,
@@ -399,7 +408,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.9'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.10'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -921,17 +930,18 @@ export async function apply(ctx) {
       let blockedDomains = [];
       let previewSummary = summary(cloudSnapshot);
       let targetWriteDomains = domains;
-      const readOnlyChoices = mode !== 'merge';
+      const readOnlyChoices = mode !== 'merge' || mergePriority !== 'manual';
 
       if (mode === 'local') {
         previewSummary = summary(projectSelection(localSnapshot,b.selection));
         targetWriteDomains = [];
       } else if (mode === 'merge') {
-        const merged = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority,selection:b.selection});
-        items = merged.planItems;
-        blockedDomains = merged.blockedDomains;
+        const merged = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority,selection:b.selection,restoreMerge:true});
+        const scope=restoreScope(compatibility,domains,cloudSnapshot);
+        items = merged.planItems.filter(x=>scope.writable.includes(x.domain));
+        blockedDomains = [...merged.blockedDomains,...scope.blocked];
         previewSummary = summary(merged.localTarget);
-        targetWriteDomains = merged.localWritableDomains;
+        targetWriteDomains = [...new Set([...merged.localWritableDomains,...(mergePriority==='manual'?items.map(x=>x.domain):[])])].filter(d=>scope.writable.includes(d));
       } else {
         const merged = mergeSnapshots(localSnapshot, localSnapshot, cloudSnapshot, {strategy: 'remote',selection:b.selection});
         const target = selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection);
@@ -1060,7 +1070,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.9',
+            version: '0.2.10',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

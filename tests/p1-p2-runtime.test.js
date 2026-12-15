@@ -7,7 +7,7 @@ import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {runRuntimeApply,runRuntimeCollect,runRuntimeRollback} from '../lib/runtime-runner.js';
 import {applySnapshotToHost,createSyncJournal,createEncryptedBackupStore,TX_STATES} from '../lib/host-store.js';
-import {nativeRestorePlan} from '../lib/merge.js';
+import {nativeRestorePlan,mergeSnapshots,selectedWriteTarget} from '../lib/merge.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -384,4 +384,63 @@ test('v0.2.8: restoring native model defaults matches preview and preserves unre
     await runRuntimeApply(ctx,{hostHome,domains:['providers'],snapshot:target,restoreDefaults:true});
     assert.equal(JSON.parse(await readFile(join(hostHome,definitionRel),'utf8')).models[0].maxOutput,262144);
   } finally {await rm(work,{recursive:true,force:true});}
+});
+
+
+test('v0.2.10 native and catalog merge writes selected missing fields, respects selection and rolls back',async()=>{
+  const work=await mkdtemp(join(tmpdir(),'hanako-field-conflict-'));
+  const hostHome=join(work,'host'),dataDir=join(work,'app-data');
+  const mr='provider-plugins/sync-test/manifest.json',dr='provider-plugins/sync-test/providers/sync-test.json';
+  try{
+    await mkdir(dataDir,{recursive:true});
+    await mkdir(dirname(join(hostHome,dr)),{recursive:true});
+    await writeFile(join(hostHome,mr),JSON.stringify({id:'sync-test',type:'provider-plugin',schemaVersion:1,provider:'sync-test'}));
+    const native={id:'sync-test',displayName:'sync-test',authType:'api-key',defaultBaseUrl:'https://example.com/v1',defaultApi:'openai-completions',
+      models:[{id:'123',context:32768,maxOutput:262144,image:false,hostPrivateMarker:'preserve'},{id:'local-only',context:2048},{id:'unchecked',context:4096}]};
+    const catalog={catalogVersion:2,providers:{'sync-test':{api_key:'local-key',headers:{A:'local'}},builtin:{base_url:'https://example.net/v1',api:'openai-completions',models:[{id:'123',maxOutput:262144},{id:'other',context:2048}]}}};
+    await writeFile(join(hostHome,dr),JSON.stringify(native));
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify(catalog));
+    const ctx=createRealWorkerCtx(dataDir);
+    const collected=await runRuntimeCollect(ctx,{hostHome,domains:['providers'],includeKeys:['sync-test']});
+    const local={version:2,scope:['providers'],createdAt:'2026-12-15T00:00:00Z',domainStatus:{providers:'complete'},
+      providers:collected.providers.map(({id,models,baseUrl,api,extra,modelSpecs,apiKey})=>({id,models,baseUrl,api,extra,modelSpecs,...(apiKey===undefined?{}:{apiKey})}))};
+    const backup=structuredClone(local);
+    const n=backup.providers.find(p=>p.id==='sync-test'),b=backup.providers.find(p=>p.id==='builtin');
+    n.models=['123','backup-only','unchecked'];n.modelSpecs={'123':{context:1048576,image:true,reasoning:true},'backup-only':{context:512},unchecked:{context:999}};
+    n.extra.headers={B:'backup'};
+    delete n.apiKey;
+    b.models=['123'];b.modelSpecs={'123':{reasoning:true}};
+    const selection={models:[['sync-test','unchecked']]};
+    const before=await readFile(join(hostHome,dr),'utf8');
+    const beforeCatalog=await readFile(join(hostHome,'provider-catalog.json'),'utf8');
+    for(const strategy of ['local','remote','manual']){
+      let opts={strategy,restoreMerge:true,selection};
+      let result=mergeSnapshots(null,local,backup,opts);
+      if(strategy==='manual'){
+        const decisions=Object.fromEntries(result.conflicts.map(x=>[x.id,x.title.endsWith('maxOutput')?'remote':'local']));
+        result=mergeSnapshots(null,local,backup,{...opts,decisions});
+      }
+      const target=selectedWriteTarget(result.localTarget,local,selection);
+      const applied=await runRuntimeApply(ctx,{hostHome,domains:['providers'],snapshot:target,restoreDefaults:true,reason:'restore-merge',expectedHashes:collected.fileHashes});
+      const after=JSON.parse(await readFile(join(hostHome,dr),'utf8'));
+      const model=after.models.find(m=>m.id==='123');
+      const cat=JSON.parse(await readFile(join(hostHome,'provider-catalog.json'),'utf8'));
+      const builtin=cat.providers.builtin.models.find(m=>m.id==='123');
+      assert.equal(model.context,strategy==='remote'?1048576:32768);
+      assert.equal(model.maxOutput,strategy==='local'?262144:undefined);
+      assert.equal(model.reasoning,strategy==='remote'?true:undefined);
+      assert.equal(model.hostPrivateMarker,'preserve');
+      assert.equal(after.models.find(m=>m.id==='unchecked').context,4096);
+      assert.equal(after.models.find(m=>m.id==='local-only').context,2048);
+      assert.equal(after.models.find(m=>m.id==='backup-only').context,512);
+      assert.equal(builtin.maxOutput,strategy==='local'?262144:undefined);
+      assert.equal(builtin.reasoning,strategy==='remote'?true:undefined);
+      assert.equal(cat.providers.builtin.models.find(m=>m.id==='other').context,2048);
+      assert.deepEqual(cat.providers['sync-test'].headers,strategy==='remote'?{B:'backup'}:{A:'local'});
+      assert.equal(cat.providers['sync-test'].api_key,'local-key');
+      await runRuntimeRollback(ctx,{hostHome,backupId:applied.backupId});
+      assert.equal(await readFile(join(hostHome,dr),'utf8'),before);
+      assert.equal(await readFile(join(hostHome,'provider-catalog.json'),'utf8'),beforeCatalog);
+    }
+  }finally{await rm(work,{recursive:true,force:true});}
 });

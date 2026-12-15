@@ -642,7 +642,7 @@ test('v0.1.10-5: push.preview and push.commit enforce two-phase confirmation and
 });
 
 
-test('v0.2.9: one-way merge requires explicit strategy and both priorities retain unique model fields', async () => {
+test('v0.2.10: one-way merge requires explicit strategy and missing fields follow priority', async () => {
   const dev=await setupFakeHost('hanako-restore-priority-');
   try{
     const rpc=await mountApp(dev);
@@ -658,14 +658,15 @@ test('v0.2.9: one-way merge requires explicit strategy and both priorities retai
     assert.equal(direct.ok,false);
     assert.match(direct.error,/明确选择/);
     for(const [strategy,context,image,url] of [['local',32768,true,'https://example.com/v1'],['remote',1048576,false,'https://example.org/v1']]){
-      const res=mergeSnapshots(null,local,backup,{strategy});
+      const res=mergeSnapshots(null,local,backup,{strategy,restoreMerge:true});
       const p=res.localTarget.providers[0];
       assert.equal(p.baseUrl,url);
       assert.equal(p.modelSpecs.m.context,context);
       assert.equal(p.modelSpecs.m.image,image);
-      assert.equal(p.modelSpecs.m.maxOutput,262144);
-      assert.equal(p.modelSpecs.m.reasoning,true);
+      assert.equal(p.modelSpecs.m.maxOutput,strategy==='local'?262144:undefined);
+      assert.equal(p.modelSpecs.m.reasoning,strategy==='remote'?true:undefined);
       assert.deepEqual(p.models.sort(),['backup-only','local-only','m']);
+      assert.equal(res.conflicts.filter(x=>x.title.includes('maxOutput')||x.title.includes('reasoning')).length,2);
     }
   }finally{await rm(dev.root,{recursive:true,force:true});}
 });

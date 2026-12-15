@@ -465,7 +465,7 @@ function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确
 
     function updateCounter() {
       if (readOnlyChoices) {
-        $('plan-counter').textContent = '共 ' + items.length + ' 项变更将按所选覆盖模式执行';
+        $('plan-counter').textContent = '共 ' + items.length + ' 项差异将按所选策略处理';
         return;
       }
       let localCount = 0;
@@ -502,7 +502,7 @@ function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确
         titleSpan.textContent = item.title;
         const detailSpan = document.createElement('span');
         detailSpan.className = 'note';
-        detailSpan.textContent = item.detail;
+        detailSpan.textContent = item.detail + (readOnlyChoices && item.kind==='conflict' ? ' · '+(item.defaultChoice==='remote'?'采用'+sourceLabel:'保留本地') : '');
         head.append(titleSpan, detailSpan);
 
         const cols = document.createElement('div');
