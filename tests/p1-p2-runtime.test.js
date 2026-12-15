@@ -62,7 +62,7 @@ test('P1: complete collection reads catalogVersion 2 providers with opt-in keys,
     providers: {
       deepseek: {base_url: 'https://api.deepseek.com', api_key: 'sk-ds-secret', api: 'openai-completions', enabled: true, headers: {'X-Test': '1'}, models: ['deepseek-chat']},
       disabled_p: {base_url: 'https://example.invalid', api_key: 'sk-disabled', api: 'openai-completions', enabled: false, models: ['m1']},
-      'openai-codex-oauth': {models: ['gpt-5'], models_hidden: true},
+      'openai-codex-oauth': {models: ['gpt-5'], models_hidden: true, headers: {Authorization: 'oauth-local-only'}},
     },
     capabilities: {},
     meta: {},
@@ -102,10 +102,11 @@ test('P1: complete collection reads catalogVersion 2 providers with opt-in keys,
     const dis = col.providers.find((p) => p.id === 'disabled_p');
     const oa = col.providers.find((p) => p.id === 'openai-codex-oauth');
     assert.equal(ds.apiKey, 'sk-ds-secret');
-    assert.equal(ds.extra.headers, undefined);
+    assert.deepEqual(ds.extra.headers, {'X-Test': '1'});
     assert.equal(dis.enabled, false);
     assert.equal(dis.apiKey, undefined);
     assert.equal(oa.isOAuth, true);
+    assert.equal(oa.extra.headers, undefined);
     assert.equal(col.agents.length, 1);
     assert.equal(col.agents[0].id, 'hanako');
     assert.equal(col.agents[0].files['AGENTS.md'], '# Hanako Persona\n');
@@ -187,7 +188,7 @@ test('P2: transactional apply updates provider-catalog + agents, skips settings/
     // Overwrite mode must not erase unrelated providers or mutate protected accounts.
     await runRuntimeApply(ctx, {hostHome, domains: ['providers'], replace: true, includeKeys: false,
       snapshot: {providers: [
-        {id: 'deepseek', baseUrl: 'https://api.deepseek.com', api: 'openai-completions', apiKey: 'do-not-restore', models: ['deepseek-chat'], extra: {headers: {Authorization: 'must-not-import'}}},
+        {id: 'deepseek', baseUrl: 'https://api.deepseek.com', api: 'openai-completions', apiKey: 'do-not-restore', models: ['deepseek-chat'], extra: {headers: {Authorization: 'Bearer user-configured-test-secret', 'X-Client': 'custom-client'}}},
         {id: 'custom_login', api: 'openai-completions', models: ['foreign']},
         {id: 'sdk-only', api: '', baseUrl: '', models: ['projection']},
       ]}});
@@ -198,7 +199,7 @@ test('P2: transactional apply updates provider-catalog + agents, skips settings/
     assert.equal(overwritten.providers.deepseek.api_key, 'sk-cloud');
     assert.equal(overwritten.providers.deepseek.customField, 'keep-local');
     assert.equal(overwritten.providers.deepseek.models[0].customLocal, true);
-    assert.equal(overwritten.providers.deepseek.headers, undefined);
+    assert.deepEqual(overwritten.providers.deepseek.headers, {Authorization: 'Bearer user-configured-test-secret', 'X-Client': 'custom-client'});
     assert.equal(overwritten.providers['sdk-only'], undefined);
     assert.equal(await readFile(join(hostHome, 'agents', 'yaoyao', 'AGENTS.md'), 'utf8'), '# Yaoyao\n');
     assert(res.skipped.some((s) => s.domain === 'settings' && s.reason.includes('OFFLINE_REQUIRED')));

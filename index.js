@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {defineApp} from './vendor/hana-sdk/dist/app-contract/server-client.js';
 import {collect,seal,openSnapshot,summary,diff,diffDomains,SyncError,listModels,hostFailure,errorMetadata,normalizeDomains} from './lib/core.js';
-import {client} from './lib/github.js';
+import {client,normalizeRepository} from './lib/github.js';
 import {createConnectionStore} from './lib/connection-store.js';
 import {
   DEFAULT_SELECTED_DOMAINS,
@@ -369,7 +369,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.3'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.4'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -587,7 +587,7 @@ export async function apply(ctx) {
 
     route('list', async (b) => {
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
-      const s = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
+      const s = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome, sessionListOnly: true});
       const host = await inspectHostStatus(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
       return {snapshot: summary(s), host};
     });
@@ -955,11 +955,12 @@ export async function apply(ctx) {
         if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.method !== 'string' || !handlers.has(body.method)) {
           return respond({ok: false, error: '不支持的 RPC 方法'}, 400);
         }
-        const params = body.params ?? {};
+        let params = body.params ?? {};
         if (typeof params !== 'object' || Array.isArray(params)) {
           return respond({ok: false, error: 'RPC 参数必须是对象'}, 400);
         }
         try {
+          if (typeof params.repo === 'string' && params.repo.trim()) params = {...params, repo: normalizeRepository(params.repo)};
           return respond({ok: true, ...(await handlers.get(body.method)(params))});
         } catch (e) {
           return respond({ok: false, error: e instanceof SyncError ? e.message : '操作 ' + body.method + '：' + hostFailure(e)}, 400);
@@ -977,7 +978,7 @@ export async function apply(ctx) {
     const asText = (obj) => ({content: [{type: 'text', text: JSON.stringify(obj, null, 2)}]});
     const resolveAssistantDomains = (args = {}) => {
       const allowSensitive = args?.includeSensitiveDomains === true;
-      const requested = args?.domains !== undefined ? normalizeDomains(args.domains) : [...DEFAULT_SELECTED_DOMAINS];
+      const requested = args?.domains !== undefined ? normalizeDomains(args.domains) : DEFAULT_SELECTED_DOMAINS.filter(d => !ASSISTANT_SENSITIVE_DOMAINS.has(d));
       const allowed = [];
       const excludedSensitive = [];
       for (const d of requested) {
@@ -1004,7 +1005,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.3',
+            version: '0.2.4',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

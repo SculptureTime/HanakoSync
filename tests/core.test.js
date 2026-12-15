@@ -11,3 +11,26 @@ test('SDK transport required and no implicit direct fetch',()=>{assert.throws(()
 test('diagnostics does not call credentials or network',async()=>{const routes={};await apply({routes:{register:async f=>f({get:(p,h)=>routes[p]=h,post:(p,h)=>routes[p]=h})},models:{list:async(...args)=>{assert.equal(args.length,0);return {models:[{id:'m',provider:'test',secret:'fake-value'}]}}},bus:{request:async(name)=>{assert.equal(name,'app:capabilities');return {capabilities:[]}}}});const r=await routes['/rpc']({req:{json:async()=>({method:'diagnostics'})},json:x=>x});assert.equal(r.ok,true);assert.equal(r.diagnostics.modelCount,1);assert(!JSON.stringify(r).includes('fake-value'));});
 
 test('diagnostics survives denied model permission and still reports capability status',async()=>{const routes={};await apply({routes:{register:async f=>f({get:(p,h)=>routes[p]=h,post:(p,h)=>routes[p]=h})},models:{list:async()=>{throw Error('permission denied sensitive-example')}},bus:{request:async(name)=>{assert.equal(name,'app:capabilities');return {capabilities:[{capability:'app/models.read',status:'denied',enforcement:'hard'}]}}}});const r=await routes['/rpc']({req:{json:async()=>({method:'diagnostics'})},json:x=>x});assert.equal(r.ok,true);assert.equal(r.diagnostics.checks.models.ok,false);assert.equal(r.diagnostics.capabilities[0].status,'denied');assert(!JSON.stringify(r).includes('sensitive-example'));});
+
+import {mergeSnapshots} from '../lib/merge.js';
+import {sanitizeProviderExtra} from '../lib/host/adapter.js';
+test('custom headers survive encryption and merge without plaintext in previews',async()=>{
+ const headers={Authorization:'Bearer user-manual-secret-12345','X-Api-Key':'sk-user-header-secret-12345','X-Custom':'custom-value'};
+ const make=(h)=>({version:2,createdAt:'2026-12-12T00:00:00Z',scope:['providers'],domainStatus:{providers:'complete'},providers:[{id:'test',models:['m'],baseUrl:'https://example.invalid',api:'openai',extra:{headers:h}}]});
+ assert.deepEqual(sanitizeProviderExtra({headers}).headers,headers);
+ const local=make(headers),base=make({Authorization:'old-header'}),remote=make({Authorization:'remote-header-secret', 'X-Custom':'other'});
+ const encrypted=await seal(local,pw);assert(!encrypted.includes(headers.Authorization));assert.deepEqual(await openSnapshot(encrypted,pw),local);
+ const merged=mergeSnapshots(base,local,remote,{strategy:'local'});assert.equal(merged.localTarget.providers[0].extra.headers.Authorization,headers.Authorization);
+ for(const secret of [headers.Authorization,headers['X-Api-Key'],'remote-header-secret','custom-value']) assert(!JSON.stringify({items:merged.planItems,conflicts:merged.conflicts,summary:summary(local),diff:diff(local,remote)}).includes(secret));
+ assert.equal(diff(local,remote)[0].state,'请求头有差异');
+ assert.equal(sanitizeProviderExtra({headers:{Authorization:'HANA-SECRET-1.x'}}).headers,undefined);
+});
+test('lightweight list refresh counts 557 sessions without history; full snapshot still reads content',async()=>{
+ let historyCalls=0,listCalls=0;const sessions=Array.from({length:557},(_,i)=>({sessionId:'s'+i,title:'session '+i}));
+ const ctx={sessions:{list:async()=>{listCalls++;return {sessions};},history:async()=>{historyCalls++;return {messages:[{id:'m',content:'test message'}]};}}};
+ const opts={allowEmpty:true,full:true,domains:['sessions']};const light=await collect(ctx,[],{...opts,sessionListOnly:true});
+ assert.equal(historyCalls,0);assert.equal(listCalls,1);assert.equal(light.sessions.length,0);assert.equal(light.domainStatus.sessions,'partial');assert.equal(summary(light).domains.sessions,557);assert.equal(summary(light).sessionStats.listStatus,'complete');
+ const full=await collect(ctx,[],opts);assert.equal(historyCalls,557);assert.equal(full.sessions.length,557);assert.equal(full.sessions[0].messages[0].content,'test message');
+ const routes={};await apply({...ctx,routes:{register:async f=>f({get:(p,h)=>routes[p]=h,post:(p,h)=>routes[p]=h})}});
+ const res=await routes['/rpc']({req:{json:async()=>({method:'list',params:{domains:['sessions']}})},json:x=>x});assert.equal(res.ok,true);assert.equal(res.snapshot.domains.sessions,557);assert.equal(historyCalls,557);
+});

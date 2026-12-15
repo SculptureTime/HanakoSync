@@ -244,9 +244,10 @@ function normalizeCatalogProvider(id, rawEntry, includeKeySet) {
       }
     }
   }
-  // Only portable allowlisted metadata leaves the catalog. In particular,
-  // arbitrary headers and account-specific fields can contain credentials.
-  const extra = sanitizeProviderExtra(entry);
+  // User-configured headers belong to the encrypted portable snapshot.
+  // Protected OAuth and sealed authentication never leave this device.
+  const extra = sanitizeProviderExtra(entry, {includeHeaders: !isOAuth});
+  if (!isOAuth && !Object.hasOwn(entry, 'headers')) extra.headers = {};
   extra.enabled = entry.enabled !== false;
   if (isOAuth) extra.authType = 'oauth';
   const provider = {

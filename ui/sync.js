@@ -266,12 +266,33 @@ async function refreshBackupsList() {
   updateButtons();
 }
 
+const operationLabels = {
+  list: '正在刷新本地数据（会话仅统计）', sync: '正在处理双向同步', pull: '正在拉取并比较',
+  push: '正在处理上传', export: '正在生成加密备份', inspect: '正在检查密文',
+  'auto-restore': '正在处理恢复', diagnostics: '正在运行自检',
+  'probe-runtime': '正在运行脚本探测', 'probe-resources': '正在验证 ResourceIO',
+};
 function bind(id, f) {
   $(id).onclick = async () => {
     if (busy) {
       return;
     }
     busy = true;
+    const button = $(id);
+    const originalLabel = button.textContent;
+    const started = Date.now();
+    const label = operationLabels[id] || '正在处理：' + originalLabel;
+    $('operation-text').textContent = label;
+    $('operation-elapsed').textContent = '0 秒';
+    $('operation-progress').hidden = false;
+    if (id === 'list') {
+      button.textContent = '正在读取…';
+      $('refresh-state').textContent = '正在加载，请勿重复点击';
+    }
+    const clock = setInterval(() => {
+      $('operation-elapsed').textContent = Math.floor((Date.now() - started) / 1000) + ' 秒';
+    }, 1000);
+    let succeeded = false;
     const fields = [...document.querySelectorAll('input,textarea,select,main button')].filter((x) => x.id !== 'hide');
     const old = fields.map((x) => x.disabled);
     fields.forEach((x) => {
@@ -282,10 +303,17 @@ function bind(id, f) {
       await bootstrap;
       if (!unloading) {
         await f();
+        succeeded = true;
       }
     } catch (e) {
       toast(e.message || '操作失败', 'danger');
     } finally {
+      clearInterval(clock);
+      $('operation-progress').hidden = true;
+      if (id === 'list') {
+        button.textContent = originalLabel;
+        $('refresh-state').textContent = succeeded ? '已刷新 · ' + ((Date.now() - started) / 1000).toFixed(1) + ' 秒' : '刷新失败，原数据保留';
+      }
       fields.forEach((x, i) => {
         x.disabled = old[i];
       });
@@ -319,8 +347,10 @@ bind('list', async () => {
     : '';
   const agentStatsLine = r.snapshot.agentStats ? '\n助手目录候选 ' + r.snapshot.agentStats.directoryCandidates + ' · 已确认同步 ' + r.snapshot.agentStats.selected + ' · 未确认排除 ' + r.snapshot.agentStats.unconfirmed : '';
   const homeLine = '\n真实数据目录：' + (r.snapshot.dataHome?.path || host.hostHome || '未定位') + '（' + (r.snapshot.dataHome?.source || host.source || 'unknown') + '）';
+  const sessionStats = r.snapshot.sessionStats;
+  const sessionLine = sessionStats?.listOnly ? '\n聊天记录：' + (sessionStats.listStatus === 'complete' ? sessionStats.count + ' 个会话（仅列表统计，同步时读取正文）' : '列表读取未完整（' + sessionStats.listStatus + '），当前 ' + sessionStats.count + ' 个') : '';
   const domainStatusLine = r.snapshot.domainStatus
-    ? '\n采集完整度：' + Object.entries(r.snapshot.domainStatus).map(([k, v]) => k + '=' + v).join(' · ')
+    ? '\n采集完整度：' + Object.entries(r.snapshot.domainStatus).map(([k, v]) => k + '=' + (k === 'sessions' && sessionStats?.listOnly && sessionStats.listStatus === 'complete' ? '列表已读取' : v)).join(' · ')
     : '';
   const capSummary = host.domainCapabilities
     ? '\n分域能力与生效：' + Object.entries(host.domainCapabilities).map(([k, v]) => k + '(' + (v.read ? '读' : '-') + '/' + (v.write ? '写' : '仅备份') + ':' + (v.effectMode || '-') + ')').join(' · ')
@@ -328,7 +358,7 @@ bind('list', async () => {
   $('local-summary').textContent = formatDomains(r.snapshot.domains)
     + statsLine + agentStatsLine + homeLine
     + '\n运行通道：' + sdkText + ' · ' + resText + ' · ' + rtText + ' · ' + fsText
-    + domainStatusLine + capSummary;
+    + sessionLine + domainStatusLine + capSummary;
   $('providers').replaceChildren(...r.snapshot.providers.map((p) => {
     const l = document.createElement('label');
     const i = document.createElement('input');
