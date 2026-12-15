@@ -283,3 +283,68 @@ test('v0.2.6: managed historical rollback restores binary bytes and removes new 
     assert.deepEqual(await readFile(avatar), Buffer.from([7,8,9]));
   } finally { await rm(work,{recursive:true,force:true}); }
 });
+
+
+test('v0.2.7: local provider plugin native definitions and catalog credentials collect, restore and rollback together', async () => {
+  const work = await mkdtemp(join(tmpdir(), 'hanako-local-provider-'));
+  const hostHome = join(work,'host'), dataDir = join(work,'app-data');
+  const manifestRel='provider-plugins/sync-test/manifest.json';
+  const definitionRel='provider-plugins/sync-test/providers/sync-test.json';
+  const model = {id:'123',context:1048576,image:true,video:true,audio:true,reasoning:true,maxOutput:65536,thinkingLevels:['off','medium','high'],thinkingLevelMap:{medium:'medium'}};
+  const manifest = {id:'sync-test',type:'provider-plugin',schemaVersion:1,provider:'sync-test'};
+  const native = {id:'sync-test',displayName:'sync-test',authType:'api-key',defaultBaseUrl:'https://example.com/v1',defaultApi:'openai-completions',models:[model]};
+  const catalog = {catalogVersion:2,providers:{'sync-test':{api_key:'test-only-key',headers:{'X-Test':'old'},base_url:'https://example.com/v1',api:'openai-completions'},other:{models:['other-model']}},meta:{}};
+  try {
+    await mkdir(dataDir,{recursive:true});
+    await mkdir(dirname(join(hostHome,definitionRel)),{recursive:true});
+    await writeFile(join(hostHome,manifestRel),JSON.stringify(manifest));
+    await writeFile(join(hostHome,definitionRel),JSON.stringify(native));
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify(catalog));
+    const projection = JSON.stringify({providers:{'sync-test':{models:[{id:'not-source'}]}}});
+    await writeFile(join(hostHome,'models.json'),projection);
+    const ctx=createRealWorkerCtx(dataDir);
+    const col=await runRuntimeCollect(ctx,{hostHome,domains:['providers'],includeKeys:['sync-test']});
+    const p=col.providers.find(p=>p.id==='sync-test');
+    assert.deepEqual(p.models,['123']);
+    assert.equal(p.extra.localProviderPlugin,true);
+    assert.equal(p.apiKey,'test-only-key');
+    assert.deepEqual(p.extra.headers,{'X-Test':'old'});
+    const {id,...params}=model;
+    assert.deepEqual(p.modelSpecs['123'],params);
+    assert(col.fileHashes[manifestRel]);
+    assert(col.fileHashes[definitionRel]);
+    const before=await readFile(join(hostHome,definitionRel),'utf8');
+    const beforeCatalog=await readFile(join(hostHome,'provider-catalog.json'),'utf8');
+    const snapshot={providers:[{...p,baseUrl:'https://example.org/v1',modelSpecs:{'123':{...params,context:32768,image:false}},extra:{...p.extra,headers:{'X-Test':'new'}}}]};
+    await assert.rejects(runRuntimeApply(ctx,{hostHome,domains:['providers'],snapshot,failAtIndex:1}),/ROLLED_BACK/);
+    assert.equal(await readFile(join(hostHome,definitionRel),'utf8'),before);
+    assert.equal(await readFile(join(hostHome,'provider-catalog.json'),'utf8'),beforeCatalog);
+    const applied=await runRuntimeApply(ctx,{hostHome,domains:['providers'],snapshot,expectedHashes:col.fileHashes});
+    const changed=JSON.parse(await readFile(join(hostHome,definitionRel),'utf8'));
+    const changedCatalog=JSON.parse(await readFile(join(hostHome,'provider-catalog.json'),'utf8'));
+    assert.equal(changed.models[0].context,32768);
+    assert.equal(changed.models[0].image,false);
+    assert.equal(changed.models[0].video,true);
+    assert.equal(changed.defaultBaseUrl,'https://example.org/v1');
+    assert.equal(changedCatalog.providers['sync-test'].api_key,'test-only-key');
+    assert.deepEqual(changedCatalog.providers['sync-test'].headers,{'X-Test':'new'});
+    assert.equal(changedCatalog.providers['sync-test'].models,undefined);
+    assert.deepEqual(changedCatalog.providers.other,catalog.providers.other);
+    assert.equal(await readFile(join(hostHome,'models.json'),'utf8'),projection);
+    await runRuntimeRollback(ctx,{hostHome,backupId:applied.backupId});
+    assert.equal(await readFile(join(hostHome,definitionRel),'utf8'),before);
+    assert.equal(await readFile(join(hostHome,'provider-catalog.json'),'utf8'),beforeCatalog);
+    // Restore a custom provider onto a fresh receiving device.
+    const target=join(work,'target');
+    await mkdir(target,{recursive:true});
+    await writeFile(join(target,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    const fresh=await runRuntimeApply(ctx,{hostHome:target,domains:['providers'],snapshot:{providers:[p]}});
+    assert.deepEqual(JSON.parse(await readFile(join(target,manifestRel),'utf8')),manifest);
+    assert.equal(JSON.parse(await readFile(join(target,definitionRel),'utf8')).models[0].context,1048576);
+    assert.deepEqual((await runRuntimeCollect(ctx,{hostHome:target,domains:['providers']})).providers[0].models,['123']);
+    await runRuntimeRollback(ctx,{hostHome:target,backupId:fresh.backupId});
+    await assert.rejects(readFile(join(target,manifestRel)),/ENOENT/);
+    await assert.rejects(readFile(join(target,definitionRel)),/ENOENT/);
+    assert.equal((await runRuntimeCollect(ctx,{hostHome:target,domains:['providers']})).providers.length,0);
+  } finally { await rm(work,{recursive:true,force:true}); }
+});

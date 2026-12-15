@@ -220,6 +220,55 @@ function isProtectedProvider(id, entry) {
   return typeof key === 'string' && key.trimStart().startsWith(SEALED_PREFIX);
 }
 
+// Hanako 1.6.60 stores local provider definitions separately from credential overlays.
+// Only read the documented manifest + definition pair, never executable plugins.
+function localProviderStorageId(id) {
+  if (typeof id !== 'string' || !id.trim() || id !== id.trim() || id === '.' || id === '..' || /[\\/\0]/.test(id) || ['__proto__','constructor','prototype'].includes(id)) throw new Error('非法本地供应商 ID');
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) && !id.includes('..') ? id : 'provider-' + sha256(Buffer.from(id)).slice(0,16);
+}
+async function readProviderPlugins(hostHome, fileHashes = {}, absentPaths = []) {
+  const result = new Map();
+  const root = await assertNoSymlinkOrEscape(hostHome, 'provider-plugins');
+  if (!(await pathExists(root))) return result;
+  for (const dir of await readdir(root, {withFileTypes:true})) {
+    if (!dir.isDirectory() || dir.isSymbolicLink() || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(dir.name) || dir.name.includes('..')) continue;
+    const manifestRel = 'provider-plugins/' + dir.name + '/manifest.json';
+    const definitionRel = 'provider-plugins/' + dir.name + '/providers/' + dir.name + '.json';
+    const mp = await assertNoSymlinkOrEscape(hostHome, manifestRel);
+    const dp = await assertNoSymlinkOrEscape(hostHome, definitionRel);
+    const hasManifest = await pathExists(mp), hasDefinition = await pathExists(dp);
+    if (!hasManifest && !hasDefinition) continue; // empty directory after rollback
+    if (!hasManifest || !hasDefinition) throw new Error('本地供应商定义不完整：' + dir.name);
+    const mb = await readFile(mp), db = await readFile(dp);
+    if (mb.length > MAX_TEXT_BYTES || db.length > MAX_TEXT_BYTES) throw new Error('本地供应商定义过大');
+    const manifest = JSON.parse(mb.toString('utf8')), definition = JSON.parse(db.toString('utf8'));
+    const id = manifest.provider;
+    if (manifest.type !== 'provider-plugin' || manifest.schemaVersion !== 1 || manifest.id !== dir.name ||
+        localProviderStorageId(id) !== dir.name || definition.id !== id || result.has(id)) throw new Error('本地供应商定义格式不兼容：' + dir.name);
+    if (definition.models !== undefined && !Array.isArray(definition.models)) throw new Error('本地供应商模型列表格式不兼容：' + dir.name);
+    fileHashes[manifestRel] = sha256(mb);
+    fileHashes[definitionRel] = sha256(db);
+    result.set(id, {manifest, definition, manifestRel, definitionRel, manifestHash:sha256(mb), definitionHash:sha256(db)});
+  }
+  return result;
+}
+function mergeNativeModels(base, overlay) {
+  const out = new Map();
+  for (const m of [...(Array.isArray(base) ? base : []), ...(Array.isArray(overlay) ? overlay : [])]) {
+    const id = typeof m === 'string' ? m : m?.id;
+    if (typeof id !== 'string' || !id.trim()) continue;
+    const prev = out.get(id);
+    out.set(id, typeof m === 'object' ? {...(typeof prev === 'object' ? prev : {}), ...m, id} : (prev || m));
+  }
+  return [...out.values()];
+}
+function combinedProvider(overlay, plugin) {
+  if (!plugin) return overlay || {};
+  const d = plugin.definition;
+  return {displayName:d.displayName, authType:d.authType, base_url:d.defaultBaseUrl, api:d.defaultApi,
+    ...(overlay || {}), models:mergeNativeModels(d.models, overlay?.models)};
+}
+
 function normalizeCatalogProvider(id, rawEntry, includeKeySet) {
   const entry = rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry) ? rawEntry : {};
   const isOAuth = isProtectedProvider(id, entry);
@@ -346,8 +395,14 @@ async function handleCollect(req) {
         }
         const rawProviders = parsed.providers && typeof parsed.providers === 'object' && !Array.isArray(parsed.providers) ? parsed.providers : {};
         const list = [];
-        for (const [id, entry] of Object.entries(rawProviders)) {
-          list.push(normalizeCatalogProvider(id, entry, includeKeySet));
+        const localPlugins = await readProviderPlugins(hostHome, fileHashes, absentPaths);
+        const deleted = new Set(Array.isArray(parsed.meta?.deletedProviders) ? parsed.meta.deletedProviders : []);
+        for (const id of new Set([...Object.keys(rawProviders), ...localPlugins.keys()])) {
+          if (deleted.has(id)) continue;
+          const plugin = localPlugins.get(id);
+          const p = normalizeCatalogProvider(id, combinedProvider(rawProviders[id], plugin), includeKeySet);
+          if (plugin && !p.isOAuth) p.extra.localProviderPlugin = true;
+          list.push(p);
         }
         list.sort((a, b) => a.id.localeCompare(b.id));
         result.providers = list;
@@ -574,6 +629,7 @@ async function handleApply(req) {
     if (!loaded.meta?.hostHome || resolve(loaded.meta.hostHome) !== hostHome) throw new Error('历史备份不属于当前宿主目录');
     if (req.recovery && !loaded.expectedAfter) throw new Error('旧版备份缺少事务写后校验信息，不能安全自动回滚；请先检查当前文件');
     const allowed = rel => rel === 'provider-catalog.json' ||
+      /^provider-plugins\/[A-Za-z0-9][A-Za-z0-9._-]*\/(?:manifest\.json|providers\/[A-Za-z0-9][A-Za-z0-9._-]*\.json)$/.test(rel) ||
       /^agents\/[^/]+\/(?:config\.yaml|identity\.md|AGENTS\.md|AGENTS\.public\.md|description\.md|avatars\/[^/]+\.(?:png|jpg|jpeg|webp|svg))$/i.test(rel) ||
       /^skills\/[^/]+\/.+/.test(rel);
     const paths = new Set([...Object.keys(loaded.files || {}), ...(loaded.absentPaths || [])]);
@@ -598,12 +654,14 @@ async function handleApply(req) {
   } else if (domains.includes('providers') && Array.isArray(snapshot.providers)) {
     const catalogPath = await assertNoSymlinkOrEscape(hostHome, 'provider-catalog.json');
     let existingObj = null;
+    let catalogObservedHash = null;
     if (await pathExists(catalogPath)) {
       if (expectedAbsentSet.has('provider-catalog.json')) {
         throw new Error('并发冲突：provider-catalog.json 在预览确认后被新建，已中止写入');
       }
       const rawBuf = await readFile(catalogPath);
       const liveHash = sha256(rawBuf);
+      catalogObservedHash = liveHash;
       if (expectedHashes['provider-catalog.json'] && expectedHashes['provider-catalog.json'] !== liveHash) {
         throw new Error('provider-catalog.json 在确认期间已被修改（哈希不一致），已中止写入');
       }
@@ -619,8 +677,60 @@ async function handleApply(req) {
       includeKeys: req.includeKeys !== false,
       replace: req.replace === true,
     });
+    const localPlugins = await readProviderPlugins(hostHome);
+    for (const p of snapshot.providers) {
+      if (!p?.id || typeof p.id !== 'string' || ['__proto__','constructor','prototype'].includes(p.id)) continue;
+      const plugin = localPlugins.get(p.id);
+      const overlay = existingObj?.providers?.[p.id] || {};
+      if (isProtectedProvider(p.id,p) || isProtectedProvider(p.id,p.extra) || isProtectedProvider(p.id,combinedProvider(overlay,plugin))) {
+        // A plugin definition can declare OAuth even if its catalog overlay does not.
+        if (Object.hasOwn(existingObj?.providers || {}, p.id)) nextObj.providers[p.id] = overlay;
+        else delete nextObj.providers[p.id];
+        continue;
+      }
+      if (!plugin && p.extra?.localProviderPlugin !== true) continue;
+      if (!plugin && (!p.baseUrl || !p.api)) throw new Error('本地供应商定义缺少连接参数：' + p.id);
+      const storageId = localProviderStorageId(p.id);
+      const manifestRel = 'provider-plugins/' + storageId + '/manifest.json';
+      const definitionRel = 'provider-plugins/' + storageId + '/providers/' + storageId + '.json';
+      // Never overwrite a directory belonging to another provider or an incomplete definition.
+      for (const [rel,hash] of [[manifestRel,plugin?.manifestHash ?? null],[definitionRel,plugin?.definitionHash ?? null]]) {
+        const full = await assertNoSymlinkOrEscape(hostHome,rel);
+        const liveHash = await pathExists(full) ? sha256(await readFile(full)) : null;
+        if (liveHash !== hash || (expectedHashes[rel] && expectedHashes[rel] !== hash) || (expectedAbsentSet.has(rel) && hash !== null)) throw new Error('本地供应商定义在确认期间已变化：' + rel);
+      }
+      const previous = plugin?.definition || {};
+      const priorModels = mergeNativeModels(previous.models,overlay.models);
+      const priorById = new Map(priorModels.map(m=>[typeof m==='string'?m:m.id,m]));
+      const specs = p.modelSpecs || {};
+      const wanted = [...new Set(Array.isArray(p.models) ? p.models : [])];
+      // Legacy incomplete snapshots must not erase a receiving device's native models.
+      const ids = wanted.length ? (req.replace === true ? wanted : [...new Set([...priorById.keys(),...wanted])]) : [...priorById.keys()];
+      const models = ids.map(mid=>{
+        const prior=priorById.get(mid);
+        const spec=sanitizeModelSpec({...specs[mid],id:mid});
+        if (spec) delete spec.id;
+        return (prior && typeof prior==='object') || (spec && Object.keys(spec).length)
+          ? {...(typeof prior==='object'?prior:{}),...(spec||{}),id:mid} : mid;
+      });
+      const definition = {...previous,id:p.id,displayName:p.extra?.displayName || previous.displayName || p.id,
+        authType:previous.authType || 'api-key',defaultBaseUrl:p.baseUrl || previous.defaultBaseUrl || '',
+        defaultApi:p.api || previous.defaultApi || 'openai-completions',models};
+      const manifest = plugin?.manifest || {id:storageId,type:'provider-plugin',schemaVersion:1,provider:p.id};
+      for (const [rel,value,hash] of [[manifestRel,manifest,plugin?.manifestHash??null],[definitionRel,definition,plugin?.definitionHash??null]]) {
+        const buf=Buffer.from(JSON.stringify(value,null,2)+'\n','utf8');
+        if (hash !== sha256(buf)) operations.push({relPath:rel,buf,binary:false,observedHash:hash,effectMode:'RESTART_REQUIRED'});
+      }
+      // The catalog overlay must not shadow native model definitions.
+      if (nextObj.providers[p.id]) {
+        delete nextObj.providers[p.id].models;
+        delete nextObj.providers[p.id].localProviderPlugin;
+      }
+      if (Array.isArray(nextObj.meta?.deletedProviders)) nextObj.meta={...nextObj.meta,deletedProviders:nextObj.meta.deletedProviders.filter(id=>id!==p.id)};
+    }
     operations.push({
       relPath: 'provider-catalog.json',
+      observedHash: catalogObservedHash,
       buf: Buffer.from(JSON.stringify(nextObj, null, 2) + '\n', 'utf8'),
       binary: false,
       effectMode: 'RESTART_REQUIRED',
