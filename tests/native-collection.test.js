@@ -1,0 +1,44 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,mkdir,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {collectHostDomains} from '../lib/host-store.js';
+
+test('role:list is not a user role source; accessible empty role dir is distinct from unavailable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'hana-role-'));
+  let calls = 0;
+  const ctx = {roles:{list:async()=>{calls++;return {roles:[{roleId:'own-app-template'}]};}}};
+  try {
+    const missing = await collectHostDomains(ctx, root, ['roles']);
+    assert.equal(missing.domainStatus.roles, 'unsupported');
+    assert.equal(missing.domainDiagnostics.roles.empty, false);
+    await mkdir(join(root,'roles'));
+    const empty = await collectHostDomains(ctx, root, ['roles']);
+    assert.equal(empty.domainStatus.roles, 'complete');
+    assert.equal(empty.roles.length, 0);
+    assert.equal(calls,0);
+  } finally {await rm(root,{recursive:true,force:true});}
+});
+
+test('entries retains >200 messages, branches, order and leaf; list-only does not fetch entries', async () => {
+  const entries = Array.from({length: 250}, (_, i) => ({id:'m'+i,parentId:i?'m'+(i-1):null,type:'message',timestamp:'2026-12-15T00:00:00Z',message:{role:'user',content:'hi'}}));
+  entries.push({id:'fork',parentId:'m20',type:'custom',timestamp:'2026-12-15T00:00:00Z'});
+  let calls=0;
+  const ctx={sessions:{list:async()=>({sessions:[{id:'s'}]}),entries:async()=>{calls++;return {entries,leafId:'fork'};},history:async()=>{throw Error('legacy history called');}}};
+  const listing=await collectHostDomains(ctx,null,['sessions'],{sessionListOnly:true});
+  assert.equal(calls,0);
+  assert.equal(listing.domainDiagnostics.sessions.count,1);
+  const snap=await collectHostDomains(ctx,null,['sessions']);
+  assert.equal(snap.domainStatus.sessions,'complete');
+  assert.deepEqual(snap.sessions[0].messages,entries);
+  assert.equal(snap.sessions[0].meta.leafId,'fork');
+  assert.equal(calls,1);
+});
+
+test('unavailable or malformed session entries never produce complete snapshots', async () => {
+  for(const entries of [undefined,async()=>({messages:[]}),async()=>({error:'denied'}),async()=>{throw Error('read failed');}]){
+    const snap=await collectHostDomains({sessions:{list:async()=>({sessions:[{id:'s'}]}),entries}},null,['sessions']);
+    assert.equal(snap.domainStatus.sessions,'partial');
+  }
+});

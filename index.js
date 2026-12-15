@@ -556,21 +556,9 @@ export async function apply(ctx) {
           diagnostics.checks.agents = {ok: false, error: hostFailure(e, 'app/agents.read'), metadata: errorMetadata(e)};
         }
       }
-      if (['always', 'session'].includes(grantOf('app/agents.read')) && typeof ctx.roles?.list === 'function') {
-        try {
-          const r = await ctx.roles.list({scope: 'all'});
-          const list = Array.isArray(r?.roles) ? r.roles : (Array.isArray(r) ? r : []);
-          diagnostics.checks.roles = {
-            ok: !r?.error,
-            count: list.length,
-            empty: list.length === 0,
-            fields: [...new Set(list.flatMap((x) => (x && typeof x === 'object' ? Object.keys(x) : [])))].sort(),
-            errorCode: r?.error ? String(r.error).slice(0, 80) : null,
-          };
-        } catch (e) {
-          diagnostics.checks.roles = {ok: false, error: hostFailure(e, 'app/agents.read'), metadata: errorMetadata(e)};
-        }
-      }
+      // role:list 仅返回本 App 模板，不能用于判断用户角色数量。
+      diagnostics.checks.roles = {ok: false, count: null, empty: false,
+        source: 'user-role-library', errorCode: 'USER_ROLE_LIBRARY_NOT_VERIFIED'};
       if (['always', 'session'].includes(grantOf('app/sessions.read')) && typeof ctx.sessions?.list === 'function') {
         try {
           const r = await ctx.sessions.list({scope: 'all'});

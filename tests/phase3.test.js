@@ -12,13 +12,14 @@ import {apply} from '../index.js';
 const PW = 'test-only-password-123456';
 const CONN = {repo: 'owner/sync-repo', token: 'ghp_secretTokenMustNotLeak12345', password: PW};
 
-test('phase3-1: SDK agents/roles/sessions pass scope:"all", parse {config}/{error}, and updateConfig uses partial', async () => {
+test('phase3-1: SDK agents/sessions pass scope:"all", user roles use Studio files, and updateConfig uses partial', async () => {
   const calls = [];
   const root = await mkdtemp(join(tmpdir(), 'hanako-p3-sdk-'));
   const hostHome = join(root, 'home');
   const dataDir = join(root, 'app-data');
   await mkdir(hostHome, {recursive: true});
   await mkdir(dataDir, {recursive: true});
+  await mkdir(join(hostHome, 'roles'), {recursive: true});
   await writeFile(join(hostHome, 'version.json'), JSON.stringify({version: '1.6.60-beta'}));
 
   try {
@@ -43,7 +44,7 @@ test('phase3-1: SDK agents/roles/sessions pass scope:"all", parse {config}/{erro
       },
       sessions: {
         list: async (p) => { calls.push(['sessions.list', p]); return {sessions: [{id: 's1', title: 'Chat 1'}]}; },
-        history: async (p) => { calls.push(['sessions.history', p]); return {messages: [{id: 'm1', role: 'user', content: 'hi'}]}; },
+        entries: async (p) => { calls.push(['sessions.entries', p]); return {entries: [{id: 'm1', type: 'message', parentId: null, timestamp: '2026-12-15T00:00:00Z', message: {role: 'user', content: 'hi'}}], leafId: 'm1'}; },
       },
       bus: {request: async () => ({capabilities: []})},
     };
@@ -53,12 +54,15 @@ test('phase3-1: SDK agents/roles/sessions pass scope:"all", parse {config}/{erro
     assert.equal(snap.agents.find((a) => a.id === 'yangyang').config.memory.token_budget, 8000);
     assert.equal(snap.agents.find((a) => a.id === 'broken').config, null);
     assert.equal(snap.domainStatus.roles, 'complete');
-    assert.equal(snap.roles[0].id, 'reviewer');
+    assert.equal(snap.roles.length, 0);
     assert.equal(snap.domainStatus.sessions, 'complete');
     assert.equal(snap.sessions[0].messages.length, 1);
 
     assert.deepEqual(calls.find((c) => c[0] === 'agents.list')[1], {scope: 'all'});
-    assert.deepEqual(calls.find((c) => c[0] === 'roles.list')[1], {scope: 'all'});
+    assert.equal(calls.some(c => c[0].startsWith('roles.')), false);
+    assert.deepEqual(calls.find(c => c[0] === 'sessions.entries')[1], {sessionId: 's1', scope: 'all'});
+    assert.equal(snap.sessions[0].meta.leafId, 'm1');
+    assert.equal(snap.sessions[0].messages[0].parentId, null);
     assert.deepEqual(calls.find((c) => c[0] === 'sessions.list')[1], {scope: 'all'});
 
     // Verify agents.updateConfig receives { agentId, scope: 'all', partial } — NOT config
