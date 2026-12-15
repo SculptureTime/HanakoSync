@@ -69,3 +69,32 @@ test('explicit offline restore RPC routes config-only change through SDK and rep
     assert.equal(report.ok,true);assert.equal(report.report.effectMode,'LIVE');assert.equal(value,200);
   }finally{await rm(root,{recursive:true,force:true});}
 });
+
+
+test('native profile update uses documented request fields, verifies and rolls back',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-native-profile-'));
+  try{
+    const profile={name:'Before',yuan:'yuan-a',memoryPolicy:{enabled:false},toolPolicy:{disabled:['one']},identity:'local identity'};
+    const local=make(100),remote=make(100);local.agents[0].profile=structuredClone(profile);remote.agents[0].profile={...structuredClone(profile),name:'After',yuan:'yuan-b',memoryPolicy:{enabled:true},toolPolicy:{disabled:['two']},identity:'remote identity'};
+    const plan=planFileRestore(local,remote,{domains:['agents'],nativeProfile:true});
+    assert.equal(plan.nativeAgentChanges.length,1);assert.equal(plan.items.length,4);assert(plan.nativeBlocked.length);
+    const calls=[];
+    const ctx={dataDir:root,agents:{list:async()=>({agents:[{id:'a'}]}),profile:async()=>({profile:structuredClone(profile)}),update:async({agentId,scope,...patch})=>{assert.equal(agentId,'a');assert.equal(scope,'all');calls.push(patch);Object.assign(profile,structuredClone(patch));return {ok:true};}}};
+    const res=await applySnapshotToHost(ctx,remote,{hostHome:join(root,'missing'),dataDir:root,domains:['agents'],nativeAgentChanges:plan.nativeAgentChanges});
+    assert.deepEqual(res.sdkApplied,['agent:update:a']);assert.equal(profile.name,'After');assert.equal(profile.identity,'local identity');
+    assert.deepEqual(calls[0],{name:'After',yuan:'yuan-b',memoryPolicy:{enabled:true},toolPolicy:{disabled:['two']}});
+    await restoreFromEncryptedBackup({ctx,dataDir:root,backupId:res.backupId,hostHome:join(root,'missing')});
+    assert.deepEqual(profile,local.agents[0].profile);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+test('profile write partial failure is compensated and verified',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-native-profile-fail-'));
+  try{
+    const local=make(1),remote=make(1);local.agents[0].profile={name:'Before'};remote.agents[0].profile={name:'After'};
+    const plan=planFileRestore(local,remote,{domains:['agents'],nativeProfile:true});
+    let name='Before';
+    const ctx={dataDir:root,agents:{list:async()=>({agents:[{id:'a'}]}),profile:async()=>({profile:{name}}),update:async p=>{name=p.name==='After'?'Wrong':p.name;return {ok:true};}}};
+    await assert.rejects(applySnapshotToHost(ctx,remote,{hostHome:join(root,'missing'),dataDir:root,domains:['agents'],nativeAgentChanges:plan.nativeAgentChanges}),/回读校验不一致/);
+    assert.equal(name,'Before');assert.equal((await createSyncJournal(root).read()).state,TX_STATES.ROLLED_BACK);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
