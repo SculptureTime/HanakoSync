@@ -19,7 +19,7 @@ HanakoSync 是一款面向 [OpenHanako](https://github.com/liliMozi/openhanako) 
 
 适用宿主：OpenHanako 1.6.60-beta（v2 App）。
 
-1. 前往本仓库 [Actions 构建产物](https://github.com/SculptureTime/HanakoSync/actions) 下载最新构建的 `HanakoSync-install`。
+1. 前往本仓库 [Actions 构建产物](https://github.com/nanaiocom/HanakoSync/actions) 下载最新构建的 `HanakoSync-install`。
 2. 解压下载的外层 ZIP，找到 `HanakoSync-v0.2.9-install.zip`。
 3. 在 OpenHanako 的扩展市场选择「本地安装」，导入该安装包。
 4. 安装完成后，从左侧导航栏打开 HanakoSync。
@@ -71,7 +71,7 @@ SDK 运行文件随源码提供，并在构建时校验完整性。第三方 SDK
 
 ## 反馈
 
-欢迎通过 [Issues](https://github.com/SculptureTime/HanakoSync/issues) 提交问题和功能建议。请勿在反馈中包含 Token、API Key、同步密码或其他敏感信息。
+欢迎通过 [Issues](https://github.com/nanaiocom/HanakoSync/issues) 提交问题和功能建议。请勿在反馈中包含 Token、API Key、同步密码或其他敏感信息。
 
 
 ### v0.2.9 恢复与离线备份
