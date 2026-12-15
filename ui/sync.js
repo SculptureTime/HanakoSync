@@ -31,13 +31,26 @@ function hide() {
   $('secret').textContent = '';
 }
 
+// 空下拉框自动禁用并显示占位文本，避免点击后弹出空白小条
+function setSelectOptions(el, opts, emptyText) {
+  if (!opts.length) {
+    el.replaceChildren(new Option(emptyText, ''));
+    el.disabled = true;
+    return;
+  }
+  el.replaceChildren(...opts);
+  el.disabled = false;
+}
+
 function updateButtons() {
   $('sync').disabled = busy || recoveryBlocked || !loaded;
-  for(const b of $('domains').querySelectorAll('.domain-expand'))b.disabled=busy||!loaded;
+  for (const b of $('domains').querySelectorAll('.domain-expand')) {
+    b.disabled = busy || !loaded;
+  }
   $('push').disabled = busy || recoveryBlocked || !pulled || !loaded;
-  $('reveal').disabled = busy || !$('restore').options.length;
+  $('reveal').disabled = busy || !$('restore').value;
   $('auto-restore').disabled = busy || recoveryBlocked || !loaded || !$('envelope').value.trim();
-  $('restore-backup').disabled = busy || !$('backup-list').options.length;
+  $('restore-backup').disabled = busy || !$('backup-list').value;
 }
 
 function invalidate() {
@@ -55,21 +68,75 @@ function clear() {
   $('token').value = '';
   $('password').value = '';
   $('envelope').value = '';
-  $('restore').replaceChildren();
+  setSelectOptions($('restore'), [], '暂无可查看的供应商凭据');
   $('diff').textContent = '';
   updateButtons();
+}
+
+function updateConnectionBanner() {
+  const {repo, token, password} = inputs();
+  const readyConn = Boolean(repo && token && password.length >= 16);
+  const dot = $('conn-dot');
+  const text = $('conn-summary');
+  if (dot) {
+    dot.dataset.ready = readyConn ? 'true' : 'false';
+  }
+  if (text) {
+    text.textContent = repo
+      ? (repo + (readyConn ? ' · 已就绪' : ' · 请补全 Token/密码'))
+      : '尚未配置 GitHub 私有仓库';
+  }
+}
+
+function switchTab(tabId) {
+  for (const btn of document.querySelectorAll('.nav-tab')) {
+    btn.setAttribute('aria-selected', String(btn.dataset.tab === tabId));
+  }
+  for (const id of ['sync', 'history', 'settings']) {
+    const panel = $('panel-' + id);
+    if (panel) {
+      panel.hidden = id !== tabId;
+    }
+  }
+}
+
+function switchSettingsSubtab(subId) {
+  for (const btn of document.querySelectorAll('.sub-tab')) {
+    btn.setAttribute('aria-selected', String(btn.dataset.subtab === subId));
+  }
+  for (const id of ['basic', 'advanced']) {
+    const panel = $('subpanel-' + id);
+    if (panel) {
+      panel.hidden = id !== subId;
+    }
+  }
+}
+
+for (const btn of document.querySelectorAll('.nav-tab')) {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+}
+for (const btn of document.querySelectorAll('.sub-tab')) {
+  btn.addEventListener('click', () => switchSettingsSubtab(btn.dataset.subtab));
+}
+if ($('goto-settings')) {
+  $('goto-settings').addEventListener('click', () => {
+    switchTab('settings');
+    switchSettingsSubtab('basic');
+  });
 }
 
 for (const id of ['repo', 'token', 'password']) {
   $(id).addEventListener('input', () => {
     connectionEdited = true;
+    updateConnectionBanner();
     invalidate();
   });
 }
+updateConnectionBanner();
 
 $('envelope').addEventListener('input', () => {
   hide();
-  $('restore').replaceChildren();
+  setSelectOptions($('restore'), [], '暂无可查看的供应商凭据');
   updateButtons();
 });
 
@@ -153,15 +220,16 @@ function updateCounts() {
   }
   $('selection-hint').textContent=inventory?selectedDomains().length+'/'+domainIds.length+' 类已选':'刷新后查看详情';
 }
+/* [legacy] 每个子域内重复的全选/取消全选工具栏（保留注释方便回退；现在直接勾选分类或供应商复选框即可一键全选/取消）
 function detailToolbar(d,body,render) {
   const bar=node('div','detail-toolbar');
   bar.append(action('全选',()=>{setDomainItems(d,true);render();updateCounts();}),action('取消全选',()=>{setDomainItems(d,false);render();updateCounts();}));
   body.append(bar);return bar;
 }
+*/
 function renderProviders(body) {
-  const previousScroll=body.querySelector('.detail-scroll')?.scrollTop||0;
   body.replaceChildren();
-  detailToolbar('providers',body,()=>renderProviders(body));
+  // detailToolbar('providers',body,()=>renderProviders(body)); // [legacy] 移除重复全选按钮
   const list=node('div','detail-scroll');
   for(const p of entries('providers')){
     const wrap=node('div','provider-entry'),row=node('div','provider-line'),models=node('div','provider-models');
@@ -174,33 +242,55 @@ function renderProviders(body) {
     const n=(p.models||[]).filter(id=>selected&&!excludedModels.has(modelKey(p.id,id))).length;
     const stat=node('span','provider-meta',n+'/'+(p.models||[]).length+' 模型');
     const expand=action(models.hidden?'展开':'收起',()=>{models.hidden=!models.hidden;if(models.hidden)expandedProviders.delete(p.id);else expandedProviders.add(p.id);expand.textContent=models.hidden?'展开':'收起';expand.setAttribute('aria-expanded',String(!models.hidden));});
-    expand.setAttribute('aria-expanded',String(!models.hidden));row.append(label,stat,expand);wrap.append(row);
-    if(p.isOAuth) models.append(node('p','domain-note','OAuth 登录凭据不迁移'));
-    else models.append(checkItem('同步 API Key'+(p.hasKey?'':'（本地未配置）'),selected&&!excludedKeys.has(p.id),on=>{if(on){domainBox('providers').checked=true;excludedItems.providers.delete(p.id);excludedKeys.delete(p.id);}else excludedKeys.add(p.id);updateCounts();renderProviders(body);}));
+    expand.setAttribute('aria-expanded',String(!models.hidden));
+    if (p.isOAuth) {
+      row.append(label,stat,expand);
+    } else {
+      const keyPill=node('label','provider-key-pill');
+      const keyBox=document.createElement('input');
+      keyBox.type='checkbox';
+      keyBox.checked=selected&&!excludedKeys.has(p.id);
+      keyBox.onchange=()=>{
+        if(busy){return;}
+        if(keyBox.checked){domainBox('providers').checked=true;excludedItems.providers.delete(p.id);excludedKeys.delete(p.id);}
+        else{excludedKeys.add(p.id);}
+        updateCounts();
+        renderProviders(body);
+      };
+      keyPill.title=p.hasKey?'同步 API Key':'同步 API Key（本地未配置）';
+      keyPill.append(keyBox,node('span','',p.hasKey?'同步 API Key':'Key(空)'));
+      row.append(label,keyPill,stat,expand);
+    }
+    wrap.append(row);
+    if(p.isOAuth){
+      models.append(node('p','domain-note','OAuth 登录凭据不迁移'));
+    }
+    /* [legacy] 供应商内部重复的“全选模型/取消全选模型”按钮（保留注释方便回退；直接勾选供应商即可全选/取消全部模型）
     const tools=node('div','detail-toolbar');
     const bulk=on=>{if(on){domainBox('providers').checked=true;excludedItems.providers.delete(p.id);}for(const id of p.models||[]){if(on)excludedModels.delete(modelKey(p.id,id));else excludedModels.add(modelKey(p.id,id));}updateCounts();renderProviders(body);};
     tools.append(action('全选模型',()=>bulk(true)),action('取消全选模型',()=>bulk(false)));models.append(tools);
+    */
     for(const id of p.models||[]){
       models.append(checkItem(id,selected&&!excludedModels.has(modelKey(p.id,id)),on=>{if(on){domainBox('providers').checked=true;excludedItems.providers.delete(p.id);excludedModels.delete(modelKey(p.id,id));}else excludedModels.add(modelKey(p.id,id));updateCounts();renderProviders(body);}));
     }
     wrap.append(models);list.append(wrap);
   }
-  if(!entries('providers').length)list.append(node('p','domain-note','暂无可读取项目'));
-  body.append(list);list.scrollTop=previousScroll;
+  if(!entries('providers').length){list.append(node('p','domain-note','暂无可读取项目'));}
+  body.append(list);
 }
 function renderDomain(d) {
   const body=cardFor(d).querySelector('.domain-detail');
   if(d==='providers'){renderProviders(body);return;}
   body.replaceChildren();
-  detailToolbar(d,body,()=>renderDomain(d));
-  if(inventoryCaps[d]?.write===false) body.append(node('p','domain-note','当前仅支持备份，不支持自动恢复'));
-  if(d==='sessions')body.append(node('p','domain-note','这里只展示会话名称，同步时读取正文'));
+  // detailToolbar(d,body,()=>renderDomain(d)); // [legacy] 移除重复全选按钮
+  if(inventoryCaps[d]?.write===false){body.append(node('p','domain-note','当前仅支持备份，不支持自动恢复'));}
+  if(d==='sessions'){body.append(node('p','domain-note','这里只展示会话名称，同步时读取正文'));}
   const list=node('div','detail-scroll');
   if(entries(d).length>30){
     const search=node('input','detail-search');search.type='search';search.placeholder='搜索项目';search.oninput=()=>{const q=search.value.toLowerCase();for(const e of list.children)e.hidden=!e.textContent.toLowerCase().includes(q);};body.append(search);
   }
-  for(const x of entries(d))list.append(checkItem(x.label,domainEnabled(d)&&!excludedItems[d].has(x.id),on=>{if(on){domainBox(d).checked=true;excludedItems[d].delete(x.id);}else excludedItems[d].add(x.id);updateCounts();}));
-  if(!entries(d).length)list.append(node('p','domain-note','暂无可读取项目'));
+  for(const x of entries(d)){list.append(checkItem(x.label,domainEnabled(d)&&!excludedItems[d].has(x.id),on=>{if(on){domainBox(d).checked=true;excludedItems[d].delete(x.id);}else excludedItems[d].add(x.id);updateCounts();}));}
+  if(!entries(d).length){list.append(node('p','domain-note','暂无可读取项目'));}
   body.append(list);
 }
 function redrawOpen(){updateCounts();for(const d of domainIds)if(!cardFor(d).querySelector('.domain-detail').hidden)renderDomain(d);}
@@ -256,7 +346,7 @@ function show(s, d = [], dd = null, extra = '') {
     lines.push('', extra);
   }
   $('diff').textContent = lines.filter((x) => x !== undefined).join('\n');
-  $('restore').replaceChildren(...s.providers.filter((p) => p.hasKey).map((p) => new Option(p.id, p.id)));
+  setSelectOptions($('restore'), s.providers.filter((p) => p.hasKey).map((p) => new Option(p.id, p.id)), '暂无可查看的供应商凭据');
   updateButtons();
 }
 
@@ -383,7 +473,7 @@ function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确
 
 async function refreshBackupsList() {
   const r = await req('backups.list');
-  $('backup-list').replaceChildren(...(r.backups || []).map((b) => new Option(b.createdAt + ' · ' + b.reason + '（' + b.fileCount + ' 文件）', b.id)));
+  setSelectOptions($('backup-list'), (r.backups || []).map((b) => new Option(b.createdAt + ' · ' + b.reason + '（' + b.fileCount + ' 文件）', b.id)), '暂无历史备份');
   updateButtons();
 }
 
@@ -720,6 +810,7 @@ bind('clear', async () => {
   await req('connection.clear');
   connectionEdited = true;
   clear();
+  updateConnectionBanner();
   toast('已清除本机连接信息', 'success');
 });
 
@@ -799,6 +890,7 @@ const bootstrap = ready.then(async () => {
         $(id).value = r.connection[id];
       }
       maskPassword();
+      updateConnectionBanner();
       try {
         const vr = await bridge.invoke('sync.verifyRestart', {repo: r.connection.repo});
         if (vr.pending && !vr.verified && !unloading) {

@@ -1,32 +1,383 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HanakoSync</title><style>
-*{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:#8886 transparent}
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HanakoSync</title>
+<style>
+:root{
+  --accent:#256d9b;
+  --accent-hover:#1d5980;
+  --accent-soft:color-mix(in srgb,#256d9b 12%,transparent);
+  --danger:#c94545;
+  --success:#238b61;
+  --border:color-mix(in srgb,CanvasText 11%,transparent);
+  --border-strong:color-mix(in srgb,CanvasText 19%,transparent);
+  --surface:color-mix(in srgb,CanvasText 2.6%,Canvas);
+  --surface-hover:color-mix(in srgb,CanvasText 5.5%,Canvas);
+  --muted:color-mix(in srgb,CanvasText 55%,Canvas);
+  --radius:12px;
+  --radius-sm:8px;
+}
+*{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,CanvasText 22%,transparent) transparent}
 html,body{height:100%;width:100%;margin:0;overflow:hidden}
-body{display:flex;flex-direction:column;max-width:1360px;margin:0 auto;padding:12px 16px 16px;min-height:0;font:14px system-ui;color:CanvasText;background:Canvas;line-height:1.45}
-h1{font-size:22px;margin:0 0 12px;flex-shrink:0}h1 small{font-size:14px}h2{font-size:15px;margin:0 0 12px;flex-shrink:0}
-p,small{color:GrayText}section{border:1px solid #8885;border-radius:10px;padding:12px;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
-label{display:block;margin:7px 0}input:not([type=checkbox]),textarea,select{width:100%;padding:7px;background:Canvas;color:CanvasText;border:1px solid #8888;border-radius:5px;font:inherit}
-button{font:inherit;padding:6px 10px;margin:4px 4px 4px 0;border:1px solid #8888;border-radius:6px;cursor:pointer;background:Canvas;color:CanvasText}
-button.primary{background:#276f9c;color:#fff;border-color:#276f9c}
-button:disabled{opacity:.5;cursor:not-allowed}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}textarea{height:78px;resize:vertical;min-height:52px;max-height:240px}
-#providers label{overflow-wrap:anywhere}.note{font-size:12px}.domain-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 10px;margin:6px 0 10px}.domain-grid label{margin:2px 0;font-size:13px}
-main{display:grid;flex:1;min-height:0;overflow:hidden;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr));gap:12px}
-.password-wrap{position:relative;margin:0 0 7px}.password-wrap input{padding-right:42px}.password-wrap button{position:absolute;right:4px;top:50%;transform:translateY(-50%);display:grid;place-items:center;width:34px;height:30px;margin:0;padding:0;border:0;background:transparent;color:GrayText}.password-wrap button:hover{color:CanvasText}
-@media(max-width:600px){main{grid-template-columns:minmax(0,1fr);grid-template-rows:repeat(4,minmax(200px,1fr));overflow-y:auto}body{padding:8px}}
+body{display:flex;flex-direction:column;max-width:1280px;margin:0 auto;padding:14px 20px 18px;min-height:0;font:13.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:CanvasText;background:Canvas}
+h1{font-size:19px;font-weight:650;letter-spacing:-.01em;margin:0;display:flex;align-items:center;gap:8px}
+h1 small{font-size:11px;font-weight:500;padding:2px 7px;border-radius:999px;background:var(--surface);border:1px solid var(--border);color:var(--muted)}
+.brand-sub{font-size:12px;color:var(--muted);font-weight:400}
+h2{font-size:14.5px;font-weight:600;margin:0;letter-spacing:-.01em}
+h3{font-size:13.5px;font-weight:600;margin:0 0 8px}
+p,small,.note{color:var(--muted)}
+.note{font-size:12px}
 [hidden]{display:none!important}
-.page-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-shrink:0;margin-bottom:12px}.page-heading h1{margin:0}#operation-progress{display:flex;align-items:center;gap:7px;font-size:12px;color:CanvasText;min-width:0}#operation-elapsed{color:GrayText;white-space:nowrap;font-variant-numeric:tabular-nums}.busy-spinner{width:13px;height:13px;border:2px solid #8885;border-top-color:#276f9c;border-radius:50%;animation:hanako-spin .8s linear infinite;flex-shrink:0}@keyframes hanako-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.busy-spinner{animation:none}}#refresh-state{margin-left:5px}#repo:invalid{border-color:#8888;box-shadow:none}
-.selection-toolbar{display:flex;align-items:center;gap:5px;margin:8px 0}.selection-toolbar button{font-size:12px}.selection-toolbar .note{margin-left:auto;color:GrayText}.domain-list{display:flex;flex-direction:column;gap:5px}.domain-card{border:1px solid #8883;border-radius:7px;min-width:0}.domain-row{display:flex;align-items:center;gap:8px;padding:5px 8px;min-height:38px}.domain-row label{margin:0;display:flex;align-items:center;gap:5px;flex:1;min-width:0;font-weight:500}.domain-row input,.detail-item input,.provider-line input{flex-shrink:0}.domain-count{font-size:12px;color:GrayText;text-align:right;white-space:nowrap}.domain-expand{font-size:12px;margin:0;padding:3px 7px;white-space:nowrap}.domain-detail{padding:4px 9px 8px;border-top:1px solid #8883}.detail-toolbar{display:flex;align-items:center;gap:4px;margin-bottom:4px}.detail-toolbar button{font-size:12px;margin:2px 3px 2px 0;padding:3px 7px}.detail-item{display:flex;align-items:center;gap:5px;font-size:12px;margin:4px 0;overflow-wrap:anywhere}.detail-item span{min-width:0}.provider-entry{border-bottom:1px solid #8882;padding:4px 0}.provider-line{display:flex;gap:5px;align-items:center}.provider-line label{flex:1;min-width:0;overflow-wrap:anywhere;margin:0;display:flex;align-items:center;font-size:13px}.provider-line button{font-size:12px;margin:0;padding:3px 6px}.provider-meta{font-size:11px;color:GrayText;white-space:nowrap}.provider-models{padding-left:16px}.domain-note{font-size:11px;color:GrayText;margin:3px 0}.detail-search{font-size:12px!important;margin:3px 0}.detail-scroll{max-height:240px;overflow:auto;scrollbar-gutter:stable}.toast-stack{position:fixed;top:16px;right:16px;z-index:10001;display:flex;flex-direction:column;gap:8px;width:min(380px,calc(100vw - 32px));pointer-events:none}
-.toast{pointer-events:auto;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:12px 14px;border:1px solid #8886;border-left:4px solid #3783ae;border-radius:9px;background:Canvas;color:CanvasText;box-shadow:0 8px 24px #0002;overflow-wrap:anywhere;animation:toast-in .18s ease-out}
-.toast[data-tone="success"]{border-left-color:#29966b}.toast[data-tone="danger"]{border-left-color:#d04b4b}
-.toast button{margin:0;padding:0 4px;border:0;background:transparent;font-size:19px;line-height:1;flex-shrink:0}
+
+/* 顶部导航栏：左标题描述，右进度与导航 */
+.page-heading{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-shrink:0;padding-bottom:12px;margin-bottom:12px;border-bottom:1px solid var(--border);flex-wrap:wrap}
+.heading-left{display:flex;align-items:baseline;gap:10px;min-width:0;flex-wrap:wrap}
+.heading-right{display:flex;align-items:center;gap:10px;margin-left:auto;flex-wrap:wrap}
+.nav-tabs{display:inline-flex;align-items:center;gap:3px;padding:3px;border-radius:10px;background:var(--surface);border:1px solid var(--border)}
+.nav-tab{margin:0;height:30px;padding:0 14px;border:0;border-radius:7px;background:transparent;color:var(--muted);font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background .15s,color .15s}
+.nav-tab:hover{color:CanvasText;background:var(--surface-hover)}
+.nav-tab[aria-selected="true"]{background:Canvas;color:CanvasText;box-shadow:0 1px 3px color-mix(in srgb,CanvasText 12%,transparent)}
+#operation-progress{display:flex;align-items:center;gap:7px;font-size:12px;color:CanvasText;min-width:0;padding:4px 10px;border-radius:999px;background:var(--accent-soft)}
+#operation-elapsed{color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.busy-spinner{width:13px;height:13px;border:2px solid color-mix(in srgb,var(--accent) 25%,transparent);border-top-color:var(--accent);border-radius:50%;animation:hanako-spin .8s linear infinite;flex-shrink:0}
+@keyframes hanako-spin{to{transform:rotate(360deg)}}
+
+/* 主内容区：按页签切换，单层清爽滚动 */
+/* [legacy 2x2 grid] main{display:grid;flex:1;min-height:0;overflow:hidden;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr));gap:12px} */
+main{flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.tab-panel{flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.sync-grid{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:14px;overflow:hidden}
+.single-col{flex:1;min-height:0;overflow-y:auto;padding-right:2px;width:100%;max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:14px;scrollbar-gutter:stable}
+
+/* 卡片、统一按钮与精致下拉框 */
+section,.card{border:1px solid var(--border);border-radius:var(--radius);padding:16px;background:Canvas;min-width:0;min-height:0}
+.sync-col{overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;display:flex;flex-direction:column;gap:12px}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.card-head-left{display:flex;align-items:center;gap:8px;min-width:0}
+label{display:block;margin:8px 0;font-size:13px;color:CanvasText}
+input:not([type=checkbox]),textarea,select{width:100%;background:Canvas;color:CanvasText;border:1px solid var(--border-strong);border-radius:var(--radius-sm);font:inherit;font-size:13px;transition:border-color .15s,box-shadow .15s,background .15s}
+input:not([type=checkbox]),textarea{padding:7px 10px}
+input:not([type=checkbox]){height:36px}
+select{height:36px;padding:0 32px 0 11px;appearance:none;-webkit-appearance:none;cursor:pointer;background-color:Canvas;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23787d85' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center;background-size:14px}
+select:hover:not(:disabled){border-color:color-mix(in srgb,CanvasText 32%,transparent);background-color:var(--surface)}
+select:disabled{opacity:.55;cursor:not-allowed;background-color:var(--surface)}
+input:not([type=checkbox]):focus,textarea:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+#repo:invalid{border-color:var(--border-strong);box-shadow:none}
+
+/* 统一按钮尺寸与视觉质感 */
+button{font:inherit;font-size:13px;font-weight:500;height:34px;padding:0 14px;margin:0;border:1px solid var(--border-strong);border-radius:var(--radius-sm);cursor:pointer;background:Canvas;color:CanvasText;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;box-shadow:0 1px 2px color-mix(in srgb,CanvasText 5%,transparent);transition:background .15s,border-color .15s,box-shadow .15s,opacity .15s}
+button:hover:not(:disabled){background:var(--surface-hover);border-color:color-mix(in srgb,CanvasText 28%,transparent)}
+button:active:not(:disabled){transform:translateY(.5px)}
+button.primary{background:var(--accent);color:#fff;border-color:var(--accent);box-shadow:0 1px 3px color-mix(in srgb,var(--accent) 30%,transparent)}
+button.primary:hover:not(:disabled){background:var(--accent-hover);border-color:var(--accent-hover)}
+button.ghost{height:28px;padding:0 9px;border-color:transparent;background:transparent;color:var(--muted);font-size:12px;font-weight:450;box-shadow:none}
+button.ghost:hover:not(:disabled){color:CanvasText;background:var(--surface-hover);border-color:transparent}
+button.danger-outline{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 38%,transparent);box-shadow:none}
+button.danger-outline:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 8%,transparent);border-color:color-mix(in srgb,var(--danger) 55%,transparent)}
+button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
+.btn-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;margin:0}
+textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
+.password-wrap{position:relative;margin:4px 0 10px}
+.password-wrap input{padding-right:40px}
+.password-wrap button{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:30px;height:28px;padding:0;border:0;background:transparent;color:var(--muted);box-shadow:none}
+.password-wrap button:hover{color:CanvasText;background:transparent}
+
+/* 左侧：本地数据与同步范围（单层滚动、无重复全选按钮） */
+.selection-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:var(--radius-sm);background:var(--surface);border:1px solid var(--border)}
+.selection-actions{display:flex;align-items:center;gap:4px}
+.domain-list{display:flex;flex-direction:column;gap:6px}
+.domain-card{border:1px solid var(--border);border-radius:10px;background:Canvas;transition:border-color .15s}
+.domain-card:hover{border-color:var(--border-strong)}
+.domain-row{display:flex;align-items:center;gap:8px;padding:7px 10px;min-height:40px}
+.domain-row label{margin:0;display:flex;align-items:center;gap:8px;flex:1;min-width:0;font-weight:500;cursor:pointer}
+.domain-row input,.detail-item input,.provider-line input{flex-shrink:0;width:15px;height:15px;accent-color:var(--accent);cursor:pointer}
+.domain-count{font-size:12px;color:var(--muted);text-align:right;white-space:nowrap}
+.domain-expand{height:26px;font-size:12px;font-weight:450;padding:0 10px;white-space:nowrap;border-radius:6px;border-color:var(--border);color:var(--muted);box-shadow:none}
+.domain-expand:hover:not(:disabled){color:CanvasText}
+.domain-detail{padding:6px 12px 10px;border-top:1px solid var(--border);background:var(--surface);border-radius:0 0 9px 9px}
+/* [legacy double scroll] .detail-scroll{max-height:240px;overflow:auto;scrollbar-gutter:stable} */
+.detail-scroll{display:flex;flex-direction:column;gap:2px}
+.detail-toolbar{display:flex;align-items:center;gap:4px;margin-bottom:4px}
+.detail-item{display:flex;align-items:center;gap:7px;font-size:12.5px;margin:0;padding:4px 2px;overflow-wrap:anywhere;cursor:pointer}
+.detail-item span{min-width:0}
+.provider-entry{border-bottom:1px solid var(--border);padding:5px 0}
+.provider-entry:last-child{border-bottom:0}
+.provider-line{display:flex;gap:8px;align-items:center}
+.provider-line label{flex:1;min-width:0;overflow-wrap:anywhere;margin:0;display:flex;align-items:center;gap:7px;font-size:13px;font-weight:500;cursor:pointer}
+.provider-key-pill{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--muted);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:Canvas;cursor:pointer;white-space:nowrap;margin:0}
+.provider-key-pill input{width:12px;height:12px;margin:0}
+.provider-meta{font-size:11.5px;color:var(--muted);white-space:nowrap}
+.provider-line button{height:24px;font-size:11.5px;font-weight:450;padding:0 8px;border-radius:6px;border-color:var(--border);color:var(--muted);box-shadow:none}
+.provider-models{padding:4px 0 2px 22px;display:flex;flex-direction:column;gap:1px}
+.domain-note{font-size:11.5px;color:var(--muted);margin:4px 0}
+.detail-search{font-size:12px!important;height:30px!important;padding:0 9px!important;margin:2px 0 6px}
+
+/* 右侧：连接状态条与主同步区 */
+.conn-banner{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:var(--surface);border:1px solid var(--border)}
+.conn-info{display:flex;align-items:center;gap:8px;min-width:0}
+.conn-dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex-shrink:0}
+.conn-dot[data-ready="true"]{background:var(--success)}
+.conn-repo{font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sync-hero{display:flex;flex-direction:column;gap:10px;padding:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface)}
+.sub-details{border:1px solid var(--border);border-radius:var(--radius);padding:12px 14px;background:Canvas}
+.sub-details summary{cursor:pointer;font-size:13.5px;font-weight:600;list-style:none;display:flex;align-items:center;justify-content:space-between;user-select:none}
+.sub-details summary::-webkit-details-marker{display:none}
+.sub-details summary::after{content:"展开";font-size:12px;color:var(--muted);font-weight:450}
+.sub-details[open] summary::after{content:"收起"}
+.sub-details-body{margin-top:12px;padding-top:12px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:10px}
+.sub-divider{height:1px;background:var(--border);margin:2px 0}
+.output-box{padding:10px 12px;border-radius:var(--radius-sm);background:var(--surface);border:1px solid var(--border);min-height:64px;max-height:260px;overflow:auto}
+.output-box:empty::before{content:attr(data-empty);color:var(--muted);font-family:inherit;font-size:12px}
+
+/* 设置二级导航与历史 */
+.sub-tabs{display:inline-flex;gap:4px;border-bottom:1px solid var(--border);padding-bottom:8px;margin-bottom:2px}
+.sub-tab{height:30px;border:0;background:transparent;color:var(--muted);padding:0 12px;border-radius:7px;font-size:13px;font-weight:500;box-shadow:none}
+.sub-tab:hover{color:CanvasText;background:var(--surface-hover)}
+.sub-tab[aria-selected="true"]{color:var(--accent);background:var(--accent-soft)}
+.setting-group{display:flex;flex-direction:column;gap:12px}
+.history-tip{font-size:12px;color:var(--muted);margin:0}
+
+/* 弹窗与 Toast */
+.toast-stack{position:fixed;top:16px;right:16px;z-index:10001;display:flex;flex-direction:column;gap:8px;width:min(380px,calc(100vw - 32px));pointer-events:none}
+.toast{pointer-events:auto;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:12px 14px;border:1px solid var(--border-strong);border-left:4px solid var(--accent);border-radius:10px;background:Canvas;color:CanvasText;box-shadow:0 8px 24px #0002;overflow-wrap:anywhere;animation:toast-in .18s ease-out}
+.toast[data-tone="success"]{border-left-color:var(--success)}
+.toast[data-tone="danger"]{border-left-color:var(--danger)}
+.toast button{margin:0;height:auto;padding:0 4px;border:0;background:transparent;font-size:19px;line-height:1;flex-shrink:0;box-shadow:none}
 @keyframes toast-in{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:translateY(0)}}
 .confirm-backdrop{position:fixed;inset:0;z-index:10000;background:#0006;display:grid;place-items:center;padding:20px}
-.confirm-panel{box-sizing:border-box;width:min(420px,100%);padding:22px;background:Canvas;color:CanvasText;border:1px solid #8886;border-radius:14px;box-shadow:0 20px 60px #0004}
-.confirm-panel h2{margin:0 0 10px;font-size:17px}.confirm-panel p{white-space:pre-wrap;color:CanvasText}.confirm-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}.confirm-actions button{margin:0}.confirm-primary{background:#276f9c;color:white;border-color:#276f9c}
+.confirm-panel{box-sizing:border-box;width:min(420px,100%);padding:22px;background:Canvas;color:CanvasText;border:1px solid var(--border-strong);border-radius:14px;box-shadow:0 20px 60px #0004}
+.confirm-panel h2{margin:0 0 10px;font-size:16px}
+.confirm-panel p{white-space:pre-wrap;color:CanvasText}
+.confirm-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+.confirm-primary{background:var(--accent);color:#fff;border-color:var(--accent)}
 .plan-panel{width:min(680px,100%);max-height:86vh;display:flex;flex-direction:column}
-.plan-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:8px 0}.plan-kpi{border:1px solid #8885;border-radius:8px;padding:8px;text-align:center}.plan-kpi b{display:block;font-size:20px;margin-top:2px}
+.plan-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:8px 0}
+.plan-kpi{border:1px solid var(--border);border-radius:8px;padding:8px;text-align:center;background:var(--surface)}
+.plan-kpi b{display:block;font-size:20px;margin-top:2px}
 .plan-bulk{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0}
 .plan-list{flex:1;overflow:auto;display:flex;flex-direction:column;gap:8px;margin:8px 0;padding-right:4px}
-.plan-item{border:1px solid #8885;border-radius:8px;padding:10px}.plan-item-head{display:flex;justify-content:space-between;gap:8px;font-weight:600;margin-bottom:6px}.plan-item-cols{display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;margin-bottom:8px}.plan-item-cols div{border:1px solid #8884;border-radius:6px;padding:6px}.plan-choices{display:flex;gap:6px}.plan-choices button[data-active="true"]{background:#276f9c;color:#fff;border-color:#276f9c}
+.plan-item{border:1px solid var(--border);border-radius:8px;padding:10px}
+.plan-item-head{display:flex;justify-content:space-between;gap:8px;font-weight:600;margin-bottom:6px}
+.plan-item-cols{display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;margin-bottom:8px}
+.plan-item-cols div{border:1px solid var(--border);border-radius:6px;padding:6px;background:var(--surface)}
+.plan-choices{display:flex;gap:6px}
+.plan-choices button[data-active="true"]{background:var(--accent);color:#fff;border-color:var(--accent)}
 .plan-footer{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap}
-@media(prefers-reduced-motion:reduce){.toast{animation:none}}
-</style></head><body><header class="page-heading"><h1>HanakoSync <small>0.2.5</small></h1><div id="operation-progress" role="status" aria-live="polite" hidden><span class="busy-spinner" aria-hidden="true"></span><span id="operation-text"></span><span id="operation-elapsed" aria-hidden="true"></span></div></header><main><section><h2>本地数据与同步范围</h2><button id="list">刷新本地数据</button><span id="refresh-state" class="note" role="status" aria-live="polite"></span><div class="selection-toolbar"><button id="select-all" type="button">全选</button><button id="select-none" type="button">取消全选</button><span id="selection-hint" class="note">刷新后查看详情</span></div><div id="domains" class="domain-list"><div class="domain-card" data-domain="providers"><div class="domain-row"><label><input type="checkbox" value="providers" checked> 供应商与模型</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div><div class="domain-card" data-domain="agents"><div class="domain-row"><label><input type="checkbox" value="agents" checked> 助手</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div><div class="domain-card" data-domain="roles"><div class="domain-row"><label><input type="checkbox" value="roles" checked> 角色</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div><div class="domain-card" data-domain="settings"><div class="domain-row"><label><input type="checkbox" value="settings" checked> 全局设置</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div><div class="domain-card" data-domain="extensions"><div class="domain-row"><label><input type="checkbox" value="extensions" checked> 扩展配置</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div><div class="domain-card" data-domain="skills"><div class="domain-row"><label><input type="checkbox" value="skills" checked> Skills 脚本</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div><div class="domain-card" data-domain="sessions"><div class="domain-row"><label><input type="checkbox" value="sessions" checked> 聊天记录</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div></div></section><section><h2>同步连接与双向合并</h2><label>私有仓库<input id="repo" type="text" placeholder="owner/repo 或 https://github.com/owner/repo" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off"></label><label>GitHub Fine-grained Token<input id="token" type="password" autocomplete="off"></label><label for="password">同步密码（至少16字符）</label><div class="password-wrap"><input id="password" type="password" autocomplete="off"><button id="toggle-password" type="button" aria-label="显示同步密码" aria-pressed="false" title="显示同步密码"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/><path id="eye-slash" d="M3 3l18 18" hidden/></svg></button></div><label>双向合并冲突策略<select id="strategy"><option value="manual">存在冲突时手动选择（推荐）</option><option value="local">本地优先</option><option value="remote">远端优先</option></select></label><small>双向同步采用「预览确认 -> 事务写回 -> 校验提交」两阶段流程，选中的普通 API Key 和自定义请求头随供应商配置加密同步。</small><div><button id="sync" class="primary">自动双向同步</button><button id="pull">拉取并比较</button><button id="push" disabled>强制覆盖上传</button><button id="save-connection">保存连接</button><button id="clear">清除已保存连接</button></div></section><section><h2>加密备份与自动恢复</h2><button id="export">生成加密备份</button><button id="inspect">检查粘贴的密文</button><textarea id="envelope" placeholder="只粘贴 HanakoSync 加密备份，不要粘贴明文 Key"></textarea><label>恢复方式<select id="restore-mode"><option value="remote">1. 以云端为准（用云端快照覆盖本地）</option><option value="local">2. 以本地为准（保留本地数据，不覆盖）</option><option value="merge">3. 合并云端与本地</option></select></label><label id="restore-priority-wrap" hidden>合并冲突处理方式<select id="restore-priority"><option value="manual">存在冲突时手动选择（推荐）</option><option value="local">以本地为主（冲突时保留本地）</option><option value="remote">以云端为主（冲突时采用云端）</option></select></label><button id="auto-restore" class="primary">预览并恢复到宿主</button><pre id="diff"></pre><label>历史加密备份（最近 5 份恢复前备份）<select id="backup-list"></select></label><button id="refresh-backups">刷新历史备份</button><button id="restore-backup" disabled>恢复到指定备份</button><label>手动查看单个供应商凭据（兜底）<select id="restore"></select></label><button id="reveal" disabled>显示所选 Key（30秒）</button><button id="hide">隐藏</button><pre id="secret"></pre><small>恢复前自动创建加密备份并在失败时自动回滚；不兼容宿主版本禁止自动写回，仅保留手动查看兜底。</small></section><section><h2>宿主运行时自检</h2><button id="diagnostics">运行只读自检</button><button id="probe-runtime" class="primary">运行受管脚本探测（P0）</button><button id="probe-resources">运行 ResourceIO 最小化验证</button><label>独立空白测试目录（可选，不填仅测 dataDir）<input id="probe-dir" placeholder="例如 D:/tmp/hanako-probe（禁止填 .hanako）" autocomplete="off"></label><pre id="diagnostic-result"></pre><small>只读自检不读取 API Key、不联网、不修改宿主；P0 受管脚本探测与 ResourceIO 验证仅读写隔离目录，绝不触碰真实宿主配置。</small></section></main><div id="toast-stack" class="toast-stack" role="status" aria-live="polite" aria-atomic="false"></div><div id="confirm-backdrop" class="confirm-backdrop" hidden><div class="confirm-panel" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message"><h2 id="confirm-title"></h2><p id="confirm-message"></p><div class="confirm-actions"><button type="button" id="confirm-cancel">取消</button><button type="button" id="confirm-accept" class="confirm-primary">确认</button></div></div></div><div id="plan-backdrop" class="confirm-backdrop" hidden><div class="confirm-panel plan-panel" role="dialog" aria-modal="true" aria-labelledby="plan-title"><h2 id="plan-title">同步冲突确认</h2><p id="plan-subtitle" class="note"></p><div class="plan-kpis"><div class="plan-kpi"><span>新增</span><b id="kpi-add">0</b></div><div class="plan-kpi"><span>修改</span><b id="kpi-mod">0</b></div><div class="plan-kpi"><span>删除</span><b id="kpi-del">0</b></div><div class="plan-kpi"><span>冲突</span><b id="kpi-conf">0</b></div></div><div class="plan-bulk"><button type="button" id="plan-all-local">全部以本地为准</button><button type="button" id="plan-all-remote">全部以云端为准</button></div><div id="plan-list" class="plan-list"></div><div class="plan-footer"><span id="plan-counter" class="note"></span><div class="confirm-actions"><button type="button" id="plan-cancel">取消</button><button type="button" id="plan-accept" class="confirm-primary">确认执行</button></div></div></div></div><script type="module" src="sync.js"></script></body></html>
+@media(max-width:780px){
+  body{padding:10px}
+  .sync-grid{grid-template-columns:minmax(0,1fr);overflow-y:auto}
+  .sync-col{overflow:visible}
+}
+@media(prefers-reduced-motion:reduce){.toast,.busy-spinner{animation:none}}
+</style>
+</head>
+<body>
+<header class="page-heading">
+  <div class="heading-left">
+    <h1>HanakoSync <small>0.2.5</small></h1>
+    <span class="brand-sub">端到端加密传输</span>
+  </div>
+  <div class="heading-right">
+    <div id="operation-progress" role="status" aria-live="polite" hidden>
+      <span class="busy-spinner" aria-hidden="true"></span>
+      <span id="operation-text"></span>
+      <span id="operation-elapsed" aria-hidden="true"></span>
+    </div>
+    <nav class="nav-tabs" role="tablist" aria-label="主导航">
+      <button type="button" class="nav-tab" role="tab" data-tab="sync" aria-selected="true">同步</button>
+      <button type="button" class="nav-tab" role="tab" data-tab="history" aria-selected="false">历史</button>
+      <button type="button" class="nav-tab" role="tab" data-tab="settings" aria-selected="false">设置</button>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <!-- 页签 1：同步（主工作台） -->
+  <div id="panel-sync" class="tab-panel" role="tabpanel">
+    <div class="sync-grid">
+      <section class="sync-col">
+        <div class="card-head">
+          <div class="card-head-left">
+            <h2>本地数据与同步范围</h2>
+            <span id="refresh-state" class="note" role="status" aria-live="polite"></span>
+          </div>
+          <button id="list" type="button">刷新本地数据</button>
+        </div>
+        <div class="selection-toolbar">
+          <span id="selection-hint" class="note">刷新后查看详情</span>
+          <div class="selection-actions">
+            <button id="select-all" type="button" class="ghost">全选</button>
+            <button id="select-none" type="button" class="ghost">取消全选</button>
+          </div>
+        </div>
+        <div id="domains" class="domain-list">
+          <div class="domain-card" data-domain="providers"><div class="domain-row"><label><input type="checkbox" value="providers" checked> 供应商与模型</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div>
+          <div class="domain-card" data-domain="agents"><div class="domain-row"><label><input type="checkbox" value="agents" checked> 助手</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div>
+          <div class="domain-card" data-domain="roles"><div class="domain-row"><label><input type="checkbox" value="roles" checked> 角色</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div>
+          <div class="domain-card" data-domain="settings"><div class="domain-row"><label><input type="checkbox" value="settings" checked> 全局设置</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div>
+          <div class="domain-card" data-domain="extensions"><div class="domain-row"><label><input type="checkbox" value="extensions" checked> 扩展配置</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div>
+          <div class="domain-card" data-domain="skills"><div class="domain-row"><label><input type="checkbox" value="skills" checked> Skills 脚本</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div>
+          <div class="domain-card" data-domain="sessions"><div class="domain-row"><label><input type="checkbox" value="sessions" checked> 聊天记录</label><span class="domain-count">—</span><button type="button" class="domain-expand" aria-expanded="false" disabled>展开</button></div><div class="domain-detail" hidden></div></div>
+        </div>
+      </section>
+
+      <section class="sync-col">
+        <div class="card-head">
+          <h2>双向同步</h2>
+        </div>
+
+        <div class="conn-banner">
+          <div class="conn-info">
+            <span id="conn-dot" class="conn-dot" data-ready="false" aria-hidden="true"></span>
+            <span id="conn-summary" class="conn-repo">尚未配置 GitHub 私有仓库</span>
+          </div>
+          <button type="button" id="goto-settings" class="ghost">连接设置 →</button>
+        </div>
+
+        <div class="sync-hero">
+          <label style="margin:0">冲突策略
+            <select id="strategy" style="margin-top:5px">
+              <option value="manual">存在冲突时手动选择（推荐）</option>
+              <option value="local">本地优先</option>
+              <option value="remote">远端优先</option>
+            </select>
+          </label>
+          <div class="btn-row">
+            <button id="sync" type="button" class="primary">双向同步</button>
+            <button id="pull" type="button">拉取并比较</button>
+            <button id="push" type="button" disabled>强制覆盖上传</button>
+          </div>
+          <small>双向同步采用「预览确认 → 事务写回 → 校验提交」两阶段流程。</small>
+        </div>
+
+        <pre id="diff" class="output-box" data-empty="点击「拉取并比较」或「双向同步」后在此查看远端快照与差异摘要"></pre>
+      </section>
+    </div>
+  </div>
+
+  <!-- 页签 2：历史（历史加密备份） -->
+  <div id="panel-history" class="tab-panel" role="tabpanel" hidden>
+    <div class="single-col">
+      <section class="setting-group">
+        <div class="card-head">
+          <h2>历史加密备份</h2>
+          <div class="btn-row">
+            <button id="refresh-backups" type="button">刷新历史备份</button>
+            <button id="restore-backup" type="button" class="primary" disabled>恢复到指定备份</button>
+          </div>
+        </div>
+        <p class="history-tip">每次执行写回或恢复前，系统会在本机私有目录自动保留最近 5 份加密回滚点，异常时可一键回退。</p>
+        <label style="margin:0">选择历史备份
+          <select id="backup-list" style="margin-top:5px" disabled><option value="">暂无历史备份</option></select>
+        </label>
+      </section>
+    </div>
+  </div>
+
+  <!-- 页签 3：设置（连接 + 高级） -->
+  <div id="panel-settings" class="tab-panel" role="tabpanel" hidden>
+    <div class="single-col">
+      <div class="sub-tabs" role="tablist" aria-label="设置分类">
+        <button type="button" class="sub-tab" role="tab" data-subtab="basic" aria-selected="true">连接</button>
+        <button type="button" class="sub-tab" role="tab" data-subtab="advanced" aria-selected="false">高级</button>
+      </div>
+
+      <!-- 设置 -> 连接 -->
+      <div id="subpanel-basic" class="setting-group" role="tabpanel">
+        <section class="setting-group">
+          <h2>GitHub 私有仓库连接</h2>
+          <label>私有仓库
+            <input id="repo" type="text" placeholder="owner/repo 或 https://github.com/owner/repo" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off">
+          </label>
+          <label>GitHub Fine-grained Token
+            <input id="token" type="password" autocomplete="off">
+          </label>
+          <label for="password" style="margin-bottom:0">同步密码（至少 16 字符）</label>
+          <div class="password-wrap">
+            <input id="password" type="password" autocomplete="off">
+            <button id="toggle-password" type="button" aria-label="显示同步密码" aria-pressed="false" title="显示同步密码">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/><path id="eye-slash" d="M3 3l18 18" hidden/></svg>
+            </button>
+          </div>
+          <div class="btn-row">
+            <button id="save-connection" type="button" class="primary">保存连接</button>
+            <button id="clear" type="button" class="danger-outline">清除已保存连接</button>
+          </div>
+          <small>连接信息加密保存在扩展私有数据目录，同步密码仅在本地派生密钥，绝不上传至 GitHub。</small>
+        </section>
+      </div>
+
+      <!-- 设置 -> 高级（全部默认收起，点击展开） -->
+      <div id="subpanel-advanced" class="setting-group" role="tabpanel" hidden>
+        <details class="sub-details">
+          <summary>离线同步</summary>
+          <div class="sub-details-body">
+            <div class="btn-row">
+              <button id="export" type="button">生成加密备份</button>
+              <button id="inspect" type="button">检查粘贴的密文</button>
+            </div>
+            <textarea id="envelope" placeholder="粘贴 HanakoSync 生成的加密密文（请勿粘贴明文 API Key）"></textarea>
+            <div class="sub-divider"></div>
+            <label style="margin:0">恢复方式
+              <select id="restore-mode" style="margin-top:5px">
+                <option value="remote">1. 以云端/密文为准（覆盖本地）</option>
+                <option value="local">2. 以本地为准（保留本地数据，不覆盖）</option>
+                <option value="merge">3. 合并密文与本地</option>
+              </select>
+            </label>
+            <label id="restore-priority-wrap" style="margin:0" hidden>合并冲突处理方式
+              <select id="restore-priority" style="margin-top:5px">
+                <option value="manual">存在冲突时手动选择（推荐）</option>
+                <option value="local">以本地为主（冲突时保留本地）</option>
+                <option value="remote">以密文为主（冲突时采用密文）</option>
+              </select>
+            </label>
+            <div class="btn-row">
+              <button id="auto-restore" type="button" class="primary">恢复到本地</button>
+            </div>
+            <small>无需 GitHub 时可生成端到端加密密文传输至另一台电脑，在此检查并单向恢复到本地（不推送至云端）。</small>
+          </div>
+        </details>
+
+        <details class="sub-details">
+          <summary>手动查看单个供应商凭据（兜底）</summary>
+          <div class="sub-details-body">
+            <label style="margin:0">选择已拉取快照中的供应商
+              <select id="restore" style="margin-top:5px" disabled><option value="">暂无可查看的供应商凭据</option></select>
+            </label>
+            <div class="btn-row">
+              <button id="reveal" type="button" disabled>显示所选 Key（30 秒）</button>
+              <button id="hide" type="button">隐藏</button>
+            </div>
+            <pre id="secret" class="output-box" data-empty="点击「显示所选 Key」后仅在本地短暂展示 30 秒"></pre>
+          </div>
+        </details>
+
+        <details class="sub-details">
+          <summary>宿主运行时自检</summary>
+          <div class="sub-details-body">
+            <div class="btn-row">
+              <button id="diagnostics" type="button">运行只读自检</button>
+              <button id="probe-runtime" type="button" class="primary">运行受管脚本探测（P0）</button>
+              <button id="probe-resources" type="button">运行 ResourceIO 最小化验证</button>
+            </div>
+            <label style="margin:0">独立空白测试目录（可选，不填仅测 dataDir）
+              <input id="probe-dir" placeholder="例如 D:/tmp/hanako-probe（禁止填 .hanako）" autocomplete="off" style="margin-top:5px">
+            </label>
+            <pre id="diagnostic-result" class="output-box" data-empty="只读自检不读取 API Key、不联网、不修改宿主配置"></pre>
+          </div>
+        </details>
+      </div>
+    </div>
+  </div>
+</main>
+
+<div id="toast-stack" class="toast-stack" role="status" aria-live="polite" aria-atomic="false"></div>
+<div id="confirm-backdrop" class="confirm-backdrop" hidden><div class="confirm-panel" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message"><h2 id="confirm-title"></h2><p id="confirm-message"></p><div class="confirm-actions"><button type="button" id="confirm-cancel">取消</button><button type="button" id="confirm-accept" class="confirm-primary">确认</button></div></div></div>
+<div id="plan-backdrop" class="confirm-backdrop" hidden><div class="confirm-panel plan-panel" role="dialog" aria-modal="true" aria-labelledby="plan-title"><h2 id="plan-title">同步冲突确认</h2><p id="plan-subtitle" class="note"></p><div class="plan-kpis"><div class="plan-kpi"><span>新增</span><b id="kpi-add">0</b></div><div class="plan-kpi"><span>修改</span><b id="kpi-mod">0</b></div><div class="plan-kpi"><span>删除</span><b id="kpi-del">0</b></div><div class="plan-kpi"><span>冲突</span><b id="kpi-conf">0</b></div></div><div class="plan-bulk"><button type="button" id="plan-all-local">全部以本地为准</button><button type="button" id="plan-all-remote">全部以云端为准</button></div><div id="plan-list" class="plan-list"></div><div class="plan-footer"><span id="plan-counter" class="note"></span><div class="confirm-actions"><button type="button" id="plan-cancel">取消</button><button type="button" id="plan-accept" class="confirm-primary">确认执行</button></div></div></div></div>
+<script type="module" src="sync.js"></script>
+</body>
+</html>
