@@ -32,10 +32,11 @@ function hide() {
 }
 
 function updateButtons() {
-  $('sync').disabled = busy || recoveryBlocked;
+  $('sync').disabled = busy || recoveryBlocked || !loaded;
+  for(const b of $('domains').querySelectorAll('.domain-expand'))b.disabled=busy||!loaded;
   $('push').disabled = busy || recoveryBlocked || !pulled || !loaded;
   $('reveal').disabled = busy || !$('restore').options.length;
-  $('auto-restore').disabled = busy || recoveryBlocked || !$('envelope').value.trim();
+  $('auto-restore').disabled = busy || recoveryBlocked || !loaded || !$('envelope').value.trim();
   $('restore-backup').disabled = busy || !$('backup-list').options.length;
 }
 
@@ -88,12 +89,132 @@ function inputs() {
   return {repo: $('repo').value.trim(), token: $('token').value, password: $('password').value};
 }
 
+const domainIds = ['providers','agents','roles','settings','extensions','skills','sessions'];
+let inventory = null;
+let inventoryStatus = {};
+let inventoryCaps = {};
+const excludedItems = Object.fromEntries(domainIds.map(d => [d,new Set()]));
+const excludedModels = new Set();
+const excludedKeys = new Set();
+const expandedProviders = new Set();
+const modelKey = (p,m) => JSON.stringify([p,m]);
+const cardFor = d => $('domains').querySelector('[data-domain="'+d+'"]');
+const domainBox = d => cardFor(d).querySelector('.domain-row input');
+const entries = d => inventory?.[d] || [];
+const domainEnabled = d => domainBox(d).checked;
+function selectedDomains() { return domainIds.filter(domainEnabled); }
 function keys() {
-  return [...$('providers').querySelectorAll('input:checked')].map((x) => x.value);
+  return domainEnabled('providers') ? entries('providers').filter(p => !excludedItems.providers.has(p.id) && !p.isOAuth && p.hasKey && !excludedKeys.has(p.id)).map(p => p.id) : [];
 }
-
-function selectedDomains() {
-  return [...$('domains').querySelectorAll('input:checked')].map((x) => x.value);
+function selection() {
+  return {items:Object.fromEntries(domainIds.map(d=>[d,[...excludedItems[d]]])),models:[...excludedModels].map(s=>JSON.parse(s)),keys:[...excludedKeys]};
+}
+function node(tag,cls,text) {
+  const e=document.createElement(tag); if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;
+}
+function checkItem(label,checked,change,disabled=false) {
+  const l=node('label','detail-item'),i=document.createElement('input');
+  i.type='checkbox';i.checked=checked;i.disabled=disabled;i.onchange=()=>{if(!busy)change(i.checked);};
+  l.append(i,node('span','',label));return l;
+}
+function action(label,fn) {const b=node('button','',label);b.type='button';b.onclick=()=>{if(!busy)fn();};return b;}
+function setProvider(p,on){
+  if(on){excludedItems.providers.delete(p.id);excludedKeys.delete(p.id);for(const id of p.models||[])excludedModels.delete(modelKey(p.id,id));}
+  else{excludedItems.providers.add(p.id);if(!p.isOAuth)excludedKeys.add(p.id);for(const id of p.models||[])excludedModels.add(modelKey(p.id,id));}
+}
+function setDomainItems(d,on) {
+  excludedItems[d].clear();
+  if(d==='providers'){excludedModels.clear();excludedKeys.clear();}
+  if(!on) for(const x of entries(d)) {if(d==='providers')setProvider(x,false);else excludedItems[d].add(x.id);}
+  domainBox(d).checked=on;domainBox(d).indeterminate=false;
+}
+function updateCounts() {
+  for(const d of domainIds){
+    const box=domainBox(d),card=cardFor(d),all=entries(d);
+    if(inventory && all.length && all.every(x=>excludedItems[d].has(x.id)))box.checked=false;
+    const on=box.checked;
+    const selected=on?all.filter(x=>!excludedItems[d].has(x.id)):[];
+    const some=selected.length<all.length || (d==='providers' && selected.some(p=>(p.models||[]).some(id=>excludedModels.has(modelKey(p.id,id)))||(!p.isOAuth&&excludedKeys.has(p.id))));
+    box.indeterminate=on&&some;
+    const count=(n,total)=>n===total?String(total):n+'/'+total;
+    let label='—';
+    if(inventory) {
+      if(d==='providers'){
+        const total=all.reduce((n,p)=>n+(p.models||[]).length,0);
+        const chosen=selected.reduce((n,p)=>n+(p.models||[]).filter(id=>!excludedModels.has(modelKey(p.id,id))).length,0);
+        label=count(selected.length,all.length)+' 家 · '+count(chosen,total)+' 模型';
+      }else label=count(selected.length,all.length)+' 项';
+      const st=inventoryStatus[d];
+      if(['failed','denied','unsupported'].includes(st))label='不可读取';
+      else if(st==='partial'&&d!=='sessions')label+='（部分）';
+      else if(inventoryCaps[d]?.write===false)label+=' · 仅备份';
+    }
+    card.querySelector('.domain-count').textContent=label;
+  }
+  $('selection-hint').textContent=inventory?selectedDomains().length+'/'+domainIds.length+' 类已选':'刷新后查看详情';
+}
+function detailToolbar(d,body,render) {
+  const bar=node('div','detail-toolbar');
+  bar.append(action('全选',()=>{setDomainItems(d,true);render();updateCounts();}),action('取消全选',()=>{setDomainItems(d,false);render();updateCounts();}));
+  body.append(bar);return bar;
+}
+function renderProviders(body) {
+  const previousScroll=body.querySelector('.detail-scroll')?.scrollTop||0;
+  body.replaceChildren();
+  detailToolbar('providers',body,()=>renderProviders(body));
+  const list=node('div','detail-scroll');
+  for(const p of entries('providers')){
+    const wrap=node('div','provider-entry'),row=node('div','provider-line'),models=node('div','provider-models');
+    models.hidden=!expandedProviders.has(p.id);
+    const selected=domainEnabled('providers')&&!excludedItems.providers.has(p.id);
+    const label=checkItem(p.label,selected,on=>{
+      if(on)domainBox('providers').checked=true;
+      setProvider(p,on);updateCounts();renderProviders(body);
+    });
+    const n=(p.models||[]).filter(id=>selected&&!excludedModels.has(modelKey(p.id,id))).length;
+    const stat=node('span','provider-meta',n+'/'+(p.models||[]).length+' 模型');
+    const expand=action(models.hidden?'展开':'收起',()=>{models.hidden=!models.hidden;if(models.hidden)expandedProviders.delete(p.id);else expandedProviders.add(p.id);expand.textContent=models.hidden?'展开':'收起';expand.setAttribute('aria-expanded',String(!models.hidden));});
+    expand.setAttribute('aria-expanded',String(!models.hidden));row.append(label,stat,expand);wrap.append(row);
+    if(p.isOAuth) models.append(node('p','domain-note','OAuth 登录凭据不迁移'));
+    else models.append(checkItem('同步 API Key'+(p.hasKey?'':'（本地未配置）'),selected&&!excludedKeys.has(p.id),on=>{if(on){domainBox('providers').checked=true;excludedItems.providers.delete(p.id);excludedKeys.delete(p.id);}else excludedKeys.add(p.id);updateCounts();renderProviders(body);}));
+    const tools=node('div','detail-toolbar');
+    const bulk=on=>{if(on){domainBox('providers').checked=true;excludedItems.providers.delete(p.id);}for(const id of p.models||[]){if(on)excludedModels.delete(modelKey(p.id,id));else excludedModels.add(modelKey(p.id,id));}updateCounts();renderProviders(body);};
+    tools.append(action('全选模型',()=>bulk(true)),action('取消全选模型',()=>bulk(false)));models.append(tools);
+    for(const id of p.models||[]){
+      models.append(checkItem(id,selected&&!excludedModels.has(modelKey(p.id,id)),on=>{if(on){domainBox('providers').checked=true;excludedItems.providers.delete(p.id);excludedModels.delete(modelKey(p.id,id));}else excludedModels.add(modelKey(p.id,id));updateCounts();renderProviders(body);}));
+    }
+    wrap.append(models);list.append(wrap);
+  }
+  if(!entries('providers').length)list.append(node('p','domain-note','暂无可读取项目'));
+  body.append(list);list.scrollTop=previousScroll;
+}
+function renderDomain(d) {
+  const body=cardFor(d).querySelector('.domain-detail');
+  if(d==='providers'){renderProviders(body);return;}
+  body.replaceChildren();
+  detailToolbar(d,body,()=>renderDomain(d));
+  if(inventoryCaps[d]?.write===false) body.append(node('p','domain-note','当前仅支持备份，不支持自动恢复'));
+  if(d==='sessions')body.append(node('p','domain-note','这里只展示会话名称，同步时读取正文'));
+  const list=node('div','detail-scroll');
+  if(entries(d).length>30){
+    const search=node('input','detail-search');search.type='search';search.placeholder='搜索项目';search.oninput=()=>{const q=search.value.toLowerCase();for(const e of list.children)e.hidden=!e.textContent.toLowerCase().includes(q);};body.append(search);
+  }
+  for(const x of entries(d))list.append(checkItem(x.label,domainEnabled(d)&&!excludedItems[d].has(x.id),on=>{if(on){domainBox(d).checked=true;excludedItems[d].delete(x.id);}else excludedItems[d].add(x.id);updateCounts();}));
+  if(!entries(d).length)list.append(node('p','domain-note','暂无可读取项目'));
+  body.append(list);
+}
+function redrawOpen(){updateCounts();for(const d of domainIds)if(!cardFor(d).querySelector('.domain-detail').hidden)renderDomain(d);}
+for(const d of domainIds){
+  const card=cardFor(d),box=domainBox(d),toggle=card.querySelector('.domain-expand'),body=card.querySelector('.domain-detail');
+  box.onchange=()=>{if(busy)return;setDomainItems(d,box.checked);redrawOpen();};
+  toggle.onclick=()=>{if(busy||!inventory)return;body.hidden=!body.hidden;toggle.textContent=body.hidden?'展开':'收起';toggle.setAttribute('aria-expanded',String(!body.hidden));if(!body.hidden)renderDomain(d);};
+}
+$('select-all').onclick=()=>{if(busy)return;for(const d of domainIds)setDomainItems(d,true);redrawOpen();};
+$('select-none').onclick=()=>{if(busy)return;for(const d of domainIds)setDomainItems(d,false);redrawOpen();};
+function setInventory(r){
+  inventory=r.inventory||{};inventoryStatus=r.snapshot?.domainStatus||{};inventoryCaps=r.host?.domainCapabilities||{};
+  for(const d of domainIds)if(!domainEnabled(d))setDomainItems(d,false);
+  redrawOpen();
 }
 
 function formatDomains(d) {
@@ -325,53 +446,10 @@ function bind(id, f) {
 }
 
 bind('list', async () => {
-  const domains = selectedDomains();
-  if (domains.length === 0) {
-    throw Error('请至少勾选一个同步数据域');
-  }
-  const selected = new Set(keys());
-  const r = await req('list', {domains});
-  const host = r.host || {};
-  const layers = host.layers || {};
-  const sdkText = host.sdkSyncAvailable ? 'SDK 可用' : 'SDK 不可用';
-  const resText = layers.resourceIo?.available ? 'ResourceIO 可用' : 'ResourceIO 不可用';
-  const rtText = host.runtimeAvailable
-    ? '受管脚本可用'
-    : ('受管脚本：' + (layers.runtime?.state || '未就绪'));
-  const fsText = layers.nodeFs?.hostHomeWritable
-    ? 'Node FS 可读写'
-    : (layers.nodeFs?.kind === 'access_denied' ? 'Node FS 沙箱隔离（正常）' : 'Node FS 不可用');
-  const ps = r.snapshot.providerStats;
-  const statsLine = ps
-    ? '\n供应商/模型统计：已配置供应商 ' + ps.configuredProviders + '（已启用 ' + ps.enabledProviders + ' / 当前可用 ' + ps.availableProviders + '） · 已配置模型 ' + ps.configuredModels + '（当前可用 ' + ps.availableModels + '） · SDK 独有模型 ' + (ps.sdkOnlyModels ?? 0) + '（仅展示统计，不写回） · 来源 ' + ps.sourceMode
-    : '';
-  const agentStatsLine = r.snapshot.agentStats ? '\n助手目录候选 ' + r.snapshot.agentStats.directoryCandidates + ' · 已确认同步 ' + r.snapshot.agentStats.selected + ' · 未确认排除 ' + r.snapshot.agentStats.unconfirmed : '';
-  const homeLine = '\n真实数据目录：' + (r.snapshot.dataHome?.path || host.hostHome || '未定位') + '（' + (r.snapshot.dataHome?.source || host.source || 'unknown') + '）';
-  const sessionStats = r.snapshot.sessionStats;
-  const sessionLine = sessionStats?.listOnly ? '\n聊天记录：' + (sessionStats.listStatus === 'complete' ? sessionStats.count + ' 个会话（仅列表统计，同步时读取正文）' : '列表读取未完整（' + sessionStats.listStatus + '），当前 ' + sessionStats.count + ' 个') : '';
-  const domainStatusLine = r.snapshot.domainStatus
-    ? '\n采集完整度：' + Object.entries(r.snapshot.domainStatus).map(([k, v]) => k + '=' + (k === 'sessions' && sessionStats?.listOnly && sessionStats.listStatus === 'complete' ? '列表已读取' : v)).join(' · ')
-    : '';
-  const capSummary = host.domainCapabilities
-    ? '\n分域能力与生效：' + Object.entries(host.domainCapabilities).map(([k, v]) => k + '(' + (v.read ? '读' : '-') + '/' + (v.write ? '写' : '仅备份') + ':' + (v.effectMode || '-') + ')').join(' · ')
-    : '';
-  $('local-summary').textContent = formatDomains(r.snapshot.domains)
-    + statsLine + agentStatsLine + homeLine
-    + '\n运行通道：' + sdkText + ' · ' + resText + ' · ' + rtText + ' · ' + fsText
-    + sessionLine + domainStatusLine + capSummary;
-  $('providers').replaceChildren(...r.snapshot.providers.map((p) => {
-    const l = document.createElement('label');
-    const i = document.createElement('input');
-    const isOAuth = p.isOAuth === true || /oauth|codex/i.test(p.id);
-    i.type = 'checkbox';
-    i.value = p.id;
-    i.disabled = isOAuth;
-    i.checked = !isOAuth && selected.has(p.id);
-    l.append(i, document.createTextNode(' ' + p.id + '（' + p.models.length + ' 个模型 / ' + (p.paramCount || 0) + ' 项参数' + (isOAuth ? ' · OAuth 自动跳过 Key' : '') + '）'));
-    return l;
-  }));
+  const r = await req('list', {domains:domainIds});
+  setInventory(r);
   loaded = true;
-  toast('已读取本地数据与宿主兼容性信息', 'success');
+  toast('本地数据刷新完成', 'success');
 });
 
 bind('export', async () => {
@@ -383,7 +461,7 @@ bind('export', async () => {
     throw Error('请至少勾选一个同步数据域');
   }
   const epoch = visibilityEpoch;
-  const r = await req('export', {password: inputs().password, includeKeys: keys(), domains});
+  const r = await req('export', {password: inputs().password, includeKeys: keys(), domains, selection:selection()});
   if (epoch !== visibilityEpoch) {
     return;
   }
@@ -394,7 +472,7 @@ bind('export', async () => {
 
 bind('inspect', async () => {
   const epoch = visibilityEpoch;
-  const r = await req('inspect', {envelope: $('envelope').value, password: inputs().password, domains: selectedDomains()});
+  const r = await req('inspect', {envelope: $('envelope').value, password: inputs().password, domains: selectedDomains(), selection:selection()});
   if (epoch !== visibilityEpoch) {
     return;
   }
@@ -419,6 +497,7 @@ bind('auto-restore', async () => {
     repo: inputs().repo,
     domains,
     includeKeys: true,
+    selection:selection(),
     mode,
     mergePriority,
   });
@@ -472,7 +551,7 @@ bind('sync', async () => {
   const strategy = $('strategy').value;
   const epoch = visibilityEpoch;
   toast('正在拉取并生成双向同步预览…');
-  const preview = await req('sync.preview', {...inputs(), includeKeys: keys(), domains, strategy, restoreKeys: true});
+  const preview = await req('sync.preview', {...inputs(), includeKeys: keys(), domains, strategy, restoreKeys: true, selection:selection()});
   if (epoch !== visibilityEpoch) {
     return;
   }
@@ -518,7 +597,7 @@ bind('sync', async () => {
 bind('pull', async () => {
   invalidate();
   const epoch = visibilityEpoch;
-  const r = await req('pull', {...inputs(), domains: selectedDomains()});
+  const r = await req('pull', {...inputs(), domains: selectedDomains(), selection:selection()});
   if (epoch !== visibilityEpoch) {
     return;
   }
@@ -549,13 +628,13 @@ bind('push', async () => {
   }
   const expectedSha = remote;
   toast('正在生成强制上传差异预览…');
-  const preview = await req('push.preview', {...inputs(), expectedSha, includeKeys: keys(), domains});
+  const preview = await req('push.preview', {...inputs(), expectedSha, includeKeys: keys(), domains, selection:selection()});
   const blockedNote = preview.blockedDomains?.length > 0
     ? '（已阻止 ' + preview.blockedDomains.map((b) => b.domain).join(', ') + ' 覆盖）'
     : '';
   const choice = await askPlanConfirmation({
     title: remote === null ? '首次上传加密快照确认' : '强制覆盖上传差异确认',
-    subtitle: '仅已勾选且完整读取的数据域（' + preview.appliedDomains.join(', ') + '）会覆盖远端，未勾选域保留远端原样' + blockedNote,
+    subtitle: '仅已勾选且完整读取的项目（' + preview.appliedDomains.join(', ') + '）会更新远端，未勾选项目保留远端原样' + blockedNote,
     counts: preview.counts,
     items: preview.items,
     acceptLabel: '确认上传',

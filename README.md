@@ -20,7 +20,7 @@ HanakoSync 是一款面向 [OpenHanako](https://github.com/liliMozi/openhanako) 
 适用宿主：OpenHanako 1.6.60-beta（v2 App）。
 
 1. 前往本仓库 [Actions 构建产物](https://github.com/SculptureTime/HanakoSync/actions) 下载最新构建的 `HanakoSync-install`。
-2. 解压下载的外层 ZIP，找到 `HanakoSync-v0.2.4-install.zip`。
+2. 解压下载的外层 ZIP，找到 `HanakoSync-v0.2.5-install.zip`。
 3. 在 OpenHanako 的扩展市场选择「本地安装」，导入该安装包。
 4. 安装完成后，从左侧导航栏打开 HanakoSync。
 
@@ -31,7 +31,7 @@ HanakoSync 是一款面向 [OpenHanako](https://github.com/liliMozi/openhanako) 
 1. 创建并初始化一个 GitHub **私有仓库**，用于保存加密快照。
 2. 在 [GitHub Token 设置](https://github.com/settings/personal-access-tokens/new) 中创建 Fine-grained Token，仅授权该数据仓库，设置 Contents 为 Read and write、Metadata 为 Read。
 3. 在 HanakoSync 中填写仓库地址（`owner/repo` 或完整 GitHub 仓库链接）、Token 和至少 16 字符的同步密码。
-4. 刷新本地数据（聊天记录仅统计会话数量，实际备份或同步时才读取正文）。默认勾选全部数据域，可自行取消；普通 API Key 仍按供应商勾选，自定义请求头随普通供应商配置加密同步。
+4. 刷新本地数据（聊天记录仅统计会话数量，实际备份或同步时才读取正文）。默认勾选全部数据域，可自行取消；展开分类可选择具体项目；普通 API Key 默认勾选（OAuth 除外），支持全选和取消全选。未勾选项目在两端保持原样，自定义请求头随普通供应商配置加密同步。
 5. 点击「拉取并比较」，确认远端状态后上传加密快照。
 6. 在另一台设备上使用同一个数据仓库和同步密码拉取快照，根据提示手动恢复模型及凭据。
 

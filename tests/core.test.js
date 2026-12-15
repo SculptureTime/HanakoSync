@@ -12,7 +12,7 @@ test('diagnostics does not call credentials or network',async()=>{const routes={
 
 test('diagnostics survives denied model permission and still reports capability status',async()=>{const routes={};await apply({routes:{register:async f=>f({get:(p,h)=>routes[p]=h,post:(p,h)=>routes[p]=h})},models:{list:async()=>{throw Error('permission denied sensitive-example')}},bus:{request:async(name)=>{assert.equal(name,'app:capabilities');return {capabilities:[{capability:'app/models.read',status:'denied',enforcement:'hard'}]}}}});const r=await routes['/rpc']({req:{json:async()=>({method:'diagnostics'})},json:x=>x});assert.equal(r.ok,true);assert.equal(r.diagnostics.checks.models.ok,false);assert.equal(r.diagnostics.capabilities[0].status,'denied');assert(!JSON.stringify(r).includes('sensitive-example'));});
 
-import {mergeSnapshots} from '../lib/merge.js';
+import {mergeSnapshots,projectSelection,replaceSelectedDomains,selectedWriteTarget} from '../lib/merge.js';
 import {sanitizeProviderExtra} from '../lib/host/adapter.js';
 test('custom headers survive encryption and merge without plaintext in previews',async()=>{
  const headers={Authorization:'Bearer user-manual-secret-12345','X-Api-Key':'sk-user-header-secret-12345','X-Custom':'custom-value'};
@@ -32,5 +32,21 @@ test('lightweight list refresh counts 557 sessions without history; full snapsho
  assert.equal(historyCalls,0);assert.equal(listCalls,1);assert.equal(light.sessions.length,0);assert.equal(light.domainStatus.sessions,'partial');assert.equal(summary(light).domains.sessions,557);assert.equal(summary(light).sessionStats.listStatus,'complete');
  const full=await collect(ctx,[],opts);assert.equal(historyCalls,557);assert.equal(full.sessions.length,557);assert.equal(full.sessions[0].messages[0].content,'test message');
  const routes={};await apply({...ctx,routes:{register:async f=>f({get:(p,h)=>routes[p]=h,post:(p,h)=>routes[p]=h})}});
- const res=await routes['/rpc']({req:{json:async()=>({method:'list',params:{domains:['sessions']}})},json:x=>x});assert.equal(res.ok,true);assert.equal(res.snapshot.domains.sessions,557);assert.equal(historyCalls,557);
+ const res=await routes['/rpc']({req:{json:async()=>({method:'list',params:{domains:['sessions']}})},json:x=>x});assert.equal(res.ok,true);assert.equal(res.snapshot.domains.sessions,557);assert.equal(res.inventory.sessions.length,557);assert.deepEqual(res.inventory.sessions[0],{id:'s0',label:'session 0'});assert(!JSON.stringify(res.snapshot).includes('session 0'));assert.equal(historyCalls,557);
+});
+
+test('item/model/key exclusions preserve both sides and base; first push and export omit unchecked records',()=>{
+ const make=(tag)=>({version:2,createdAt:'2026-12-12T00:00:00Z',scope:['providers','agents','settings','sessions'],domainStatus:{providers:'complete',agents:'complete',settings:'complete',sessions:'complete',roles:'excluded',skills:'excluded',extensions:'excluded'},providers:[{id:'p',models:['keep','skip'],modelSpecs:{keep:{name:tag},skip:{name:tag}},baseUrl:'https://example.invalid',api:'openai',apiKey:'key-'+tag},{id:'other',models:['m'],baseUrl:'https://example.invalid',api:'openai',apiKey:'other-'+tag}],agents:[{id:'a',profile:{name:tag}},{id:'b',profile:{name:tag}}],settings:{one:{data:tag},two:{data:tag}},sessions:[{id:'s',messages:[{content:tag}]}]});
+ const base=make('base'),local=make('local'),remote=make('remote'),selection={items:{providers:['other'],agents:['b'],settings:['two'],sessions:['s']},models:[['p','skip']],keys:['p']};
+ const projected=projectSelection(local,selection);assert.deepEqual(projected.providers.map(p=>p.id),['p']);assert.deepEqual(projected.providers[0].models,['keep']);assert.equal(projected.providers[0].apiKey,undefined);assert.equal(projected.agents.length,1);assert.equal(projected.settings.two,undefined);assert.equal(projected.sessions.length,0);
+ const merged=mergeSnapshots(base,local,remote,{strategy:'local',selection});
+ for(const [target,tag] of [[merged.localTarget,'local'],[merged.remoteTarget,'remote'],[merged.baseTarget,'base']]){
+  const p=target.providers.find(x=>x.id==='p');assert.equal(p.apiKey,'key-'+tag);assert.equal(p.modelSpecs.skip.name,tag);assert.equal(p.modelSpecs.keep.name,'local');
+  assert.equal(target.providers.find(x=>x.id==='other').apiKey,'other-'+tag);assert.equal(target.agents.find(x=>x.id==='b').profile.name,tag);assert.equal(target.settings.two.data,tag);assert.equal(target.sessions[0].messages[0].content,tag);
+ }
+ assert(!merged.planItems.some(x=>x.id.includes('.skip')||x.id.includes('.apiKey')||x.id.startsWith('agents.b')));
+ const write=selectedWriteTarget(remote,local,selection);assert.equal(write.providers.length,1);assert.equal(write.providers[0].apiKey,undefined);assert.equal(write.providers[0].modelSpecs.skip.name,'local');assert.equal(write.agents.length,1);assert.equal(write.sessions.length,0);
+ const first=mergeSnapshots(null,local,null,{selection});assert.equal(first.remoteTarget.providers[0].apiKey,undefined);assert.deepEqual(first.remoteTarget.providers[0].models,['keep']);assert.equal(first.remoteTarget.agents.length,1);
+ const forced=replaceSelectedDomains(local,remote,local.scope,selection).snapshot;assert.equal(forced.providers.find(x=>x.id==='p').apiKey,'key-remote');assert.equal(forced.providers.find(x=>x.id==='p').modelSpecs.skip.name,'remote');
+ const unchanged=mergeSnapshots(base,local,remote,{strategy:'local',selection:{items:{providers:['p','other'],agents:['a','b'],settings:['one','two'],sessions:['s']}}});assert.equal(unchanged.localWriteNeeded,false);assert.equal(unchanged.remoteWriteNeeded,false);
 });

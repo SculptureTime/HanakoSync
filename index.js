@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {defineApp} from './vendor/hana-sdk/dist/app-contract/server-client.js';
-import {collect,seal,openSnapshot,summary,diff,diffDomains,SyncError,listModels,hostFailure,errorMetadata,normalizeDomains} from './lib/core.js';
+import {collect,seal,openSnapshot,summary,localInventory,diff,diffDomains,SyncError,listModels,hostFailure,errorMetadata,normalizeDomains} from './lib/core.js';
 import {client,normalizeRepository} from './lib/github.js';
 import {createConnectionStore} from './lib/connection-store.js';
 import {
@@ -30,7 +30,7 @@ const MANIFEST_CAPABILITIES = [
   'app/runtime.network',
 ];
 const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills']);
-import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint} from './lib/merge.js';
+import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint,normalizeSelection,hasSelection,projectSelection,selectedWriteTarget} from './lib/merge.js';
 import {runResourceIoProbe} from './lib/resource-probe.js';
 import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
 
@@ -136,7 +136,7 @@ export async function apply(ctx) {
     }
 
     const baseState = await syncState.load(b.repo);
-    const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, decisions});
+    const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, decisions, selection:b.selection});
 
     let restoreReport = null;
     if (mergeResult.localWriteNeeded) {
@@ -145,12 +145,12 @@ export async function apply(ctx) {
       if (!writableCheck.ok) {
         throw new SyncError(writableCheck.reason);
       }
-      restoreReport = await applySnapshotToHost(ctx, mergeResult.localTarget, {
+      restoreReport = await applySnapshotToHost(ctx, selectedWriteTarget(mergeResult.localTarget,localSnapshot,b.selection), {
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
         domains: mergeResult.localWritableDomains,
         includeKeys: b.restoreKeys !== false,
-        replace: true,
+        replace: !hasSelection(b.selection),
         reason: 'sync',
         expectedHashes: localSnapshot._runtimeMeta?.fileHashes || {},
         expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
@@ -290,7 +290,7 @@ export async function apply(ctx) {
 
     if (mode === 'merge') {
       const baseState = b.repo ? await syncState.load(b.repo) : null;
-      const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority, decisions});
+      const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority, decisions, selection:b.selection});
       if (!mergeResult.localWriteNeeded) {
         return {
           mode,
@@ -321,12 +321,12 @@ export async function apply(ctx) {
       if (!writableCheck.ok) {
         throw new SyncError(writableCheck.reason);
       }
-      const report = await applySnapshotToHost(ctx, mergeResult.localTarget, {
+      const report = await applySnapshotToHost(ctx, selectedWriteTarget(mergeResult.localTarget,localSnapshot,b.selection), {
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
         domains: mergeResult.localWritableDomains,
         includeKeys: b.includeKeys !== false,
-        replace: true,
+        replace: !hasSelection(b.selection),
         reason: 'restore-merge',
         writeHook: b.writeHook || null,
         rollbackHook: b.rollbackHook || null,
@@ -352,24 +352,25 @@ export async function apply(ctx) {
     if (!writableCheck.ok) {
       throw new SyncError(writableCheck.reason);
     }
-    const report = await applySnapshotToHost(ctx, cloudSnapshot, {
+    const target = selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection);
+    const report = await applySnapshotToHost(ctx, target, {
       hostHome: b.hostHome,
       dataDir: ctx.dataDir,
       domains,
       includeKeys: b.includeKeys !== false,
-      replace: true,
+      replace: !hasSelection(b.selection),
       reason: 'restore-remote',
       writeHook: b.writeHook || null,
       rollbackHook: b.rollbackHook || null,
     });
-    return {mode, report, snapshot: summary(cloudSnapshot)};
+    return {mode, report, snapshot: summary(target)};
   }
 
   const routeReceipt = await ctx.routes.register((app) => {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.4'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.5'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -589,20 +590,22 @@ export async function apply(ctx) {
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
       const s = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome, sessionListOnly: true});
       const host = await inspectHostStatus(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
-      return {snapshot: summary(s), host};
+      return {snapshot: summary(s), inventory: localInventory(s), host};
     });
 
     route('export', async (b) => {
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
       const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome});
-      return {envelope: await seal(s, b.password), snapshot: summary(s)};
+      const selected = projectSelection(s,b.selection);
+      return {envelope: await seal(selected, b.password), snapshot: summary(selected)};
     });
 
     route('inspect', async (b) => {
       const s = await openSnapshot(b.envelope, b.password);
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
       const local = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
-      return {snapshot: summary(s), diff: diff(local, s), domainDiff: diffDomains(local, s)};
+      const l=projectSelection(local,b.selection), r=projectSelection(s,b.selection);
+      return {snapshot: summary(r), diff: diff(l, r), domainDiff: diffDomains(l, r)};
     });
 
     route('pull', async (b) => {
@@ -613,7 +616,8 @@ export async function apply(ctx) {
       const s = await openSnapshot(r.envelope, b.password);
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
       const local = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
-      return {exists: true, sha: r.sha, envelope: r.envelope, snapshot: summary(s), diff: diff(local, s), domainDiff: diffDomains(local, s)};
+      const left=projectSelection(local,b.selection), right=projectSelection(s,b.selection);
+      return {exists: true, sha: r.sha, envelope: r.envelope, snapshot: summary(right), diff: diff(left, right), domainDiff: diffDomains(left, right)};
     });
 
     // 强制覆盖上传：仅允许 complete 状态的数据域覆盖远端，partial/failed/excluded/unsupported 保留远端
@@ -636,12 +640,12 @@ export async function apply(ctx) {
       if ((current?.sha || null) !== expectedSha) {
         throw new SyncError('远端已变化，请重新拉取');
       }
-      let toWrite = s;
+      let toWrite = projectSelection(s,b.selection);
       let blockedDomains = [];
       let appliedDomains = domains;
       if (current) {
         const old = await openSnapshot(current.envelope, b.password);
-        const replaced = replaceSelectedDomains(s, old, domains);
+        const replaced = replaceSelectedDomains(s, old, domains,b.selection);
         toWrite = replaced.snapshot;
         blockedDomains = replaced.blockedDomains;
         appliedDomains = replaced.appliedDomains;
@@ -649,7 +653,7 @@ export async function apply(ctx) {
           throw new SyncError('所选数据域均未完整读取（partial/failed），已阻止覆盖远端快照');
         }
         if (appliedDomains.includes('providers')) {
-          const next = new Map(s.providers.map((p) => [p.id, p]));
+          const next = new Map(replaced.snapshot.providers.map((p) => [p.id, p]));
           for (const p of old.providers) {
             if (p.apiKey && !next.get(p.id)?.apiKey) {
               throw new SyncError('本次会丢失远端已有凭据；请先恢复该供应商并勾选备份，或使用新的备份仓库');
@@ -658,7 +662,7 @@ export async function apply(ctx) {
         }
       } else {
         // 首次上传同样必须过滤非 complete 数据域，防止将读取失败/不完整的域写入空仓库
-        const filtered = filterCompleteDomainsForFirstPush(s, domains);
+        const filtered = filterCompleteDomainsForFirstPush(projectSelection(s,b.selection), domains);
         toWrite = filtered.snapshot;
         blockedDomains = filtered.blockedDomains;
         appliedDomains = filtered.appliedDomains;
@@ -668,7 +672,7 @@ export async function apply(ctx) {
       }
       const written = await gh.write(await seal(toWrite, b.password), expectedSha);
       const prevBase = await syncState.load(b.repo);
-      const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, appliedDomains).snapshot : toWrite;
+      const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, appliedDomains,b.selection).snapshot : toWrite;
       await syncState.save(b.repo, written.sha, nextBase);
       return {...written, blockedDomains, appliedDomains};
     }
@@ -693,24 +697,24 @@ export async function apply(ctx) {
       let blockedDomains = [];
       let appliedDomains = domains;
       if (old) {
-        const replaced = replaceSelectedDomains(s, old, domains);
+        const replaced = replaceSelectedDomains(s, old, domains,b.selection);
         blockedDomains = replaced.blockedDomains;
         appliedDomains = replaced.appliedDomains;
         if (appliedDomains.length === 0) {
           throw new SyncError('所选数据域均未完整读取（partial/failed），无法执行强制覆盖上传');
         }
         if (appliedDomains.includes('providers')) {
-          const next = new Map(s.providers.map((p) => [p.id, p]));
+          const next = new Map(replaced.snapshot.providers.map((p) => [p.id, p]));
           for (const p of old.providers) {
             if (p.apiKey && !next.get(p.id)?.apiKey) {
               throw new SyncError('本次会丢失远端已有凭据；请先恢复该供应商并勾选备份，或使用新的备份仓库');
             }
           }
         }
-        const previewDiff = mergeSnapshots(old, replaced.snapshot, old, {strategy: 'local'});
+        const previewDiff = mergeSnapshots(old, replaced.snapshot, old, {strategy: 'local',selection:b.selection});
         items = previewDiff.planItems.map((x) => ({...x, defaultChoice: 'local'}));
       } else {
-        const filtered = filterCompleteDomainsForFirstPush(s, domains);
+        const filtered = filterCompleteDomainsForFirstPush(projectSelection(s,b.selection), domains);
         blockedDomains = filtered.blockedDomains;
         appliedDomains = filtered.appliedDomains;
         if (appliedDomains.length === 0) {
@@ -820,7 +824,7 @@ export async function apply(ctx) {
         hostHome: b.hostHome,
       });
       const baseState = await syncState.load(b.repo);
-      const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy});
+      const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, selection:b.selection});
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
       const writableCheck = mergeResult.localWriteNeeded
         ? domainsWritableOnHost(compatibility, mergeResult.localWritableDomains)
@@ -878,16 +882,17 @@ export async function apply(ctx) {
       const readOnlyChoices = mode !== 'merge';
 
       if (mode === 'local') {
-        previewSummary = summary(localSnapshot);
+        previewSummary = summary(projectSelection(localSnapshot,b.selection));
         targetWriteDomains = [];
       } else if (mode === 'merge') {
-        const merged = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority});
+        const merged = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority,selection:b.selection});
         items = merged.planItems;
         blockedDomains = merged.blockedDomains;
         previewSummary = summary(merged.localTarget);
         targetWriteDomains = merged.localWritableDomains;
       } else {
-        const merged = mergeSnapshots(localSnapshot, localSnapshot, cloudSnapshot, {strategy: 'remote'});
+        const merged = mergeSnapshots(localSnapshot, localSnapshot, cloudSnapshot, {strategy: 'remote',selection:b.selection});
+        previewSummary = summary(selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection));
         items = merged.planItems.map((x) => ({...x, defaultChoice: 'remote'}));
         blockedDomains = merged.blockedDomains;
       }
@@ -961,6 +966,7 @@ export async function apply(ctx) {
         }
         try {
           if (typeof params.repo === 'string' && params.repo.trim()) params = {...params, repo: normalizeRepository(params.repo)};
+          if (params.selection !== undefined) params = {...params,selection:normalizeSelection(params.selection)};
           return respond({ok: true, ...(await handlers.get(body.method)(params))});
         } catch (e) {
           return respond({ok: false, error: e instanceof SyncError ? e.message : '操作 ' + body.method + '：' + hostFailure(e)}, 400);
@@ -1005,7 +1011,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.4',
+            version: '0.2.5',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,
