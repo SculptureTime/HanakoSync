@@ -550,7 +550,7 @@ async function handleCollect(req) {
   return result;
 }
 
-function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKeys = true, replace = false} = {}) {
+function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKeys = true, replace = false, preserveLocalModels = false} = {}) {
   const existingCatalogVersion = existingObj && typeof existingObj.catalogVersion === 'number' ? existingObj.catalogVersion : 2;
   if (!SUPPORTED_CATALOG_VERSIONS.has(existingCatalogVersion)) {
     throw new Error('目标 provider-catalog.json catalogVersion 不受支持：' + String(existingCatalogVersion));
@@ -584,7 +584,8 @@ function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKey
     const ids = [...new Set([...(Array.isArray(p.models) ? p.models : []), ...Object.keys(specs)])].sort();
     if (ids.length > 0) {
       const priorModels = new Map((Array.isArray(prev.models) ? prev.models : []).map(m => [typeof m === 'string' ? m : m?.id, m]));
-      merged.models = ids.map((mid) => {
+      const targetIds = preserveLocalModels ? [...new Set([...priorModels.keys(), ...ids])].filter(id=>typeof id==='string'&&id) : ids;
+      merged.models = targetIds.map((mid) => {
         const prior = priorModels.get(mid);
         const spec = sanitizeModelSpec({...specs[mid], id: mid});
         if (spec) delete spec.id;
@@ -677,6 +678,7 @@ async function handleApply(req) {
     const nextObj = mergeProviderCatalogPayload(existingObj, snapshot.providers, {
       includeKeys: req.includeKeys !== false,
       replace: req.replace === true,
+      preserveLocalModels: req.reason === 'restore-remote' || req.reason === 'restore-merge',
     });
     const localPlugins = await readProviderPlugins(hostHome);
     for (const p of snapshot.providers) {

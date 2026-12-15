@@ -232,6 +232,8 @@ $('source-none').onclick=()=>sourceBulk(false);
 
 function syncRestoreModeUi() {
   $('restore-priority-wrap').hidden = $('restore-mode').value !== 'merge';
+  $('restore-priority').value = '';
+  updateButtons();
 }
 $('restore-mode').addEventListener('change', syncRestoreModeUi);
 syncRestoreModeUi();
@@ -666,6 +668,7 @@ bind('auto-restore',async()=>{
   const selected=sourceSelection();
   if(!selected.domains.length)throw Error('请至少选择一个可恢复项目');
   const mode=$('restore-mode').value,mergePriority=$('restore-priority').value;
+  if(mode==='merge'&&!['manual','local','remote'].includes(mergePriority))throw Error('请选择合并冲突策略：本地优先、备份优先或手动选择');
   const preview=await req('restore.preview',{
     envelope:sourceState.envelope,password:source==='offline'?$('offline-password').value:inputs().password,
     ...(source==='cloud'?{repo:inputs().repo}:{}),source,...selected,includeKeys:true,mode,mergePriority

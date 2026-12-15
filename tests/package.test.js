@@ -52,3 +52,12 @@ test('v0.2.8 separates online pull from offline ciphertext and uses source inven
   assert(js.includes("req('restore.cloud',inputs())"));
   assert(js.includes("password:$('offline-password').value"));
 });
+
+
+test('v0.2.9 merge recovery requires explicit conflict priority',()=>{
+  const html=read('ui/sync.html'),js=read('ui/sync.js');
+  assert.match(html,/<select id="restore-priority">\s*<option value="" selected disabled>/);
+  assert(html.includes('本地优先（保留本地冲突字段）'));
+  assert(html.includes('备份优先（采用备份冲突字段）'));
+  assert(js.includes("if(mode==='merge'&&!['manual','local','remote'].includes(mergePriority))"));
+});

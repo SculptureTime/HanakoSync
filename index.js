@@ -283,7 +283,8 @@ export async function apply(ctx) {
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
-    const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : 'local';
+    const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : null;
+    if (mode === 'merge' && !mergePriority) throw new SyncError('合并恢复必须明确选择本地优先、备份优先或手动选择');
     const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
     const cloudSnapshot = await openSnapshot(b.envelope, b.password);
     const localSnapshot = await collectForRestore(b,cloudSnapshot,domains);
@@ -313,7 +314,7 @@ export async function apply(ctx) {
     const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
 
     if (mode === 'merge') {
-      const baseState = b.source !== 'offline' && b.repo ? await syncState.load(b.repo) : null;
+      const baseState = !b.source && b.repo ? await syncState.load(b.repo) : null;
       const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority, decisions, selection:b.selection});
       if (!mergeResult.localWriteNeeded) {
         return {
@@ -350,7 +351,7 @@ export async function apply(ctx) {
         dataDir: ctx.dataDir,
         domains: mergeResult.localWritableDomains,
         includeKeys: b.includeKeys !== false,
-        replace: !hasSelection(b.selection),
+        replace: !b.source && !hasSelection(b.selection),
         expectedHashes: localSnapshot._runtimeMeta?.fileHashes || {},
         expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
         reason: 'restore-merge',
@@ -398,7 +399,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.8'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.9'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -908,12 +909,13 @@ export async function apply(ctx) {
     route('restore.preview', async (b) => {
       await assertNoPendingRecovery();
       const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
-      const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : 'local';
+      const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : null;
+    if (mode === 'merge' && !mergePriority) throw new SyncError('合并恢复必须明确选择本地优先、备份优先或手动选择');
       const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
       const cloudSnapshot = await openSnapshot(b.envelope, b.password);
       const localSnapshot = await collectForRestore(b,cloudSnapshot,domains);
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
-      const baseState = b.source !== 'offline' && b.repo ? await syncState.load(b.repo) : null;
+      const baseState = !b.source && b.repo ? await syncState.load(b.repo) : null;
 
       let items = [];
       let blockedDomains = [];
@@ -1058,7 +1060,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.8',
+            version: '0.2.9',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

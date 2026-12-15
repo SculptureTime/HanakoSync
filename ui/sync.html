@@ -177,7 +177,7 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
 <body>
 <header class="page-heading">
   <div class="heading-left">
-    <h1>HanakoSync <small>0.2.8</small></h1>
+    <h1>HanakoSync <small>0.2.9</small></h1>
     <span class="brand-sub">端到端加密传输</span>
   </div>
   <div class="heading-right">
@@ -297,9 +297,10 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
           </label>
           <label id="restore-priority-wrap" hidden>合并冲突处理方式
             <select id="restore-priority">
-              <option value="manual">存在冲突时手动选择</option>
-              <option value="local">以本地为主</option>
-              <option value="remote">以备份为主</option>
+              <option value="" selected disabled>请选择合并冲突策略</option>
+              <option value="local">本地优先（保留本地冲突字段）</option>
+              <option value="remote">备份优先（采用备份冲突字段）</option>
+              <option value="manual">逐项手动选择</option>
             </select>
           </label>
         </div>

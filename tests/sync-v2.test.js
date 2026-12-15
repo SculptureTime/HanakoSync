@@ -640,3 +640,32 @@ test('v0.1.10-5: push.preview and push.commit enforce two-phase confirmation and
     await rm(dev.root, {recursive: true, force: true});
   }
 });
+
+
+test('v0.2.9: one-way merge requires explicit strategy and both priorities retain unique model fields', async () => {
+  const dev=await setupFakeHost('hanako-restore-priority-');
+  try{
+    const rpc=await mountApp(dev);
+    const local={version:2,createdAt:'2026-12-14T00:00:00Z',scope:['providers'],domainStatus:{providers:'complete'},
+      providers:[{id:'p',baseUrl:'https://example.com/v1',api:'openai-completions',models:['m','local-only'],modelSpecs:{m:{context:32768,image:true,maxOutput:262144}}}]};
+    const backup={...local,providers:[{id:'p',baseUrl:'https://example.org/v1',api:'openai-completions',models:['m','backup-only'],modelSpecs:{m:{context:1048576,image:false,reasoning:true}}}]};
+    const env=await seal(backup,PW);
+    const params={source:'offline',envelope:env,password:PW,mode:'merge',domains:['providers'],hostHome:dev.hostHome};
+    const missing=await rpc('restore.preview',params);
+    assert.equal(missing.ok,false);
+    assert.match(missing.error,/明确选择/);
+    const direct=await rpc('restore',{...params,confirm:true});
+    assert.equal(direct.ok,false);
+    assert.match(direct.error,/明确选择/);
+    for(const [strategy,context,image,url] of [['local',32768,true,'https://example.com/v1'],['remote',1048576,false,'https://example.org/v1']]){
+      const res=mergeSnapshots(null,local,backup,{strategy});
+      const p=res.localTarget.providers[0];
+      assert.equal(p.baseUrl,url);
+      assert.equal(p.modelSpecs.m.context,context);
+      assert.equal(p.modelSpecs.m.image,image);
+      assert.equal(p.modelSpecs.m.maxOutput,262144);
+      assert.equal(p.modelSpecs.m.reasoning,true);
+      assert.deepEqual(p.models.sort(),['backup-only','local-only','m']);
+    }
+  }finally{await rm(dev.root,{recursive:true,force:true});}
+});
