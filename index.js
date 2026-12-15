@@ -30,7 +30,7 @@ const MANIFEST_CAPABILITIES = [
   'app/runtime.network',
 ];
 const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills']);
-import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint,normalizeSelection,hasSelection,projectSelection,selectedWriteTarget,nativeRestorePlan} from './lib/merge.js';
+import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint,normalizeSelection,hasSelection,projectSelection,selectedWriteTarget,nativeRestorePlan,planFileRestore} from './lib/merge.js';
 import {runResourceIoProbe} from './lib/resource-probe.js';
 import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
 
@@ -280,6 +280,9 @@ export async function apply(ctx) {
     }
     return local;
   }
+  function fileRestorePlan(b,local,backup,compatibility,domains,decisions={}) {
+    return planFileRestore(local,backup,{mode:b.mode||'remote',strategy:b.mergePriority||'local',decisions,selection:b.selection,domains,allowDeletes:!compatibility.compatible&&compatibility.runtimeAvailable===true});
+  }
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
@@ -317,6 +320,8 @@ export async function apply(ctx) {
       const baseState = !b.source && b.repo ? await syncState.load(b.repo) : null;
       const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, cloudSnapshot, {strategy: mergePriority, decisions:mergePriority==='manual'?decisions:{}, selection:b.selection,restoreMerge:true});
       const allowedScope = restoreScope(compatibility,domains,cloudSnapshot);
+      const filePlan=b.source?fileRestorePlan({...b,mode,mergePriority},localSnapshot,cloudSnapshot,compatibility,allowedScope.writable,decisions):null;
+      if(filePlan)mergeResult.localWritableDomains=[...new Set([...mergeResult.localWritableDomains.filter(d=>!['agents','skills'].includes(d)),...filePlan.changedDomains])];
       mergeResult.localWritableDomains = mergeResult.localWritableDomains.filter(d=>allowedScope.writable.includes(d));
       mergeResult.blockedDomains.push(...allowedScope.blocked);
       mergeResult.localWriteNeeded=mergeResult.localWritableDomains.length>0;
@@ -354,6 +359,7 @@ export async function apply(ctx) {
       const sourceIds=new Set(projectSelection(cloudSnapshot,b.selection).providers.map(p=>p.id));
       target.providers=target.providers.filter(p=>sourceIds.has(p.id));
       target.providerFiles={};
+      if(filePlan)for(const d of ['agents','skills'])target[d]=filePlan.target[d];
       const report = await applySnapshotToHost(ctx, target, {
         hostHome: b.hostHome,
         dataDir: ctx.dataDir,
@@ -363,6 +369,7 @@ export async function apply(ctx) {
         expectedHashes: localSnapshot._runtimeMeta?.fileHashes || {},
         expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
         restoreDefaults: true,
+        restoreFileDeletes:filePlan?.deletes||[],
         reason: 'restore-merge',
         writeHook: b.writeHook || null,
         rollbackHook: b.rollbackHook || null,
@@ -387,6 +394,8 @@ export async function apply(ctx) {
     const {writable, blocked} = restoreScope(compatibility, domains, cloudSnapshot);
     if (!writable.length) throw new SyncError('没有可恢复的数据域：' + compatibility.reason);
     const target = selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection);
+    const filePlan=b.source?fileRestorePlan({...b,mode},localSnapshot,cloudSnapshot,compatibility,writable):null;
+    if(filePlan)for(const d of ['agents','skills'])target[d]=filePlan.target[d];
     const report = await applySnapshotToHost(ctx, target, {
       hostHome: b.hostHome,
       dataDir: ctx.dataDir,
@@ -397,6 +406,7 @@ export async function apply(ctx) {
       expectedHashes: localSnapshot._runtimeMeta?.fileHashes || {},
       expectedAbsent: localSnapshot._runtimeMeta?.absentPaths || [],
       restoreDefaults: true,
+      restoreFileDeletes:filePlan?.deletes||[],
       reason: 'restore-remote',
       writeHook: b.writeHook || null,
       rollbackHook: b.rollbackHook || null,
@@ -408,7 +418,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.10'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.11'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -953,6 +963,12 @@ export async function apply(ctx) {
         items = items.filter(x => targetWriteDomains.includes(x.domain));
       }
 
+      if(b.source && mode!=='local'){
+        const scope=restoreScope(compatibility,domains,cloudSnapshot);
+        const filePlan=fileRestorePlan({...b,mode,mergePriority},localSnapshot,cloudSnapshot,compatibility,scope.writable);
+        items=[...items.filter(x=>!['agents','skills'].includes(x.domain)),...filePlan.items];
+        if(mode==='merge')targetWriteDomains=[...new Set([...targetWriteDomains.filter(d=>!['agents','skills'].includes(d)),...filePlan.changedDomains,...(mergePriority==='manual'?filePlan.items.map(x=>x.domain):[])])];
+      }
       const writableCheck = mode === 'remote' && targetWriteDomains.length === 0
         ? {ok: false, unsupported: domains, reason: '没有可恢复的数据域：' + compatibility.reason}
         : mode === 'local' || targetWriteDomains.length === 0
@@ -1070,7 +1086,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.10',
+            version: '0.2.11',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

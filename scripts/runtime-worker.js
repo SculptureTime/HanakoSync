@@ -322,8 +322,9 @@ function normalizeCatalogProvider(id, rawEntry, includeKeySet) {
   return provider;
 }
 
-async function collectSkillFiles(dir, relPrefix = '', depth = 0, out = {}) {
+async function collectSkillFiles(dir, relPrefix = '', depth = 0, out = {}, observation = null) {
   if (depth > 4) {
+    if(observation)observation.complete=false;
     return out;
   }
   const entries = await readdir(dir, {withFileTypes: true});
@@ -331,21 +332,22 @@ async function collectSkillFiles(dir, relPrefix = '', depth = 0, out = {}) {
     if (entry.isSymbolicLink() || entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.DS_Store') {
       continue;
     }
-    if (FORBIDDEN_SECRET_FILE_RE.test(entry.name)) {
+    if (FORBIDDEN_SECRET_FILE_RE.test(entry.name) || /^(?:auth|oauth|credentials?|secrets?|tokens?)\.(?:json|yaml|yml)$/i.test(entry.name) || ['__proto__','constructor','prototype'].includes(entry.name)) {
       continue;
     }
     const full = join(dir, entry.name);
     const rel = relPrefix ? relPrefix + '/' + entry.name : entry.name;
     if (entry.isDirectory()) {
-      await collectSkillFiles(full, rel, depth + 1, out);
+      await collectSkillFiles(full, rel, depth + 1, out, observation);
     } else if (entry.isFile()) {
       const st = await stat(full);
       if (st.size <= MAX_TEXT_BYTES) {
         const buf = await readFile(full);
-        if (!buf.includes(0)) {
+        if (!buf.includes(0) && Buffer.from(buf.toString('utf8'),'utf8').equals(buf)) {
           out[rel] = buf.toString('utf8');
-        }
-      }
+          if(observation)observation.hashes[observation.prefix+rel]=sha256(buf);
+        } else if(observation)observation.complete=false;
+      } else if(observation)observation.complete=false;
     }
   }
   return out;
@@ -437,6 +439,7 @@ async function handleCollect(req) {
         }
         const files = {};
         let isPrivate = false;
+        let complete = true;
         for (const fileName of AGENT_TEXT_FILES) {
           const full = join(aDir, fileName);
           if (!(await pathExists(full))) {
@@ -444,10 +447,12 @@ async function handleCollect(req) {
           }
           const st = await lstat(full);
           if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_TEXT_BYTES) {
+            complete=false;
             continue;
           }
           const buf = await readFile(full);
           const text = buf.toString('utf8');
+          if(!Buffer.from(text,'utf8').equals(buf)||buf.includes(0)){complete=false;continue;}
           if (fileName === 'config.yaml' && /visibility:\s*["']?plugin_private["']?/i.test(text)) {
             isPrivate = true;
             break;
@@ -461,12 +466,15 @@ async function handleCollect(req) {
         const avatars = {};
         const avatarsDir = join(aDir, 'avatars');
         if (await pathExists(avatarsDir)) {
+          await assertNoSymlinkOrEscape(hostHome,'agents/'+entry.name+'/avatars');
           const avEntries = await readdir(avatarsDir, {withFileTypes: true});
           for (const av of avEntries) {
             if (!av.isFile() || av.isSymbolicLink() || !/\.(png|jpg|jpeg|webp|svg)$/i.test(av.name)) {
               continue;
             }
             const avPath = join(avatarsDir, av.name);
+            const avStat=await lstat(avPath);
+            if(avStat.isSymbolicLink()||avStat.size>MAX_AVATAR_BYTES){complete=false;continue;}
             const buf = await readFile(avPath);
             if (buf.length <= MAX_AVATAR_BYTES) {
               avatars[av.name] = buf.toString('base64');
@@ -475,7 +483,7 @@ async function handleCollect(req) {
           }
         }
         if (Object.keys(files).length > 0 || Object.keys(avatars).length > 0) {
-          agents.push({id: entry.name, visibility: 'user', files, avatars});
+          agents.push({id: entry.name, visibility: 'user', files, avatars, ...(complete?{portableFileScope:'runtime-v1'}:{})});
         }
       }
       agents.sort((a, b) => a.id.localeCompare(b.id));
@@ -535,9 +543,10 @@ async function handleCollect(req) {
         if (!entry.isDirectory() || entry.isSymbolicLink() || !isSafeRelSegment(entry.name)) {
           continue;
         }
-        const files = await collectSkillFiles(join(skillsDir, entry.name));
+        const observation={complete:true,hashes:fileHashes,prefix:'skills/'+entry.name+'/'};
+        const files = await collectSkillFiles(join(skillsDir, entry.name),'',0,{},observation);
         if (Object.keys(files).length > 0) {
-          items.push({id: entry.name, files});
+          items.push({id: entry.name, files, ...(observation.complete?{portableFileScope:'runtime-v1'}:{})});
         }
       }
       items.sort((a, b) => a.id.localeCompare(b.id));
@@ -823,7 +832,7 @@ async function handleApply(req) {
       for (const [subRel, content] of Object.entries(sk.files)) {
         const cleanSub = String(subRel || '').replaceAll('\\', '/');
         const baseName = cleanSub.split('/').pop() || '';
-        if (!cleanSub || cleanSub.includes('..') || FORBIDDEN_SECRET_FILE_RE.test(baseName) || typeof content !== 'string') {
+        if (!cleanSub || cleanSub.includes('..') || cleanSub.split('/').some(x=>!isSafeRelSegment(x)||['.git','node_modules','.DS_Store','__proto__','constructor','prototype'].includes(x)||FORBIDDEN_SECRET_FILE_RE.test(x)||/^(?:auth|oauth|credentials?|secrets?|tokens?)\.(?:json|yaml|yml)$/i.test(x)) || typeof content !== 'string' || Buffer.byteLength(content,'utf8')>MAX_TEXT_BYTES) {
           continue;
         }
         const relPath = 'skills/' + sk.id + '/' + cleanSub;
@@ -833,6 +842,31 @@ async function handleApply(req) {
     }
     if (operations.some((op) => op.relPath.startsWith('skills/'))) {
       appliedDomains.push('skills');
+    }
+  }
+
+  if(req.action!=='rollback'&&['restore-remote','restore-merge'].includes(req.reason)){
+    for(const rel of Array.isArray(req.restoreFileDeletes)?req.restoreFileDeletes:[]){
+      const parts=typeof rel==='string'?rel.split('/'):[];
+      const [domain,id,...rest]=parts;
+      if(!domains.includes(domain)||!isSafeRelSegment(id)||!Object.hasOwn(expectedHashes,rel)||isForbiddenHostRel(rel)||FORBIDDEN_SECRET_FILE_RE.test(basename(rel)))throw new Error('非法或未观察到的恢复删除路径');
+      const binary=domain==='agents'&&rest.length===2&&rest[0]==='avatars'&&/\.(png|jpg|jpeg|webp|svg)$/i.test(rest[1]);
+      const agentFile=domain==='agents'&&rest.length===1&&AGENT_TEXT_FILES.includes(rest[0])&&rest[0]!=='config.yaml';
+      const skillFile=domain==='skills'&&rest.length>0&&rest.length<=5&&rest.join('/')!=='SKILL.md'&&rest.every(x=>isSafeRelSegment(x)&&!['.git','node_modules','.DS_Store'].includes(x)&&!FORBIDDEN_SECRET_FILE_RE.test(x)&&! /^(?:auth|oauth|credentials?|secrets?|tokens?)\.(?:json|yaml|yml)$/i.test(x));
+      if(!binary&&!agentFile&&!skillFile)throw new Error('拒绝删除受保护文件：'+rel);
+      const entity=(snapshot[domain]||[]).find(x=>x.id===id);
+      if(!entity)throw new Error('恢复删除不属于所选项目：'+rel);
+      if(domain==='agents'){
+        const cfg=await assertNoSymlinkOrEscape(hostHome,'agents/'+id+'/config.yaml');
+        const retired=await assertNoSymlinkOrEscape(hostHome,'agents/'+id+'/.deleted-agent.json');
+        if(await pathExists(retired)||((await pathExists(cfg))&&/visibility:\s*["']?plugin_private/i.test(await readFile(cfg,'utf8'))))throw new Error('拒绝删除私有或已退役助手文件');
+      }
+      if(operations.some(op=>op.relPath===rel))throw new Error('恢复计划重复写入与删除：'+rel);
+      const full=await assertNoSymlinkOrEscape(hostHome,rel);
+      if(!(await pathExists(full))||sha256(await readFile(full))!==expectedHashes[rel])throw new Error('恢复删除文件已发生变化：'+rel);
+      operations.push({relPath:rel,buf:null,binary,remove:true,observedHash:expectedHashes[rel],effectMode:domain==='agents'?'RESTART_REQUIRED':'LIVE'});
+      if(!appliedDomains.includes(domain))appliedDomains.push(domain);
+      if(domain==='agents')restartRequired=true;
     }
   }
 
@@ -862,10 +896,10 @@ async function handleApply(req) {
       const oldBuf = await readFile(full);
       origRawMap.set(op.relPath, oldBuf);
       origHashMap.set(op.relPath, sha256(oldBuf));
-      if (Object.hasOwn(op, 'observedHash') && op.observedHash !== sha256(oldBuf)) throw new Error('回滚前文件已变化：' + op.relPath);
+      if ((Object.hasOwn(op, 'observedHash') && op.observedHash !== sha256(oldBuf)) || (Object.hasOwn(expectedHashes,op.relPath)&&expectedHashes[op.relPath]!==sha256(oldBuf)) || expectedAbsentSet.has(op.relPath)) throw new Error('回滚前文件已变化：' + op.relPath);
       backupFiles[op.relPath] = op.binary ? {encoding: 'base64', data: oldBuf.toString('base64')} : oldBuf.toString('utf8');
     } else {
-      if (Object.hasOwn(op, 'observedHash') && op.observedHash !== null) throw new Error('回滚前文件已被删除：' + op.relPath);
+      if ((Object.hasOwn(op, 'observedHash') && op.observedHash !== null)||Object.hasOwn(expectedHashes,op.relPath)) throw new Error('回滚前文件已被删除：' + op.relPath);
       absentBefore.push(op.relPath);
     }
   }

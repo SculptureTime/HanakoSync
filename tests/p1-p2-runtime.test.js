@@ -7,7 +7,7 @@ import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {runRuntimeApply,runRuntimeCollect,runRuntimeRollback} from '../lib/runtime-runner.js';
 import {applySnapshotToHost,createSyncJournal,createEncryptedBackupStore,TX_STATES} from '../lib/host-store.js';
-import {nativeRestorePlan,mergeSnapshots,selectedWriteTarget} from '../lib/merge.js';
+import {nativeRestorePlan,mergeSnapshots,selectedWriteTarget,planFileRestore} from '../lib/merge.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -442,5 +442,65 @@ test('v0.2.10 native and catalog merge writes selected missing fields, respects 
       assert.equal(await readFile(join(hostHome,dr),'utf8'),before);
       assert.equal(await readFile(join(hostHome,'provider-catalog.json'),'utf8'),beforeCatalog);
     }
+  }finally{await rm(work,{recursive:true,force:true});}
+});
+
+
+test('v0.2.11: assistant and skill restore chooses atomic file values, observes deletions, preserves protected files and rolls back',async()=>{
+  const work=await mkdtemp(join(tmpdir(),'hanako-file-recovery-'));
+  const hostHome=join(work,'host'),dataDir=join(work,'app-data');
+  try{
+    await mkdir(dataDir,{recursive:true});
+    const original={
+      'agents/a/config.yaml':'name: A\n',
+      'agents/a/AGENTS.md':'old instructions',
+      'agents/a/description.md':'local only',
+      'agents/b/config.yaml':'name: B\n',
+      'skills/s/SKILL.md':'old skill',
+      'skills/s/scripts/old.js':'old script',
+      'skills/s/.env':'secret stays local',
+      'skills/local/SKILL.md':'local skill'
+    };
+    const avatar=Buffer.from([137,80,78,71,0,1,2,3]);
+    for(const [rel,content] of Object.entries(original)){
+      await mkdir(dirname(join(hostHome,rel)),{recursive:true});await writeFile(join(hostHome,rel),content);
+    }
+    await mkdir(join(hostHome,'agents/a/avatars'),{recursive:true});
+    await writeFile(join(hostHome,'agents/a/avatars/old.png'),avatar);
+    const ctx=createRealWorkerCtx(dataDir);
+    const col=await runRuntimeCollect(ctx,{hostHome,domains:['agents','skills']});
+    const local={version:2,providers:[],agents:col.agents,skills:col.skills,domainStatus:{agents:'complete',skills:'complete'}};
+    const a=local.agents.find(x=>x.id==='a'),s=local.skills.find(x=>x.id==='s');
+    assert.equal(a.portableFileScope,'runtime-v1');
+    assert.equal(s.portableFileScope,'runtime-v1');
+    assert(col.fileHashes['skills/s/scripts/old.js']);
+    const backup={...local,agents:[{...a,files:{'config.yaml':'name: A\n','AGENTS.md':'new instructions'},avatars:{}}],skills:[{...s,files:{'SKILL.md':'new skill','scripts/new.js':'new script'}}]};
+    const options={domains:['agents','skills'],allowDeletes:true};
+    const preferLocal=planFileRestore(local,backup,{...options,mode:'merge',strategy:'local'});
+    assert.deepEqual(preferLocal.changedDomains,[]);
+    assert(preferLocal.items.some(x=>x.title.endsWith('scripts/new.js')));
+    const manual=planFileRestore(local,backup,{...options,mode:'merge',strategy:'manual'});
+    const choice=Object.fromEntries(manual.items.filter(x=>x.title.endsWith('description.md')).map(x=>[x.id,'remote']));
+    const manualResult=planFileRestore(local,backup,{...options,mode:'merge',strategy:'manual',decisions:choice});
+    assert.deepEqual(manualResult.deletes,['agents/a/description.md']);
+    const selected=planFileRestore(local,backup,{...options,selection:{items:{agents:['a']}}});
+    assert(!selected.deletes.some(x=>x.startsWith('agents/')));
+    const old=structuredClone(backup);delete old.agents[0].portableFileScope;delete old.skills[0].portableFileScope;
+    assert.deepEqual(planFileRestore(local,old,options).deletes,[]);
+    const plan=planFileRestore(local,backup,{...options,mode:'merge',strategy:'remote'});
+    assert.deepEqual(plan.deletes.sort(),['agents/a/avatars/old.png','agents/a/description.md','skills/s/scripts/old.js']);
+    const result=await runRuntimeApply(ctx,{hostHome,domains:plan.changedDomains,snapshot:{...local,...plan.target},restoreFileDeletes:plan.deletes,reason:'restore-merge',expectedHashes:col.fileHashes});
+    assert.deepEqual(result.filesDeleted.sort(),plan.deletes.sort());
+    assert.equal(await readFile(join(hostHome,'agents/a/AGENTS.md'),'utf8'),'new instructions');
+    assert.equal(await readFile(join(hostHome,'skills/s/scripts/new.js'),'utf8'),'new script');
+    assert.equal(await readFile(join(hostHome,'skills/s/.env'),'utf8'),'secret stays local');
+    assert.equal(await readFile(join(hostHome,'agents/b/config.yaml'),'utf8'),original['agents/b/config.yaml']);
+    assert.equal(await readFile(join(hostHome,'skills/local/SKILL.md'),'utf8'),'local skill');
+    await runRuntimeRollback(ctx,{hostHome,backupId:result.backupId});
+    for(const [rel,content] of Object.entries(original))assert.equal(await readFile(join(hostHome,rel),'utf8'),content);
+    assert.deepEqual(await readFile(join(hostHome,'agents/a/avatars/old.png')),avatar);
+    await assert.rejects(readFile(join(hostHome,'skills/s/scripts/new.js')),/ENOENT/);
+    await writeFile(join(hostHome,'skills/s/scripts/old.js'),'changed after preview');
+    await assert.rejects(runRuntimeApply(ctx,{hostHome,domains:plan.changedDomains,snapshot:{...local,...plan.target},restoreFileDeletes:plan.deletes,reason:'restore-merge',expectedHashes:col.fileHashes}),/变化|修改|冲突/);
   }finally{await rm(work,{recursive:true,force:true});}
 });
