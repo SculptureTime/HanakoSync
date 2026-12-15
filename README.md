@@ -17,7 +17,7 @@ HanakoSync 是一款面向 [OpenHanako](https://github.com/liliMozi/openhanako) 
 
 适用宿主：OpenHanako 1.6.60-beta（v2 App）。
 
-1. 前往 [Actions 构建产物](https://github.com/SculptureTime/HanakoSync/actions/runs/48946189257)，下载 `HanakoSync-install`。
+1. 前往 [Actions 构建产物](https://github.com/nanaiocom/HanakoSync/actions/runs/48946189257)，下载 `HanakoSync-install`。
 2. 解压下载的外层 ZIP，找到 `HanakoSync-v0.1.8-install.zip`。
 3. 在 OpenHanako 的扩展市场选择「本地安装」，导入该安装包。
 4. 安装完成后，从左侧导航栏打开 HanakoSync。
@@ -57,7 +57,7 @@ Git 历史会保留旧密文。请妥善保管同步密码；若密码泄露，�
 
 需要 Node.js 22 或以上版本。独立构建不要求预装 OpenHanako。
 
-当前独立构建代码位于 [开发分支](https://github.com/SculptureTime/HanakoSync/tree/build/official-v2-standard)，尚未合并至默认分支。请先切换到该分支再执行：
+当前独立构建代码位于 [开发分支](https://github.com/nanaiocom/HanakoSync/tree/build/official-v2-standard)，尚未合并至默认分支。请先切换到该分支再执行：
 
 ```bash
 npm ci
@@ -69,4 +69,4 @@ npm run build:hanako
 
 ## 反馈
 
-欢迎通过 [Issues](https://github.com/SculptureTime/HanakoSync/issues) 提交问题和功能建议。请勿在反馈中包含 Token、API Key、同步密码或其他敏感信息。
+欢迎通过 [Issues](https://github.com/nanaiocom/HanakoSync/issues) 提交问题和功能建议。请勿在反馈中包含 Token、API Key、同步密码或其他敏感信息。
