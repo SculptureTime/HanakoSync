@@ -973,11 +973,15 @@ bind('push', async () => {
   invalidate();
   toast('正在上传加密快照…');
   await req('push.commit', {planId: preview.planId});
-  const refreshed=await req('pull',{...inputs(),compact:true,domains:selectedDomains(),selection:selection()});
-  remote=refreshed.sha;pulled=true;
-  onlineEnvelope=refreshed.envelope||null;onlineSnapshotId=refreshed.snapshotId||null;
-  if(refreshed.exists)show(refreshed.snapshot,refreshed.diff,refreshed.domainDiff,'',refreshed.credentialProviders);
-  toast('上传成功，已重新读取远端凭据清单','success');
+  try{
+    const refreshed=await req('pull',{...inputs(),compact:true,domains:selectedDomains(),selection:selection()});
+    remote=refreshed.sha;pulled=true;
+    onlineEnvelope=refreshed.envelope||null;onlineSnapshotId=refreshed.snapshotId||null;
+    if(refreshed.exists)show(refreshed.snapshot,refreshed.diff,refreshed.domainDiff,'',refreshed.credentialProviders);
+    toast('上传成功，已重新读取远端凭据清单','success');
+  }catch(e){
+    toast('上传成功，但刷新远端凭据清单失败：'+e.message+'；请重新拉取','warning');
+  }
 });
 
 bind('refresh-backups', async () => {

@@ -44,7 +44,7 @@ test('v0.2.8 separates online pull from offline ciphertext and uses source inven
   const html=read('ui/sync.html'),js=read('ui/sync.js');
   for(const id of ['panel-restore','restore-source','offline-password','source-inventory','source-load'])assert(html.includes('id="'+id+'"'));
   const pull=js.slice(js.indexOf("bind('pull'"),js.indexOf("bind('push'"));
-  assert(pull.includes('onlineEnvelope = r.envelope'));
+  assert(pull.includes('onlineSnapshotId=r.snapshotId||null'));assert(pull.includes('compact:true'));assert(pull.includes('r.credentialProviders'));
   assert(!pull.includes("$('envelope').value"));
   const sync=js.slice(js.indexOf("bind('sync'"),js.indexOf("bind('pull'"));
   assert(!sync.includes("$('envelope').value"));
