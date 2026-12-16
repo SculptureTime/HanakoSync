@@ -58,3 +58,21 @@ test('verified Studio role registries are collected independently from device ap
     assert.equal(dup.ambiguousCount,1);
   }finally{await rm(home,{recursive:true,force:true});}
 });
+
+
+test('partial extension inventory backs up individually verified new records without replacing previous records',async()=>{
+  const {filterCompleteDomainsForFirstPush,replaceSelectedDomains}=await import('../lib/merge.js');
+  const record=(id,version)=>({id,kind:'app',version,installScope:'device',inventoryFormat:'install-v1'});
+  const partial=snap([record('existing','2'),record('new','1')],'partial');
+  const previous=snap([record('existing','1'),record('unobserved','1')]);
+  const first=filterCompleteDomainsForFirstPush(partial,['extensions']);
+  assert.equal(first.snapshot.domainStatus.extensions,'partial');
+  assert.equal(first.snapshot.extensions.length,2);
+  const replaced=replaceSelectedDomains(partial,previous,['extensions']);
+  assert.equal(replaced.snapshot.extensions.find(x=>x.id==='existing').version,'1');
+  assert(replaced.snapshot.extensions.some(x=>x.id==='unobserved'));assert(replaced.snapshot.extensions.some(x=>x.id==='new'));
+  const merged=mergeSnapshots(null,partial,previous,{strategy:'local'});
+  assert.equal(merged.localWriteNeeded,false);
+  assert(merged.remoteWriteNeeded);
+  assert.deepEqual(merged.remoteTarget.extensions,replaced.snapshot.extensions);
+});

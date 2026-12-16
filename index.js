@@ -141,7 +141,7 @@ export async function apply(ctx) {
     return prepareInstallPackages(target,projectSelection(local,b.selection),previous,{online,fetcher:ctx.network?.fetch?.bind(ctx.network),localReader:items=>runRuntimeCollectPackages(ctx,{hostHome:b.hostHome,items,password:b.password,salt})});
   }
   async function stageSelectedPackages(local,previous,b){
-    if(local.domainStatus?.extensions!=='complete')return [];
+    if(!['complete','partial'].includes(local.domainStatus?.extensions))return [];
     const selected=structuredClone(projectSelection(local,b.selection));
     await preparePackages(selected,local,previous,b);
     return selected.extensions||[];
@@ -154,7 +154,11 @@ export async function apply(ctx) {
     }
   }
   function attachSyncPackages(result,local,remote,prepared){
-    if(local.domainStatus?.extensions!=='complete'||result.remoteTarget.domainStatus?.extensions!=='complete')return;
+    if(!['complete','partial'].includes(local.domainStatus?.extensions)||!['complete','partial'].includes(result.remoteTarget.domainStatus?.extensions))return;
+    if(local.domainStatus?.extensions==='partial'){
+      const old=new Set((remote?.extensions||[]).map(x=>x.id));
+      prepared=prepared.filter(x=>!old.has(x.id));
+    }
     const before=new Map((result.remoteTarget.extensions||[]).map(x=>[x.id,JSON.stringify(x.packageBackup??null)]));
     attachPreparedPackages(result.remoteTarget,prepared);
     const changed=(result.remoteTarget.extensions||[]).filter(x=>before.get(x.id)!==JSON.stringify(x.packageBackup??null));
@@ -552,7 +556,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.16'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.17'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -942,7 +946,9 @@ export async function apply(ctx) {
       }
       const previous=current?await openSnapshot(current.envelope,b.password):null;
       if(appliedDomains.includes('extensions')){
-        attachPreparedPackages(toWrite,preparedPackages??await stageSelectedPackages(s,previous,b));
+        let prepared=preparedPackages??await stageSelectedPackages(s,previous,b);
+        if(s.domainStatus?.extensions==='partial'){const oldIds=new Set((previous?.extensions||[]).map(x=>x.id));prepared=prepared.filter(x=>!oldIds.has(x.id));}
+        attachPreparedPackages(toWrite,prepared);
       }
       const envelope=await seal(toWrite,b.password,{shardSessions:true,previousEnvelope:current?.envelope});
       const packageUpload=await publishPackages(toWrite,previous,b,gh);
@@ -1325,7 +1331,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.16',
+            version: '0.2.17',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,
