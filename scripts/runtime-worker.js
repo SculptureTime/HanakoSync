@@ -574,40 +574,51 @@ async function handleCollect(req) {
     let partial=inventory.status!=='complete';
     if(await pathExists(join(hostHome,'studios'))){domainStatus.roles='unsupported';warnings.push('多 Studio 角色根未验证');}
     else if(await pathExists(root)){
-      async function walk(dir,prefix,files,images,depth=0){
-        if(depth>4){partial=true;return;}
+      async function walk(dir,prefix,role,depth=0){
+        if(depth>4){role.resourceStatus='partial';return;}
         for(const item of await readdir(dir,{withFileTypes:true})){
           const rel=prefix?prefix+'/'+item.name:item.name;
-          if(item.isSymbolicLink()){partial=true;continue;}
+          // Installation metadata and OS-generated files are not user
+          // role resources. Never restore them or treat them as missing data.
+          if(['.entry.json','.DS_Store','Thumbs.db'].includes(item.name))continue;
+          if(item.isSymbolicLink()){role.resourceStatus='partial';continue;}
           const path=join(dir,item.name);
-          if(item.isDirectory()){if(item.name.startsWith('.')||item.name==='node_modules'){partial=true;continue;}await walk(path,rel,files,images,depth+1);continue;}
-          if(!item.isFile()||!roleFileAllowed(rel)){partial=true;continue;}
-          const st=await lstat(path);
-          if(!st.isFile()||st.isSymbolicLink()||st.size>(/\.(png|jpg|jpeg|webp)$/i.test(rel)?MAX_AVATAR_BYTES:MAX_TEXT_BYTES)){partial=true;continue;}
-          await assertNoSymlinkOrEscape(hostHome,'roles/'+currentRole+'/'+rel);
+          if(item.isDirectory()){
+            if(item.name.startsWith('.')||item.name==='node_modules'){role.resourceStatus='partial';continue;}
+            await walk(path,rel,role,depth+1);continue;
+          }
+          if(!item.isFile()||!roleFileAllowed(rel)){role.resourceStatus='partial';continue;}
+          const st=await lstat(path),binary=/\.(png|jpg|jpeg|webp)$/i.test(rel);
+          if(!st.isFile()||st.isSymbolicLink()||st.size>(binary?MAX_AVATAR_BYTES:MAX_TEXT_BYTES)){role.resourceStatus='partial';continue;}
+          await assertNoSymlinkOrEscape(hostHome,'roles/'+role.id+'/'+rel);
           const buf=await readFile(path);
-          if(/\.(png|jpg|jpeg|webp)$/i.test(rel)){
-            if(buf.length>MAX_AVATAR_BYTES){partial=true;continue;}
-            images[rel]=buf.toString('base64');
+          if(binary){
+            if(buf.length>MAX_AVATAR_BYTES){role.resourceStatus='partial';continue;}
+            role.images[rel]=buf.toString('base64');
           }else{
             const text=buf.toString('utf8');
-            if(buf.length>MAX_TEXT_BYTES||buf.includes(0)||!Buffer.from(text).equals(buf)||hasAgentLocalCredential(text)){partial=true;continue;}
-            files[rel]=text;
+            if(buf.length>MAX_TEXT_BYTES||buf.includes(0)||!Buffer.from(text).equals(buf)||hasAgentLocalCredential(text)){role.resourceStatus='partial';continue;}
+            role.files[rel]=text;
           }
-          fileHashes['roles/'+currentRole+'/'+rel]=sha256(buf);
+          fileHashes['roles/'+role.id+'/'+rel]=sha256(buf);
         }
       }
-      let currentRole='';
       for(const item of await readdir(root,{withFileTypes:true})){
-        if(!item.isDirectory()||item.isSymbolicLink()||!roleIdAllowed(item.name)||!registered.has(item.name)){partial=true;continue;}
-        currentRole=item.name;
-        const files={},images={};await walk(join(root,item.name),'',files,images);
-        if(Object.keys(files).length||Object.keys(images).length)result.roles.push({id:item.name,definition:null,installation:portableInstallation(registered.get(item.name)),files,images});
+        if(!registered.has(item.name))continue;
+        if(!item.isDirectory()||item.isSymbolicLink()||!roleIdAllowed(item.name)){partial=true;continue;}
+        const role={id:item.name,definition:null,installation:portableInstallation(registered.get(item.name)),files:{},images:{},resourceStatus:'complete'};
+        try{await walk(join(root,item.name),'',role);}
+        catch{role.resourceStatus='partial';}
+        if(!role.installation){partial=true;continue;}
+        if(!Object.keys(role.files).length&&!Object.keys(role.images).length)role.resourceStatus='partial';
+        result.roles.push(role);
       }
       if([...registered.keys()].some(id=>!result.roles.some(r=>r.id===id)))partial=true;
       domainStatus.roles=partial?'partial':'complete';
     }else domainStatus.roles=registered.size?'partial':inventory.status==='complete'?'complete':'unsupported';
-    domainMeta.roles={sourceMode:'runtime-role-files',effectMode:'RESTART_REQUIRED',count:result.roles.length};
+    const incomplete=result.roles.filter(x=>x.resourceStatus==='partial').length;
+    if(incomplete)warnings.push('部分角色资源不可移植，保留以前已备份的资源');
+    domainMeta.roles={sourceMode:'runtime-role-files',effectMode:'RESTART_REQUIRED',count:result.roles.length,resourcePartial:incomplete};
   }
 
   if (domainSet.has('settings')) {
@@ -1053,6 +1064,7 @@ async function handleApply(req) {
       if(!registered.has(role.id)){skipped.push({domain:'roles',id:role.id,reason:'目标机未安装该角色，请先使用宿主安装原角色包'});continue;}
       const identity=role.installation??(snapshot.extensions||[]).find(x=>x.id===role.id&&x.kind==='role');
       if(!sameInstallation(identity,registered.get(role.id))){skipped.push({domain:'roles',id:role.id,reason:'角色安装版本或来源未匹配，请安装备份中的同版本角色；旧快照需重新备份'});continue;}
+      if(role.resourceStatus==='partial')skipped.push({domain:'roles',id:role.id,reason:'备份仅包含部分可移植角色资源，未备份的资源不覆盖'});
       const roleRoot=await assertNoSymlinkOrEscape(hostHome,'roles/'+role.id);
       if(!await pathExists(roleRoot)||!(await lstat(roleRoot)).isDirectory()){skipped.push({domain:'roles',id:role.id,reason:'角色文件目录不存在，请通过宿主重新安装'});continue;}
       for(const [rel,value] of [...Object.entries(role.files||{}),...Object.entries(role.images||{})]){
@@ -1064,11 +1076,9 @@ async function handleApply(req) {
         const full=await assertNoSymlinkOrEscape(hostHome,relPath);
         const old=await pathExists(full)?await readFile(full):null;
         if(rel==='manifest.json'){
-          const parsed=JSON.parse(value);
-          if(parsed.id!==role.id||parsed.version!==identity.version)throw Error('角色 manifest 身份与版本不符');
-          if(!old)throw Error('目标角色 manifest 缺失，请重新安装');
-          const localManifest=JSON.parse(old.toString('utf8'));
-          if(localManifest.id!==parsed.id||localManifest.version!==parsed.version)throw Error('角色 manifest 与目标安装记录不符');
+          let parsed,localManifest;
+          try{parsed=JSON.parse(value);localManifest=old&&JSON.parse(old.toString('utf8'));}catch{}
+          if(!parsed||!localManifest||parsed.id!==role.id||parsed.version!==identity.version||localManifest.id!==parsed.id||localManifest.version!==parsed.version){skipped.push({domain:'roles',id:role.id,reason:'角色 manifest 身份或结构未验证，保留目标文件'});continue;}
           // Never modify permission/entry declarations or package metadata.
           const {name,description,...incomingProtected}=parsed,{name:localName,description:localDescription,...localProtected}=localManifest;
           if(JSON.stringify(incomingProtected)!==JSON.stringify(localProtected)){skipped.push({domain:'roles',id:role.id,reason:'角色 manifest 的安装元数据不同，保留目标文件'});continue;}

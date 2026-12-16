@@ -818,3 +818,30 @@ test('MCP portable keys are separately selected, same destination only, launch s
     assert.equal(JSON.parse(await readFile(path,'utf8')).mcp.connectors[0].headers['x-api-key'],'target-ordinary');assert(mismatch.skipped.some(x=>x.id==='remote'));
   }finally{await rm(root,{recursive:true,force:true});}
 });
+
+
+test('role inventory ignores installer metadata; partial resources retain prior same-version backup and mismatched versions are not overwritten',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hana-role-version-'));
+  try{
+    const hostHome=join(root,'host'),dataDir=join(root,'sync'),dir=join(hostHome,'roles','role-a');
+    await mkdir(dir,{recursive:true});await mkdir(join(hostHome,'extensions'),{recursive:true});await mkdir(dataDir);
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    await writeFile(join(hostHome,'extensions','studio-local-installs.json'),JSON.stringify({records:[{id:'role-a',kind:'role',version:'1',ref:'role:role-a'}]}));
+    const path=join(dir,'prompt.md');await writeFile(path,'original');await writeFile(join(dir,'.entry.json'),JSON.stringify({approval:true}));
+    const ctx=createRealWorkerCtx(dataDir);
+    const col=await runRuntimeCollect(ctx,{hostHome,domains:['roles']});
+    assert.equal(col.domainStatus.roles,'complete');assert.equal(col.roles[0].resourceStatus,'complete');assert.equal(col.roles[0].files['.entry.json'],undefined);
+    await writeFile(join(dir,'unknown.bin'),Buffer.from([0,1,2]));
+    const incomplete=await runRuntimeCollect(ctx,{hostHome,domains:['roles']});
+    assert.equal(incomplete.domainStatus.roles,'complete');assert.equal(incomplete.roles[0].resourceStatus,'partial');
+    const {replaceSelectedDomains}=await import('../lib/merge.js');
+    const local={version:2,scope:['roles'],domainStatus:{roles:'complete'},providers:[],roles:incomplete.roles};
+    const remote={...local,roles:[{...col.roles[0],files:{...col.roles[0].files,'prior.md':'keep'}}]};
+    const replaced=replaceSelectedDomains(local,remote,['roles']);
+    assert.equal(replaced.snapshot.roles[0].files['prior.md'],'keep');
+    const wrong={roles:[{...col.roles[0],installation:{...col.roles[0].installation,version:'2'},files:{'prompt.md':'different'}}]};
+    const skipped=await runRuntimeApply(ctx,{hostHome,domains:['roles'],snapshot:wrong,reason:'restore-remote'});
+    assert.equal(await readFile(path,'utf8'),'original');assert.equal(skipped.writtenFiles.length,0);
+    assert(skipped.skipped.some(x=>x.id==='role-a'));
+  }finally{await rm(root,{recursive:true,force:true});}
+});
