@@ -61,3 +61,35 @@ test('v0.2.9 merge recovery requires explicit conflict priority',()=>{
   assert(html.includes('备份优先（采用备份冲突字段）'));
   assert(js.includes("if(mode==='merge'&&!['manual','local','remote'].includes(mergePriority))"));
 });
+
+
+test('restore scope renders selectable explicit rows, expands actual children and displays empty state',async()=>{
+  const {runInNewContext}=await import('node:vm');
+  const js=read('ui/sync.js'),html=read('ui/sync.html');
+  const start=js.indexOf('function renderSourceInventory(r) {'),end=js.indexOf('function sourceBulk(',start);
+  assert(start>=0&&end>start);
+  class Element{
+    constructor(tag,cls='',text=''){this.tag=tag;this.className=cls;this.textContent=text;this.children=[];this.hidden=false;this.attributes={};}
+    append(...xs){this.children.push(...xs);}
+    replaceChildren(...xs){this.children=xs;}
+    setAttribute(k,v){this.attributes[k]=v;}
+  }
+  const root=new Element('div'),source={value:'cloud'};
+  const context={sourceRows:[],domainIds:['providers','agents','roles','settings','extensions','skills','sessions'],node:(...a)=>new Element(...a),$:id=>id==='source-inventory'?root:source,updateButtons(){}};
+  runInNewContext(js.slice(start,end),context);
+  context.renderSourceInventory({inventory:{providers:[{id:'p',label:'P',models:['m'],hasKey:true}],settings:[{id:'preferences.json',label:'偏好'}],sessions:[{id:'s'}]},snapshot:{domainStatus:{providers:'complete',settings:'complete',sessions:'complete'}},host:{domainCapabilities:{providers:{write:true},settings:{write:false,restoreWrite:true},sessions:{write:false}}}});
+  assert.equal(root.children.length,3);
+  const [head,body]=root.children[0].children;
+  assert.equal(head.className,'domain-row');assert.equal(body.hidden,true);
+  head.children[2].onclick();assert.equal(body.hidden,false);assert.equal(head.children[2].textContent,'收起');
+  assert(body.children[0].children.length>=2);
+  head.children[2].onclick();assert.equal(body.hidden,true);
+  assert.equal(context.sourceRows[1].disabled,false);assert.equal(context.sourceRows[2].disabled,true);
+  assert.deepEqual(Array.from(context.sourceSelection().domains),['providers','settings']);
+  context.sourceRows[1].rows[0].input.checked=false;context.sourceRows[1].rows[0].input.onchange();
+  assert.deepEqual(Array.from(context.sourceSelection().domains),['providers']);
+  context.renderSourceInventory({inventory:{},snapshot:{domainStatus:{}}});
+  assert.equal(root.children.length,1);assert.match(root.children[0].textContent,/没有可列出/);
+  assert.match(html,/#source-inventory\s*\{[^}]*flex:none/);
+  assert.match(html,/\.single-col > \*\{[^}]*flex-shrink:0/);
+});

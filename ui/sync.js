@@ -52,8 +52,9 @@ function updateButtons() {
   }
   $('push').disabled = busy || recoveryBlocked || !pulled || !loaded;
   $('reveal').disabled = busy || !$('restore').value;
-  $('auto-restore').disabled = busy || recoveryBlocked || !sourceState || $('restore-source').value === 'backup';
-  $('export').disabled = busy || !sourceState || $('restore-source').value !== 'backup';
+  const hasSelectedSource=sourceRows.some(g=>!g.disabled&&g.input.checked&&g.rows.some(x=>x.input.checked));
+  $('auto-restore').disabled = busy || recoveryBlocked || !sourceState || !hasSelectedSource || $('restore-source').value === 'backup';
+  $('export').disabled = busy || !sourceState || !hasSelectedSource || $('restore-source').value !== 'backup';
   $('source-all').disabled = $('source-none').disabled = busy || !sourceState;
   $('restore-backup').disabled = busy || !$('backup-list').value;
 }
@@ -250,42 +251,64 @@ async function importOfflineFile(file,password){
   }catch(e){if(importId)await req('packages.offline.abort',{importId}).catch(()=>{});await reader.cancel().catch(()=>{});throw e;}finally{reader.releaseLock();}
 }
 function renderSourceInventory(r) {
-  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置 / MCP',skills:'Skills 脚本',extensions:'扩展及安装包（含角色、Skills、连接器）',sessions:'聊天记录'};
+  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置 / MCP',skills:'Skills 脚本',extensions:'扩展及安装包',sessions:'聊天记录'};
   const root=$('source-inventory');root.replaceChildren();sourceRows=[];
   const isBackup=$('restore-source').value==='backup';
   const check=(label,disabled=false)=>{
-    const row=document.createElement('label');row.className='detail-item';
-    const input=document.createElement('input');input.type='checkbox';input.checked=!disabled;input.disabled=disabled;
-    row.append(input,document.createTextNode(' '+label));return {row,input};
+    const row=node('label','detail-item'),input=node('input');
+    input.type='checkbox';input.checked=!disabled;input.disabled=disabled;
+    row.append(input,node('span','',label));return {row,input};
   };
   for(const d of domainIds){
     const entries=r.inventory?.[d]||[],status=r.snapshot?.domainStatus?.[d];
     if(!entries.length)continue;
-    const disabled=(!isBackup && r.host?.domainCapabilities?.[d]?.write===false && !r.host?.domainCapabilities?.[d]?.restoreWrite)||['failed','denied','unsupported','excluded'].includes(status);
-    const card=document.createElement('details');card.className='domain-card';card.open=false;
-    const head=document.createElement('summary');
-    const group=check(labels[d]+' · '+entries.length+(disabled?'（仅备份/不可用）':''),disabled);
-    head.append(group.row);card.append(head);
-    group.row.addEventListener('click',e=>e.stopPropagation());
-    const body=document.createElement('div');body.className='detail-scroll';
+    const cap=r.host?.domainCapabilities?.[d];
+    const disabled=(!isBackup&&cap?.write===false&&!cap?.restoreWrite)||['failed','denied','unsupported','excluded'].includes(status);
+    // Match the sync page. Do not nest a checkbox/label inside a native
+    // summary: clicking the label or disclosure marker can conflict in WebView.
+    const card=node('div','domain-card'),head=node('div','domain-row');
+    const group=check(labels[d],disabled);
+    const count=node('span','domain-count',entries.length+' 项'+(disabled?' · 不可恢复':status==='partial'?'（部分）':''));
+    const toggle=node('button','domain-expand source-expand','展开');
+    toggle.type='button';toggle.setAttribute('aria-expanded','false');
+    const body=node('div','domain-detail');body.hidden=true;
+    const list=node('div','detail-scroll');body.append(list);
+    toggle.onclick=()=>{
+      body.hidden=!body.hidden;toggle.textContent=body.hidden?'展开':'收起';
+      toggle.setAttribute('aria-expanded',String(!body.hidden));
+    };
+    head.append(group.row,count,toggle);card.append(head,body);
     const rows=[];
     for(const item of entries){
       const entity=check(item.label||item.id,disabled);
-      body.append(entity.row);
+      list.append(entity.row);
       const rec={id:item.id,input:entity.input,models:[],key:null};
       if(d==='providers'){
-        const child=document.createElement('div');child.style.paddingLeft='20px';
+        const child=node('div','provider-models');
         if(item.hasKey&&!item.isOAuth){const k=check('同步 API Key',disabled);rec.key=k.input;child.append(k.row);}
         for(const id of item.models||[]){const m=check(id,disabled);rec.models.push({id,input:m.input});child.append(m.row);}
-        body.append(child);
+        list.append(child);
       }
-      entity.input.onchange=()=>{for(const m of rec.models)m.input.checked=entity.input.checked;if(rec.key)rec.key.checked=entity.input.checked;if(entity.input.checked)group.input.checked=true;};
-      for(const m of [...rec.models.map(x=>x.input),...(rec.key?[rec.key]:[])])m.onchange=()=>{if(m.checked){entity.input.checked=true;group.input.checked=true;}};
+      entity.input.onchange=()=>{
+        for(const m of rec.models)m.input.checked=entity.input.checked;
+        if(rec.key)rec.key.checked=entity.input.checked;
+        group.input.checked=rows.some(x=>x.input.checked);
+        updateButtons();
+      };
+      for(const m of [...rec.models.map(x=>x.input),...(rec.key?[rec.key]:[])])m.onchange=()=>{
+        if(m.checked){entity.input.checked=true;group.input.checked=true;}
+        updateButtons();
+      };
       rows.push(rec);
     }
-    group.input.onchange=()=>{for(const x of rows){x.input.checked=group.input.checked;for(const m of x.models)m.input.checked=group.input.checked;if(x.key)x.key.checked=group.input.checked;}};
-    card.append(body);root.append(card);sourceRows.push({domain:d,input:group.input,rows,disabled});
+    group.input.onchange=()=>{
+      for(const x of rows){x.input.checked=group.input.checked;for(const m of x.models)m.input.checked=group.input.checked;if(x.key)x.key.checked=group.input.checked;}
+      updateButtons();
+    };
+    root.append(card);sourceRows.push({domain:d,input:group.input,rows,disabled});
   }
+  if(!sourceRows.length)root.append(node('p','note','当前备份没有可列出的数据，请检查备份来源或重新生成备份。'));
+  else if(sourceRows.every(x=>x.disabled))root.append(node('p','note','当前备份中的项目暂不支持恢复。'));
   updateButtons();
 }
 function sourceSelection(){
