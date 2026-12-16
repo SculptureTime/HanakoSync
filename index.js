@@ -349,7 +349,7 @@ export async function apply(ctx) {
   function fileRestorePlan(b,local,backup,compatibility,domains,decisions={}) {
     return planFileRestore(local,backup,{mode:b.mode||'remote',strategy:b.mergePriority||'local',decisions,selection:b.selection,domains,allowDeletes:compatibility.runtimeAvailable===true,nativeConfig:compatibility.domainCapabilities?.agents?.nativeConfigLive===true,nativeProfile:compatibility.domainCapabilities?.agents?.nativeProfileLive===true});
   }
-  function mixedAgentRestoreAvailable(compatibility,domains){return compatibility.runtimeAvailable===true&&domains.every(d=>['providers','agents','skills','settings'].includes(d));}
+  function mixedAgentRestoreAvailable(compatibility,domains){return compatibility.runtimeAvailable===true&&domains.every(d=>['providers','agents','skills','settings','roles'].includes(d));}
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';

@@ -16,12 +16,16 @@ import {
   assertAgentConfigPortable,
 } from '../lib/host/adapter.js';
 
-import {collectExtensionInventory} from '../lib/extension-inventory.js';
+import {collectExtensionInventory,extensionInstallPlan} from '../lib/extension-inventory.js';
+import {parseMcpStore,portableMcpRows,restoreMcpStore} from '../lib/portable-mcp.js';
 
 const SEALED_PREFIX = 'HANA-SECRET-';
 const SUPPORTED_CATALOG_VERSIONS = new Set([1, 2]);
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 1024 * 1024;
+const MCP_REL='plugin-data/mcp/config.json';
+const roleFileAllowed=rel=>typeof rel==='string'&&rel.split('/').length<=5&&rel.split('/').every(x=>/^[^\\/:\x00-\x1f]+$/.test(x)&&x!=='.'&&x!=='..'&&!x.startsWith('.')&&!['__proto__','constructor','prototype','node_modules'].includes(x.toLowerCase())&&!FORBIDDEN_SECRET_FILE_RE.test(x)&&!/^(?:auth|oauth|credentials?|secrets?|tokens?)\./i.test(x))&&/\.(?:json|yaml|yml|md|txt|png|jpg|jpeg|webp)$/i.test(rel);
+const roleIdAllowed=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(id)&&!id.includes('..')&&!['__proto__','constructor','prototype'].includes(id.toLowerCase());
 const AGENT_TEXT_FILES = ['config.yaml', 'identity.md', 'AGENTS.md', 'AGENTS.public.md', 'description.md'];
 const FORBIDDEN_SECRET_FILE_RE = /(^\.api_key$|^\.env(\..+)?$|\.key$|\.pem$|^credentials(\..+)?$|^auth\.json$)/i;
 const FORBIDDEN_HOST_PREFIXES = ['security/', 'auth.json', 'data-epoch.json', 'node-key.json', 'server-node.json', 'server-info.json', 'extensions/installs.json','extensions/studio-installs.json','extensions/studio-local-installs.json','extensions/market-sources.json'];
@@ -372,6 +376,7 @@ async function handleCollect(req) {
     dataHome: {path: hostHome, source: req.hostHomeSource || 'explicit'},
     providers: [],
     agents: [],
+    roles: [],
     settings: {},
     extensions: [],
     skills: [],
@@ -506,6 +511,46 @@ async function handleCollect(req) {
     domainMeta.agents = {sourceMode: protectedConfigFound ? 'runtime-partial' : 'runtime-complete', effectMode: 'RESTART_REQUIRED', count: result.agents.length};
   }
 
+  if(domainSet.has('roles')){
+    const root=await assertNoSymlinkOrEscape(hostHome,'roles');
+    const inventory=await collectExtensionInventory(hostHome);
+    const registered=new Set(inventory.items.filter(x=>x.kind==='role'&&x.installScope==='studio-local').map(x=>x.id));
+    let partial=inventory.status!=='complete';
+    if(await pathExists(join(hostHome,'studios'))){domainStatus.roles='unsupported';warnings.push('多 Studio 角色根未验证');}
+    else if(await pathExists(root)){
+      async function walk(dir,prefix,files,images,depth=0){
+        if(depth>4){partial=true;return;}
+        for(const item of await readdir(dir,{withFileTypes:true})){
+          const rel=prefix?prefix+'/'+item.name:item.name;
+          if(item.isSymbolicLink()){partial=true;continue;}
+          const path=join(dir,item.name);
+          if(item.isDirectory()){if(item.name.startsWith('.')||item.name==='node_modules'){partial=true;continue;}await walk(path,rel,files,images,depth+1);continue;}
+          if(!item.isFile()||!roleFileAllowed(rel)){partial=true;continue;}
+          const buf=await readFile(path);
+          if(/\.(png|jpg|jpeg|webp)$/i.test(rel)){
+            if(buf.length>MAX_AVATAR_BYTES){partial=true;continue;}
+            images[rel]=buf.toString('base64');
+          }else{
+            const text=buf.toString('utf8');
+            if(buf.length>MAX_TEXT_BYTES||buf.includes(0)||!Buffer.from(text).equals(buf)||hasAgentLocalCredential(text)){partial=true;continue;}
+            files[rel]=text;
+          }
+          fileHashes['roles/'+currentRole+'/'+rel]=sha256(buf);
+        }
+      }
+      let currentRole='';
+      for(const item of await readdir(root,{withFileTypes:true})){
+        if(!item.isDirectory()||item.isSymbolicLink()||!roleIdAllowed(item.name)||!registered.has(item.name)){partial=true;continue;}
+        currentRole=item.name;
+        const files={},images={};await walk(join(root,item.name),'',files,images);
+        if(Object.keys(files).length||Object.keys(images).length)result.roles.push({id:item.name,definition:null,files,images});
+      }
+      if([...registered].some(id=>!result.roles.some(r=>r.id===id)))partial=true;
+      domainStatus.roles=partial?'partial':'complete';
+    }else domainStatus.roles=registered.size?'partial':inventory.status==='complete'?'complete':'unsupported';
+    domainMeta.roles={sourceMode:'runtime-role-files',effectMode:'RESTART_REQUIRED',count:result.roles.length};
+  }
+
   if (domainSet.has('settings')) {
     const prefPath = await assertNoSymlinkOrEscape(hostHome, 'user/preferences.json');
     if (await pathExists(prefPath)) {
@@ -524,6 +569,20 @@ async function handleCollect(req) {
       }
     }
     else absentPaths.push('user/user.md');
+    // Keep MCP independently selectable within settings; a sealed/unknown
+    // MCP store is explicitly excluded without hiding ordinary preferences.
+    try{
+      const mcpPath=await assertNoSymlinkOrEscape(hostHome,MCP_REL);
+      if(await pathExists(mcpPath)){
+        const buf=await readFile(mcpPath);
+        if(buf.length>MAX_TEXT_BYTES)throw Error('MCP 配置过大');
+        const parsed=parseMcpStore(buf.toString('utf8'));
+        const rows=portableMcpRows(parsed.rows);
+        if(rows.length)result.settings['mcp-connectors.json']={format:'json',data:{connectors:rows}};
+        fileHashes[MCP_REL]=sha256(buf);
+        if(rows.length!==parsed.rows.length)warnings.push('部分 MCP 连接器不可移植');
+      }else absentPaths.push(MCP_REL);
+    }catch{warnings.push('MCP 配置封存、不可读或结构未验证，未采集');}
     domainStatus.settings = 'complete';
     domainMeta.settings = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', count: Object.keys(result.settings).length};
   }
@@ -654,7 +713,7 @@ async function handleApply(req) {
     }
     if (!loaded.meta?.hostHome || resolve(loaded.meta.hostHome) !== hostHome) throw new Error('历史备份不属于当前宿主目录');
     if (req.recovery && !loaded.expectedAfter) throw new Error('旧版备份缺少事务写后校验信息，不能安全自动回滚；请先检查当前文件');
-    const allowed = rel => rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md'].includes(rel) ||
+    const allowed = rel => rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md',MCP_REL].includes(rel) || (/^roles\/[^/]+\/.+/.test(rel)&&roleIdAllowed(rel.split('/')[1])&&roleFileAllowed(rel.split('/').slice(2).join('/'))) ||
       /^provider-plugins\/[A-Za-z0-9][A-Za-z0-9._-]*\/(?:manifest\.json|providers\/[A-Za-z0-9][A-Za-z0-9._-]*\.json)$/.test(rel) ||
       /^agents\/[^/]+\/(?:config\.yaml|identity\.md|AGENTS\.md|AGENTS\.public\.md|description\.md|avatars\/[^/]+\.(?:png|jpg|jpeg|webp|svg))$/i.test(rel) ||
       /^skills\/[^/]+\/.+/.test(rel);
@@ -667,13 +726,13 @@ async function handleApply(req) {
       if (rel === 'provider-catalog.json' && live?.toString('utf8').trimStart().startsWith(SEALED_PREFIX)) throw new Error('目标配置已封存，禁止历史回滚覆盖');
       const hasOriginal = Object.hasOwn(loaded.files || {}, rel);
       const val = loaded.files?.[rel];
-      const binary = /^agents\/[^/]+\/avatars\//.test(rel);
+      const binary = /^agents\/[^/]+\/avatars\//.test(rel)||(/^roles\//.test(rel)&&/\.(png|jpg|jpeg|webp)$/i.test(rel));
       if (hasOriginal && typeof val !== 'string' && !(binary && val?.encoding === 'base64' && typeof val.data === 'string')) throw new Error('历史备份文件格式不合法：' + rel);
       const buf = hasOriginal ? (typeof val === 'string' ? Buffer.from(val, 'utf8') : Buffer.from(val.data, 'base64')) : null;
       const before = buf === null ? null : sha256(buf);
       const actual = live === null ? null : sha256(live);
       if (actual === before) continue;
-      if ((req.recovery || ['user/preferences.json','user/user.md'].includes(rel)) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
+      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rel.startsWith('roles/'))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
       operations.push({relPath: rel, buf, binary, remove: !hasOriginal, observedHash: actual, effectMode: 'RESTART_REQUIRED'});
     }
     restartRequired = operations.length > 0;
@@ -846,6 +905,23 @@ async function handleApply(req) {
         return incoming;
       };
       for (const [name, entry] of Object.entries(snapshot.settings || {})) {
+        if(name==='mcp-connectors.json'){
+          const full=await assertNoSymlinkOrEscape(hostHome,MCP_REL);
+          // The store schema is verified for existing installations only.
+          if(!await pathExists(full)){skipped.push({domain:'settings',id:name,reason:'目标机尚无 MCP 配置，请先在宿主初始化 MCP'});continue;}
+          const old=await readFile(full);
+          if(old.length>MAX_TEXT_BYTES)throw Error('目标 MCP 配置过大');
+          let restored;
+          try{restored=restoreMcpStore(old.toString('utf8'),entry?.data?.connectors);}
+          catch(e){skipped.push({domain:'settings',id:name,reason:'MCP 配置封存或格式不合法，未写入'});continue;}
+          skipped.push(...restored.skipped.map(x=>({...x,domain:'settings'})));
+          if(restored.changed){
+            const buf=Buffer.from(JSON.stringify(restored.data,null,2)+'\n');
+            if(buf.length>MAX_TEXT_BYTES)throw Error('MCP 配置过大');
+            operations.push({relPath:MCP_REL,buf,binary:false,observedHash:sha256(old),effectMode:'RESTART_REQUIRED'});
+          }
+          continue;
+        }
         if (!['preferences.json','user.md'].includes(name)) {
           skipped.push({domain:'settings',id:name,reason:'未验证的设置文件，禁止写入'});continue;
         }
@@ -873,13 +949,41 @@ async function handleApply(req) {
         if (buf.length>MAX_TEXT_BYTES) throw Error('全局设置文件过大');
         operations.push({relPath,buf,binary:false,observedHash,effectMode:'RESTART_REQUIRED'});
       }
-      if (operations.some(op=>op.relPath.startsWith('user/'))) {
+      if (operations.some(op=>op.relPath.startsWith('user/')||op.relPath===MCP_REL)) {
         appliedDomains.push('settings');restartRequired=true;
       }
     }
   }
+  if(req.action!=='rollback'&&domains.includes('roles')&&Array.isArray(snapshot.roles)&&['restore-remote','restore-merge'].includes(req.reason)){
+    if(await pathExists(join(hostHome,'studios')))throw Error('多 Studio 角色根未验证，禁止写入');
+    const inv=await collectExtensionInventory(hostHome);
+    const registered=new Set(inv.items.filter(x=>x.kind==='role'&&x.installScope==='studio-local').map(x=>x.id));
+    for(const role of snapshot.roles){
+      if(!roleIdAllowed(role?.id))throw Error('非法角色 ID');
+      if(!registered.has(role.id)){skipped.push({domain:'roles',id:role.id,reason:'目标机未安装该角色，请先使用宿主安装原角色包'});continue;}
+      for(const [rel,value] of [...Object.entries(role.files||{}),...Object.entries(role.images||{})]){
+        if(!roleFileAllowed(rel)||typeof value!=='string')throw Error('角色文件路径或格式不合法');
+        const binary=/\.(png|jpg|jpeg|webp)$/i.test(rel);
+        const buf=Buffer.from(value,binary?'base64':'utf8');
+        if(buf.length>(binary?MAX_AVATAR_BYTES:MAX_TEXT_BYTES)||(!binary&&hasAgentLocalCredential(value))||(binary&&buf.toString('base64')!==value))throw Error('角色文件含受保护内容或格式不合法');
+        const relPath='roles/'+role.id+'/'+rel;
+        const full=await assertNoSymlinkOrEscape(hostHome,relPath);
+        const old=await pathExists(full)?await readFile(full):null;
+        if(old&&!binary&&hasAgentLocalCredential(old.toString('utf8')))throw Error('目标角色文件含本机凭据，禁止覆盖');
+        if(old?.equals(buf))continue;
+        if(operations.some(x=>x.relPath===relPath))throw Error('重复角色文件');
+        operations.push({relPath,buf,binary,observedHash:old?sha256(old):null,effectMode:'RESTART_REQUIRED'});
+      }
+    }
+    if(operations.some(op=>op.relPath.startsWith('roles/'))){appliedDomains.push('roles');restartRequired=true;}
+  }
   if (req.action !== 'rollback' && domains.includes('extensions')) {
-    skipped.push({domain: 'extensions', reason: 'UNSUPPORTED：extensions/installs.json 含本机安装批准记录，仅支持清单备份与对比'});
+    const local=await collectExtensionInventory(hostHome);
+    for(const item of extensionInstallPlan(local.items,snapshot.extensions||[])){
+      if(item.action==='local-only')continue;
+      skipped.push({domain:'extensions',id:item.id,action:item.action,source:item.source,reason:'扩展 '+item.id+' 需要通过宿主安装、更新或确认启用状态；本机批准记录未写入'});
+    }
+    if(!['restore-remote','restore-merge'].includes(req.reason))skipped.push({domain:'extensions',reason:'UNSUPPORTED：自动扩展安装未启用'});
   }
 
   if (req.action !== 'rollback' && domains.includes('skills') && Array.isArray(snapshot.skills)) {

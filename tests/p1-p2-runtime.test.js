@@ -676,3 +676,52 @@ test('media models round-trip through catalog collection and restore without cop
     assert.deepEqual(JSON.parse(await readFile(join(target,'provider-catalog.json'),'utf8')),old);
   }finally{await rm(root,{recursive:true,force:true});}
 });
+
+
+test('MCP explicit restore preserves target auth and approval, disables new connectors, skips changed endpoints',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-mcp-'));
+  try{
+    const hostHome=join(root,'host'),dataDir=join(root,'app-data');
+    await mkdir(join(hostHome,'plugin-data','mcp'),{recursive:true});await mkdir(dataDir,{recursive:true});
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    const path=join(hostHome,'plugin-data','mcp','config.json');
+    const old={mcp:{enabled:true,connectors:[{id:'same',transport:'remote',url:'https://example.test/mcp',name:'Old',authorizationToken:'target-secret',enabled:true},{id:'other',transport:'remote',url:'https://local.test/mcp',authorizationToken:'local-only'}]}};
+    await writeFile(path,JSON.stringify(old));
+    const ctx=createRealWorkerCtx(dataDir);
+    const col=await runRuntimeCollect(ctx,{hostHome,domains:['settings']});
+    assert(!JSON.stringify(col.settings).includes('target-secret'));
+    const snapshot={settings:{'mcp-connectors.json':{format:'json',data:{connectors:[{id:'same',transport:'remote',url:'https://example.test/mcp',name:'New'},{id:'other',transport:'remote',url:'https://foreign.test/mcp'},{id:'new',transport:'remote',url:'https://new.test/mcp',enabled:true,authorizationToken:'source-token'}]}}}};
+    const res=await runRuntimeApply(ctx,{hostHome,domains:['settings'],snapshot,reason:'restore-remote',expectedHashes:col.fileHashes});
+    const next=JSON.parse(await readFile(path,'utf8'));
+    assert.equal(res.restartRequired,true);
+    assert.equal(next.mcp.connectors[0].name,'New');
+    assert.equal(next.mcp.connectors[0].authorizationToken,'target-secret');
+    assert.equal(next.mcp.connectors[1].url,'https://local.test/mcp');
+    assert.equal(next.mcp.connectors[2].enabled,false);
+    assert.equal(next.mcp.connectors[2].authorizationToken,undefined);
+    await runRuntimeRollback(ctx,{hostHome,backupId:res.backupId});
+    assert.deepEqual(JSON.parse(await readFile(path,'utf8')),old);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('registered role files and images restore with rollback; unregistered role and missing extension report installation required',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-roles-'));
+  try{
+    const hostHome=join(root,'host'),dataDir=join(root,'app-data');
+    await mkdir(join(hostHome,'roles','role-a'),{recursive:true});await mkdir(join(hostHome,'extensions'),{recursive:true});await mkdir(dataDir,{recursive:true});
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    await writeFile(join(hostHome,'extensions','studio-local-installs.json'),JSON.stringify({schemaVersion:1,records:[{id:'role-a',kind:'role',version:'1',ref:'role:role-a'}]}));
+    const path=join(hostHome,'roles','role-a','prompt.md');await writeFile(path,'old');
+    const ctx=createRealWorkerCtx(dataDir);
+    const col=await runRuntimeCollect(ctx,{hostHome,domains:['roles']});
+    assert.equal(col.roles[0].files['prompt.md'],'old');
+    const snapshot={roles:[{id:'role-a',files:{'prompt.md':'restored'},images:{'avatar.png':'iVBORw0KGgo='}},{id:'not-installed',files:{'prompt.md':'not written'}}],extensions:[{id:'missing-app',kind:'app',version:'1'}]};
+    const res=await runRuntimeApply(ctx,{hostHome,domains:['roles','extensions'],snapshot,reason:'restore-remote',expectedHashes:col.fileHashes});
+    assert.equal(res.restartRequired,true);
+    assert.equal(await readFile(path,'utf8'),'restored');
+    assert.equal((await readFile(join(hostHome,'roles','role-a','avatar.png'))).toString('base64'),'iVBORw0KGgo=');
+    assert(res.skipped.some(x=>x.id==='not-installed'));assert(res.skipped.some(x=>x.id==='missing-app'));
+    await runRuntimeRollback(ctx,{hostHome,backupId:res.backupId});
+    assert.equal(await readFile(path,'utf8'),'old');
+  }finally{await rm(root,{recursive:true,force:true});}
+});
