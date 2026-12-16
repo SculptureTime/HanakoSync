@@ -878,6 +878,13 @@ async function handleApply(req) {
     if (isForbiddenHostRel(op.relPath)) {
       throw new Error('拒绝写入受保护宿主路径：' + op.relPath);
     }
+    // Also enforce this during the read-only mixed rollback preflight, before
+    // native SDK changes can be undone. Recheck again at transaction preparation.
+    if (isAgentConfigPath(op.relPath)) {
+      if (!op.remove) assertAgentConfigPortable(op.buf.toString('utf8'));
+      const current = await assertNoSymlinkOrEscape(hostHome, op.relPath);
+      if (await pathExists(current)) assertAgentConfigPortable(await readFile(current,'utf8'));
+    }
   }
 
   if(req.validateOnly){

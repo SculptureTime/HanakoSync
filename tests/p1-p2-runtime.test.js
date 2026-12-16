@@ -598,8 +598,8 @@ test('protected agent config is excluded from collection and cannot be overwritt
     await mkdir(join(hostHome,'agents','a'),{recursive:true});await mkdir(dataDir,{recursive:true});
     await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
     const config=join(hostHome,'agents','a','config.yaml');
-    const protectedYaml='agent:\\n  name: Local\\n  auth: HANA-SECRET-1.fixture-only\\n'.replaceAll('\\n','\n');
-    const portable='agent:\\n  name: Portable\\n'.replaceAll('\\n','\n');
+    const protectedYaml='agent:\n  name: Local\n  auth: HANA-SECRET-1.fixture-only\n';
+    const portable='agent:\n  name: Portable\n';
     await writeFile(config,protectedYaml);
     await writeFile(join(hostHome,'agents','a','AGENTS.md'),'safe prompt');
     const ctx=createRealWorkerCtx(dataDir);
