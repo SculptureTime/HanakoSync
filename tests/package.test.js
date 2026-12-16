@@ -93,3 +93,15 @@ test('restore scope renders selectable explicit rows, expands actual children an
   assert.match(html,/#source-inventory\s*\{[^}]*flex:none/);
   assert.match(html,/\.single-col > \*\{[^}]*flex-shrink:0/);
 });
+
+
+test('credential dropdown re-enables after generic busy-state restoration and has all backed-up IDs',async()=>{
+  const {runInNewContext}=await import('node:vm');
+  const js=read('ui/sync.js'),begin=js.indexOf('function updateButtons() {'),end=js.indexOf('function invalidate()',begin);
+  const fields=new Map(),$=id=>{if(!fields.has(id))fields.set(id,{disabled:true,value:id==='restore'?'one':'',querySelectorAll:()=>[]});return fields.get(id);};
+  const context={$,busy:true,recoveryBlocked:false,loaded:true,pulled:true,sourceRows:[],sourceState:null,onlineEnvelope:null,onlineSnapshotId:'id',onlineCredentialIds:['one','two']};
+  runInNewContext(js.slice(begin,end),context);context.updateButtons();assert.equal($('restore').disabled,true);
+  context.busy=false;context.updateButtons();assert.equal($('restore').disabled,false);assert.equal($('reveal').disabled,false);
+  context.onlineCredentialIds=[];context.updateButtons();assert.equal($('restore').disabled,true);assert.equal($('reveal').disabled,true);
+  assert(js.includes('r.credentialProviders'));assert(js.includes("compact:true"));
+});

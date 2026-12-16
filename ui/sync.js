@@ -8,6 +8,8 @@ const feedback = createFeedback(document);
 
 let remote = null;
 let onlineEnvelope = null;
+let onlineSnapshotId = null;
+let onlineCredentialIds = [];
 let sourceState = null;
 let sourceRows = [];
 let pulled = false;
@@ -51,7 +53,8 @@ function updateButtons() {
     b.disabled = busy || !loaded;
   }
   $('push').disabled = busy || recoveryBlocked || !pulled || !loaded;
-  $('reveal').disabled = busy || !$('restore').value;
+  $('restore').disabled = busy || !(onlineSnapshotId||onlineEnvelope) || !onlineCredentialIds.length;
+  $('reveal').disabled = $('restore').disabled || !$('restore').value;
   const hasSelectedSource=sourceRows.some(g=>!g.disabled&&g.input.checked&&g.rows.some(x=>x.input.checked));
   $('auto-restore').disabled = busy || recoveryBlocked || !sourceState || !hasSelectedSource || $('restore-source').value === 'backup';
   $('export').disabled = busy || !sourceState || !hasSelectedSource || $('restore-source').value !== 'backup';
@@ -62,6 +65,8 @@ function updateButtons() {
 function invalidate() {
   remote = null;
   onlineEnvelope = null;
+  onlineSnapshotId = null;
+  onlineCredentialIds = [];
   pulled = false;
   setSelectOptions($('restore'), [], '暂无可查看的供应商凭据');
   hide();
@@ -554,7 +559,7 @@ function formatDomainDiff(dd) {
   }).filter(Boolean).join('\n');
 }
 
-function show(s, d = [], dd = null, extra = '') {
+function show(s, d = [], dd = null, extra = '', credentials = null) {
   hide();
   const lines = [
     '快照 v' + (s.version || 1) + '：' + s.createdAt,
@@ -572,7 +577,10 @@ function show(s, d = [], dd = null, extra = '') {
     lines.push('', extra);
   }
   $('diff').textContent = lines.filter((x) => x !== undefined).join('\n');
-  setSelectOptions($('restore'), s.providers.filter((p) => p.hasKey).map((p) => new Option(p.id, p.id)), '暂无可查看的供应商凭据');
+  const selected=$('restore').value;
+  onlineCredentialIds=[...new Set((credentials??s.providers.filter(p=>p.hasKey&&!p.isOAuth)).map(p=>p.id))];
+  setSelectOptions($('restore'),onlineCredentialIds.map(id=>new Option(id,id)),'暂无可查看的供应商凭据');
+  if(onlineCredentialIds.includes(selected))$('restore').value=selected;
   updateButtons();
 }
 
@@ -869,7 +877,7 @@ bind('sync', async () => {
   const strategy = $('strategy').value;
   const epoch = visibilityEpoch;
   toast('正在拉取并生成双向同步预览…');
-  const preview = await req('sync.preview', {...inputs(), includeKeys: keys(), domains, strategy, restoreKeys: true, selection:selection()});
+  const preview = await req('sync.preview', {...inputs(), compact:true, includeKeys: keys(), domains, strategy, restoreKeys: true, selection:selection()});
   if (epoch !== visibilityEpoch) {
     return;
   }
@@ -894,15 +902,14 @@ bind('sync', async () => {
   }
   remote = r.sha;
   pulled = true;
-  if (r.envelope) {
-    onlineEnvelope = r.envelope;
-  }
+  onlineEnvelope=r.envelope||null;
+  onlineSnapshotId=r.snapshotId||null;
   const notes = [
     '双向同步完成（策略：' + r.merge.strategy + '，冲突：' + r.merge.conflicts.length + '）',
     '写回本地：' + (r.merge.localWriteNeeded ? '已写入 ' + (r.restoreReport?.filesWritten?.length || 0) + ' 个文件' : '本地已是最新'),
     '更新远端：' + (r.merge.remoteWriteNeeded ? '已上传并校验新快照' : '远端已是最新'),
   ];
-  show(r.snapshot, r.diff || [], r.domainDiff, notes.join('\n'));
+  show(r.snapshot, r.diff || [], r.domainDiff, notes.join('\n'),r.credentialProviders);
   await refreshBackupsList().catch(() => {});
   toast('双向同步完成' + (r.restoreReport?.restartRecommended ? '（建议重启宿主）' : ''), 'success');
   try {
@@ -915,15 +922,16 @@ bind('sync', async () => {
 bind('pull', async () => {
   invalidate();
   const epoch = visibilityEpoch;
-  const r = await req('pull', {...inputs(), domains: selectedDomains(), selection:selection()});
+  const r = await req('pull', {...inputs(), compact:true, domains: selectedDomains(), selection:selection()});
   if (epoch !== visibilityEpoch) {
     return;
   }
   remote = r.sha;
   pulled = true;
   if (r.exists) {
-    onlineEnvelope = r.envelope;
-    show(r.snapshot, r.diff, r.domainDiff);
+    onlineEnvelope=r.envelope||null;
+    onlineSnapshotId=r.snapshotId||null;
+    show(r.snapshot,r.diff,r.domainDiff,'',r.credentialProviders);
   }
   toast(r.exists ? '已拉取并比较；单向恢复请进入恢复页选择 GitHub' : '仓库无快照，可以首次上传或双向同步', 'success');
   try {
@@ -965,7 +973,11 @@ bind('push', async () => {
   invalidate();
   toast('正在上传加密快照…');
   await req('push.commit', {planId: preview.planId});
-  toast('上传成功，请重新拉取确认', 'success');
+  const refreshed=await req('pull',{...inputs(),compact:true,domains:selectedDomains(),selection:selection()});
+  remote=refreshed.sha;pulled=true;
+  onlineEnvelope=refreshed.envelope||null;onlineSnapshotId=refreshed.snapshotId||null;
+  if(refreshed.exists)show(refreshed.snapshot,refreshed.diff,refreshed.domainDiff,'',refreshed.credentialProviders);
+  toast('上传成功，已重新读取远端凭据清单','success');
 });
 
 bind('refresh-backups', async () => {
@@ -1010,7 +1022,7 @@ bind('reveal', async () => {
   if (epoch !== visibilityEpoch || document.hidden) {
     return;
   }
-  const r = await req('reveal', {envelope: onlineEnvelope, password: inputs().password, id: $('restore').value, confirm: true});
+  const r = await req('reveal', {...(onlineSnapshotId?{snapshotId:onlineSnapshotId}:{envelope:onlineEnvelope}),password:inputs().password,id:$('restore').value,confirm:true});
   if (epoch !== visibilityEpoch || document.hidden) {
     return;
   }
@@ -1019,6 +1031,7 @@ bind('reveal', async () => {
   toast('已显示凭据，30 秒后自动隐藏', 'success');
 });
 
+$('restore').addEventListener('change',()=>{visibilityEpoch++;hide();updateButtons();});
 $('hide').onclick = () => {
   visibilityEpoch++;
   feedback.cancelConfirmation();

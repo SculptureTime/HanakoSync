@@ -134,6 +134,15 @@ export async function apply(ctx) {
   const assistantPreviewPlans = new Map();
   let busy = false;
   const packageSources=new Map(),offlineImports=new Map();
+  // The UI uses an opaque reference instead of passing large encrypted
+  // snapshots across the host RPC boundary. No plaintext key is cached.
+  let onlineSource=null;
+  function rememberOnline(envelope,snapshot){
+    onlineSource={id:randomUUID(),envelope,expires:Date.now()+30*60*1000};
+    return {snapshotId:onlineSource.id,credentialProviders:summary(snapshot).providers.filter(p=>p.hasKey&&!p.isOAuth).map(p=>({id:p.id}))};
+  }
+  async function pullStage(label,fn){try{return await fn();}catch(e){throw new SyncError('拉取并比较 · '+label+'：'+(e instanceof SyncError?e.message:hostFailure(e)));}}
+
   const packageStore=packageObjectStore(ctx.dataDir);
   async function preparePackages(target,local,previous,b,online=true){
     if(!target.extensions?.length)return target;
@@ -356,7 +365,7 @@ export async function apply(ctx) {
 
     return {
       sha: nextSha,
-      envelope: nextEnvelope,
+      ...(b.compact===true?rememberOnline(nextEnvelope,mergeResult.remoteTarget):{envelope:nextEnvelope}),
       snapshot: summary(mergeResult.remoteTarget),
       diff: remoteSnapshot ? diff(localSnapshot, remoteSnapshot) : [],
       domainDiff: remoteSnapshot ? diffDomains(localSnapshot, remoteSnapshot) : null,
@@ -556,7 +565,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.17'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.18'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -883,15 +892,19 @@ export async function apply(ctx) {
       return {items:complete?extensionInstallPlan(projectSelection(local,b.selection).extensions,projectSelection(backup,b.selection).extensions):[],localStatus,remoteStatus,complete};
     });
     route('pull', async (b) => {
-      const r = await github(b).read();
-      if (!r) {
-        return {exists: false, sha: null};
-      }
-      const s = await openSnapshot(r.envelope, b.password);
-      const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
-      const local = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
-      const left=projectSelection(local,b.selection), right=projectSelection(s,b.selection);
-      return {exists: true, sha: r.sha, envelope: r.envelope, snapshot: summary(right), diff: diff(left, right), domainDiff: diffDomains(left, right), extensionPlan:domains.includes('extensions')?extensionInstallPlan(left.extensions,right.extensions):[]};
+      onlineSource=null;
+      const r=await pullStage('读取 GitHub 快照',()=>github(b).read());
+      if(!r)return {exists:false,sha:null,credentialProviders:[]};
+      const s=await pullStage('解密快照',()=>openSnapshot(r.envelope,b.password));
+      const domains=Array.isArray(b.domains)?b.domains:SYNC_DOMAINS;
+      const local=await pullStage('读取本地数据',()=>collect(ctx,[],{allowEmpty:true,full:true,domains,hostHome:b.hostHome}));
+      return pullStage('生成差异摘要',()=>{
+        const left=projectSelection(local,b.selection),right=projectSelection(s,b.selection);
+        // The credential selector is based on the actual complete backup,
+        // independent of filters applied to the comparison.
+        const view=b.compact===true?rememberOnline(r.envelope,s):{envelope:r.envelope,credentialProviders:summary(s).providers.filter(p=>p.hasKey&&!p.isOAuth).map(p=>({id:p.id}))};
+        return {exists:true,sha:r.sha,...view,snapshot:summary(right),diff:diff(left,right),domainDiff:diffDomains(left,right),extensionPlan:domains.includes('extensions')?extensionInstallPlan(left.extensions,right.extensions):[]};
+      });
     });
 
     // 强制覆盖上传：仅允许 complete 状态的数据域覆盖远端，partial/failed/excluded/unsupported 保留远端
@@ -1260,7 +1273,12 @@ export async function apply(ctx) {
       if (b.confirm !== true) {
         throw new SyncError('需明确确认显示凭据');
       }
-      const s = await openSnapshot(b.envelope, b.password);
+      let envelope=b.envelope;
+      if(b.snapshotId!==undefined){
+        if(!onlineSource||onlineSource.id!==b.snapshotId||onlineSource.expires<Date.now())throw new SyncError('凭据查看会话已过期，请重新拉取');
+        envelope=onlineSource.envelope;
+      }
+      const s = await openSnapshot(envelope, b.password);
       const p = s.providers.find((x) => x.id === b.id);
       if (!p?.apiKey) {
         throw new SyncError('该供应商未备份 API Key');
@@ -1331,7 +1349,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.17',
+            version: '0.2.18',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

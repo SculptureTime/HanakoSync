@@ -673,3 +673,27 @@ test('v0.2.10: one-way merge requires explicit strategy and missing fields follo
     }
   }finally{await rm(dev.root,{recursive:true,force:true});}
 });
+
+
+test('compact pull returns all backed-up credential IDs, not the full envelope or filtered keys; reveal uses opaque snapshot reference',async()=>{
+  const dev=await setupFakeHost('hana-compact-pull-'),gh=createMockGithub();
+  try{
+    const rpc=await mountApp(dev,{githubFetch:gh.fetch});
+    const snapshot={version:2,createdAt:'2026-12-16T00:00:00Z',scope:['providers'],domainStatus:{providers:'complete'},providers:[
+      {id:'one',models:['m'],baseUrl:'https://one.example',api:'openai',apiKey:'sk-test-one-123'},
+      {id:'two',models:['m'],baseUrl:'https://two.example',api:'openai',apiKey:'sk-test-two-123'},
+      {id:'no-key',models:['m'],baseUrl:'https://none.example',api:'openai'}
+    ]};
+    gh.state.sha='sha-compact';gh.state.content=Buffer.from(await seal(snapshot,PW)).toString('base64');
+    const req={...CONN,hostHome:dev.hostHome,domains:['providers'],compact:true,selection:{items:{providers:['two']},keys:['one']}};
+    const pulled=await rpc('pull',req);
+    assert.equal(pulled.ok,true,pulled.error);assert.equal(pulled.envelope,undefined);assert.equal(typeof pulled.snapshotId,'string');
+    assert.deepEqual(pulled.credentialProviders.map(x=>x.id),['one','two']);
+    assert(!JSON.stringify(pulled).includes('sk-test-two-123'));
+    const revealed=await rpc('reveal',{snapshotId:pulled.snapshotId,password:PW,id:'two',confirm:true});
+    assert.equal(revealed.ok,true,revealed.error);assert.equal(revealed.credential.apiKey,'sk-test-two-123');
+    const second=await rpc('pull',req);assert.equal(second.ok,true);
+    const expired=await rpc('reveal',{snapshotId:pulled.snapshotId,password:PW,id:'two',confirm:true});assert.equal(expired.ok,false);
+    const wrong=await rpc('pull',{...req,password:'incorrect-password-1234'});assert.equal(wrong.ok,false);assert.match(wrong.error,/解密快照/);
+  }finally{await rm(dev.root,{recursive:true,force:true});}
+});
