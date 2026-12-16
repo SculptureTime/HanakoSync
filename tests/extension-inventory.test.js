@@ -38,3 +38,23 @@ test('portable record changes preserve source and install scope as one tuple',()
   assert.equal(merged.localWriteNeeded,false);
   assert.equal(extensionInstallPlan([a],[b])[0].action,'version');
 });
+
+
+test('verified Studio role registries are collected independently from device apps; duplicate IDs are excluded',async()=>{
+  const home=await mkdtemp(join(tmpdir(),'hana-studio-inv-'));
+  try{
+    await mkdir(join(home,'extensions'),{recursive:true});
+    await writeFile(join(home,'extensions','installs.json'),JSON.stringify({records:[rec('demo')]}));
+    const studio=join(home,'studios','local-studio');
+    await mkdir(join(studio,'extensions'),{recursive:true});await mkdir(join(studio,'roles','role-a'),{recursive:true});
+    await writeFile(join(studio,'extensions','studio-local-installs.json'),JSON.stringify({records:[rec('role-a','1','role')]}));
+    const inv=await collectExtensionInventory(home);
+    assert.equal(inv.status,'complete');assert.equal(inv.roleStatus,'complete');
+    assert.equal(inv.placements['role-a'],'studios/local-studio/roles/role-a');
+    assert(!JSON.stringify(inv.items).includes('local-studio'));
+    await writeFile(join(studio,'extensions','studio-installs.json'),JSON.stringify({records:[rec('demo')]}));
+    const dup=await collectExtensionInventory(home);assert.equal(dup.status,'partial');assert.equal(dup.roleStatus,'complete');
+    assert(!dup.items.some(x=>x.id==='demo'));
+    assert.equal(dup.ambiguousCount,1);
+  }finally{await rm(home,{recursive:true,force:true});}
+});

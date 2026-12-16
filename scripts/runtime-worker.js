@@ -31,6 +31,11 @@ const EXT_REGISTRY_RELS=['extensions/installs.json','extensions/studio-installs.
 const isExtRegistry=rel=>EXT_REGISTRY_RELS.includes(rel);
 const roleFileAllowed=rel=>typeof rel==='string'&&rel.split('/').length<=5&&rel.split('/').every(x=>/^[^\\/:\x00-\x1f]+$/.test(x)&&x!=='.'&&x!=='..'&&!x.startsWith('.')&&!['__proto__','constructor','prototype','node_modules'].includes(x.toLowerCase())&&!FORBIDDEN_SECRET_FILE_RE.test(x)&&!/^(?:auth|oauth|credentials?|secrets?|tokens?)\./i.test(x))&&/\.(?:json|yaml|yml|md|txt|png|jpg|jpeg|webp)$/i.test(rel);
 const roleIdAllowed=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(id)&&!id.includes('..')&&!['__proto__','constructor','prototype'].includes(id.toLowerCase());
+const rolePathParts=rel=>{
+  const parts=String(rel).split('/');
+  const offset=parts[0]==='studios'&&roleIdAllowed(parts[1])?2:0;
+  return parts[offset]==='roles'&&roleIdAllowed(parts[offset+1])&&roleFileAllowed(parts.slice(offset+2).join('/'))?{id:parts[offset+1],file:parts.slice(offset+2).join('/')}:null;
+};
 const AGENT_TEXT_FILES = ['config.yaml', 'identity.md', 'AGENTS.md', 'AGENTS.public.md', 'description.md'];
 const FORBIDDEN_SECRET_FILE_RE = /(^\.api_key$|^\.env(\..+)?$|\.key$|\.pem$|^credentials(\..+)?$|^auth\.json$)/i;
 const FORBIDDEN_HOST_PREFIXES = ['security/', 'auth.json', 'data-epoch.json', 'node-key.json', 'server-node.json', 'server-info.json', 'extensions/installs.json','extensions/studio-installs.json','extensions/studio-local-installs.json','extensions/market-sources.json'];
@@ -568,57 +573,49 @@ async function handleCollect(req) {
   }
 
   if(domainSet.has('roles')){
-    const root=await assertNoSymlinkOrEscape(hostHome,'roles');
     const inventory=await collectExtensionInventory(hostHome);
-    const registered=new Map(inventory.items.filter(x=>x.kind==='role'&&x.installScope==='studio-local').map(x=>[x.id,x]));
-    let partial=inventory.status!=='complete';
-    if(await pathExists(join(hostHome,'studios'))){domainStatus.roles='unsupported';warnings.push('多 Studio 角色根未验证');}
-    else if(await pathExists(root)){
-      async function walk(dir,prefix,role,depth=0){
-        if(depth>4){role.resourceStatus='partial';return;}
-        for(const item of await readdir(dir,{withFileTypes:true})){
-          const rel=prefix?prefix+'/'+item.name:item.name;
-          // Installation metadata and OS-generated files are not user
-          // role resources. Never restore them or treat them as missing data.
-          if(['.entry.json','.DS_Store','Thumbs.db'].includes(item.name))continue;
-          if(item.isSymbolicLink()){role.resourceStatus='partial';continue;}
-          const path=join(dir,item.name);
-          if(item.isDirectory()){
-            if(item.name.startsWith('.')||item.name==='node_modules'){role.resourceStatus='partial';continue;}
-            await walk(path,rel,role,depth+1);continue;
-          }
-          if(!item.isFile()||!roleFileAllowed(rel)){role.resourceStatus='partial';continue;}
-          const st=await lstat(path),binary=/\.(png|jpg|jpeg|webp)$/i.test(rel);
-          if(!st.isFile()||st.isSymbolicLink()||st.size>(binary?MAX_AVATAR_BYTES:MAX_TEXT_BYTES)){role.resourceStatus='partial';continue;}
-          await assertNoSymlinkOrEscape(hostHome,'roles/'+role.id+'/'+rel);
-          const buf=await readFile(path);
-          if(binary){
-            if(buf.length>MAX_AVATAR_BYTES){role.resourceStatus='partial';continue;}
-            role.images[rel]=buf.toString('base64');
-          }else{
-            const text=buf.toString('utf8');
-            if(buf.length>MAX_TEXT_BYTES||buf.includes(0)||!Buffer.from(text).equals(buf)||hasAgentLocalCredential(text)){role.resourceStatus='partial';continue;}
-            role.files[rel]=text;
-          }
-          fileHashes['roles/'+role.id+'/'+rel]=sha256(buf);
+    let partial=inventory.roleStatus==='partial';
+    async function walk(dir,prefix,role,base,depth=0){
+      if(depth>4){role.resourceStatus='partial';return;}
+      for(const item of await readdir(dir,{withFileTypes:true})){
+        const rel=prefix?prefix+'/'+item.name:item.name;
+        if(['.entry.json','.DS_Store','Thumbs.db'].includes(item.name))continue;
+        if(item.isSymbolicLink()){role.resourceStatus='partial';continue;}
+        const path=join(dir,item.name);
+        if(item.isDirectory()){
+          if(item.name.startsWith('.')||item.name==='node_modules'){role.resourceStatus='partial';continue;}
+          await walk(path,rel,role,base,depth+1);continue;
         }
+        if(!item.isFile()||!roleFileAllowed(rel)){role.resourceStatus='partial';continue;}
+        const st=await lstat(path),binary=/\.(png|jpg|jpeg|webp)$/i.test(rel);
+        if(!st.isFile()||st.isSymbolicLink()||st.size>(binary?MAX_AVATAR_BYTES:MAX_TEXT_BYTES)){role.resourceStatus='partial';continue;}
+        await assertNoSymlinkOrEscape(hostHome,base+'/'+rel);
+        const buf=await readFile(path);
+        if(binary){
+          if(buf.length>MAX_AVATAR_BYTES){role.resourceStatus='partial';continue;}
+          role.images[rel]=buf.toString('base64');
+        }else{
+          const text=buf.toString('utf8');
+          if(buf.length>MAX_TEXT_BYTES||buf.includes(0)||!Buffer.from(text).equals(buf)||hasAgentLocalCredential(text)){role.resourceStatus='partial';continue;}
+          role.files[rel]=text;
+        }
+        fileHashes[base+'/'+rel]=sha256(buf);
       }
-      for(const item of await readdir(root,{withFileTypes:true})){
-        if(!registered.has(item.name))continue;
-        if(!item.isDirectory()||item.isSymbolicLink()||!roleIdAllowed(item.name)){partial=true;continue;}
-        const role={id:item.name,definition:null,installation:portableInstallation(registered.get(item.name)),files:{},images:{},resourceStatus:'complete'};
-        try{await walk(join(root,item.name),'',role);}
-        catch{role.resourceStatus='partial';}
-        if(!role.installation){partial=true;continue;}
-        if(!Object.keys(role.files).length&&!Object.keys(role.images).length)role.resourceStatus='partial';
-        result.roles.push(role);
-      }
-      if([...registered.keys()].some(id=>!result.roles.some(r=>r.id===id)))partial=true;
-      domainStatus.roles=partial?'partial':'complete';
-    }else domainStatus.roles=registered.size?'partial':inventory.status==='complete'?'complete':'unsupported';
+    }
+    for(const item of inventory.items.filter(x=>x.kind==='role'&&x.installScope==='studio-local')){
+      const base=inventory.placements[item.id];
+      if(!base||!roleIdAllowed(item.id)){partial=true;continue;}
+      const role={id:item.id,definition:null,installation:portableInstallation(item),files:{},images:{},resourceStatus:'complete'};
+      try{await walk(await assertNoSymlinkOrEscape(hostHome,base),'',role,base);}
+      catch{role.resourceStatus='partial';}
+      if(!role.installation){partial=true;continue;}
+      if(!Object.keys(role.files).length&&!Object.keys(role.images).length)role.resourceStatus='partial';
+      result.roles.push(role);
+    }
+    domainStatus.roles=partial?'partial':inventory.roleStatus;
     const incomplete=result.roles.filter(x=>x.resourceStatus==='partial').length;
     if(incomplete)warnings.push('部分角色资源不可移植，保留以前已备份的资源');
-    domainMeta.roles={sourceMode:'runtime-role-files',effectMode:'RESTART_REQUIRED',count:result.roles.length,resourcePartial:incomplete};
+    domainMeta.roles={sourceMode:'runtime-role-files',effectMode:'RESTART_REQUIRED',count:result.roles.length,resourcePartial:incomplete,warnings:inventory.warnings};
   }
 
   if (domainSet.has('settings')) {
@@ -809,7 +806,7 @@ async function handleApply(req) {
     }
     if (!loaded.meta?.hostHome || resolve(loaded.meta.hostHome) !== hostHome) throw new Error('历史备份不属于当前宿主目录');
     if (req.recovery && !loaded.expectedAfter) throw new Error('旧版备份缺少事务写后校验信息，不能安全自动回滚；请先检查当前文件');
-    const allowed = rel => isPortableConfigPath(rel) || isExtRegistry(rel) || rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md',MCP_REL].includes(rel) || (/^roles\/[^/]+\/.+/.test(rel)&&roleIdAllowed(rel.split('/')[1])&&roleFileAllowed(rel.split('/').slice(2).join('/'))) ||
+    const allowed = rel => isPortableConfigPath(rel) || isExtRegistry(rel) || rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md',MCP_REL].includes(rel) || Boolean(rolePathParts(rel)) ||
       /^provider-plugins\/[A-Za-z0-9][A-Za-z0-9._-]*\/(?:manifest\.json|providers\/[A-Za-z0-9][A-Za-z0-9._-]*\.json)$/.test(rel) ||
       /^agents\/[^/]+\/(?:config\.yaml|identity\.md|AGENTS\.md|AGENTS\.public\.md|description\.md|avatars\/[^/]+\.(?:png|jpg|jpeg|webp|svg))$/i.test(rel) ||
       /^skills\/[^/]+\/.+/.test(rel);
@@ -822,13 +819,13 @@ async function handleApply(req) {
       if (rel === 'provider-catalog.json' && live?.toString('utf8').trimStart().startsWith(SEALED_PREFIX)) throw new Error('目标配置已封存，禁止历史回滚覆盖');
       const hasOriginal = Object.hasOwn(loaded.files || {}, rel);
       const val = loaded.files?.[rel];
-      const binary = /^agents\/[^/]+\/avatars\//.test(rel)||(/^roles\//.test(rel)&&/\.(png|jpg|jpeg|webp)$/i.test(rel));
+      const binary = /^agents\/[^/]+\/avatars\//.test(rel)||(rolePathParts(rel)&&/\.(png|jpg|jpeg|webp)$/i.test(rel));
       if (hasOriginal && typeof val !== 'string' && !(binary && val?.encoding === 'base64' && typeof val.data === 'string')) throw new Error('历史备份文件格式不合法：' + rel);
       const buf = hasOriginal ? (typeof val === 'string' ? Buffer.from(val, 'utf8') : Buffer.from(val.data, 'base64')) : null;
       const before = buf === null ? null : sha256(buf);
       const actual = live === null ? null : sha256(live);
       if (actual === before) continue;
-      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rel.startsWith('roles/')||isExtRegistry(rel)||isPortableConfigPath(rel))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
+      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rolePathParts(rel)||isExtRegistry(rel)||isPortableConfigPath(rel))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
       if(isExtRegistry(rel)){if(!buf||!live)throw Error('禁止新增或删除扩展安装登记');assertExtensionFlagOnly(live.toString('utf8'),buf.toString('utf8'),{rollback:true});}
       operations.push({relPath: rel, buf, binary, remove: !hasOriginal, observedHash: actual, effectMode: 'RESTART_REQUIRED'});
     }
@@ -1056,7 +1053,6 @@ async function handleApply(req) {
     }
   }
   if(req.action!=='rollback'&&domains.includes('roles')&&Array.isArray(snapshot.roles)&&['restore-remote','restore-merge'].includes(req.reason)){
-    if(await pathExists(join(hostHome,'studios')))throw Error('多 Studio 角色根未验证，禁止写入');
     const inv=await collectExtensionInventory(hostHome);
     const registered=new Map(inv.items.filter(x=>x.kind==='role'&&x.installScope==='studio-local').map(x=>[x.id,x]));
     for(const role of snapshot.roles){
@@ -1065,14 +1061,16 @@ async function handleApply(req) {
       const identity=role.installation??(snapshot.extensions||[]).find(x=>x.id===role.id&&x.kind==='role');
       if(!sameInstallation(identity,registered.get(role.id))){skipped.push({domain:'roles',id:role.id,reason:'角色安装版本或来源未匹配，请安装备份中的同版本角色；旧快照需重新备份'});continue;}
       if(role.resourceStatus==='partial')skipped.push({domain:'roles',id:role.id,reason:'备份仅包含部分可移植角色资源，未备份的资源不覆盖'});
-      const roleRoot=await assertNoSymlinkOrEscape(hostHome,'roles/'+role.id);
+      const base=inv.placements[role.id];
+      if(!base){skipped.push({domain:'roles',id:role.id,reason:'角色安装目录未验证，不能写回'});continue;}
+      const roleRoot=await assertNoSymlinkOrEscape(hostHome,base);
       if(!await pathExists(roleRoot)||!(await lstat(roleRoot)).isDirectory()){skipped.push({domain:'roles',id:role.id,reason:'角色文件目录不存在，请通过宿主重新安装'});continue;}
       for(const [rel,value] of [...Object.entries(role.files||{}),...Object.entries(role.images||{})]){
         if(!roleFileAllowed(rel)||typeof value!=='string')throw Error('角色文件路径或格式不合法');
         const binary=/\.(png|jpg|jpeg|webp)$/i.test(rel);
         const buf=Buffer.from(value,binary?'base64':'utf8');
         if(buf.length>(binary?MAX_AVATAR_BYTES:MAX_TEXT_BYTES)||(!binary&&hasAgentLocalCredential(value))||(binary&&buf.toString('base64')!==value))throw Error('角色文件含受保护内容或格式不合法');
-        const relPath='roles/'+role.id+'/'+rel;
+        const relPath=base+'/'+rel;
         const full=await assertNoSymlinkOrEscape(hostHome,relPath);
         const old=await pathExists(full)?await readFile(full):null;
         if(rel==='manifest.json'){
@@ -1089,7 +1087,7 @@ async function handleApply(req) {
         operations.push({relPath,buf,binary,observedHash:old?sha256(old):null,effectMode:'RESTART_REQUIRED'});
       }
     }
-    if(operations.some(op=>op.relPath.startsWith('roles/'))){appliedDomains.push('roles');restartRequired=true;}
+    if(operations.some(op=>rolePathParts(op.relPath))){appliedDomains.push('roles');restartRequired=true;}
   }
   if (req.action !== 'rollback' && domains.includes('extensions')) {
     const local=await collectExtensionInventory(hostHome);
@@ -1101,7 +1099,7 @@ async function handleApply(req) {
       const remote=new Map((snapshot.extensions||[]).map(x=>[x.id,x]));
       const scopes=['device','studio-shared','studio-local'];
       for(let n=0;n<EXT_REGISTRY_RELS.length;n++){
-        if(n>0&&await pathExists(join(hostHome,'studios')))continue;
+        // Only the top-level registry is supported by this flag-only writer.
         const relPath=EXT_REGISTRY_RELS[n],full=await assertNoSymlinkOrEscape(hostHome,relPath);
         if(!await pathExists(full))continue;
         const old=await readFile(full);if(old.length>4*MAX_TEXT_BYTES)continue;
@@ -1537,7 +1535,7 @@ async function main() {
       } else if (req.action === 'collect-packages') {
         const home=await validateHostHomeArg(req.hostHome);
         const inv=await collectExtensionInventory(home);
-        result={items:await collectLocalPackages(home,inv.items,Array.isArray(req.items)?req.items.slice(0,300):[],{dataDir:dirname(dirname(resolve(reqEncPath))),password:req.password,salt:req.salt})};
+        result={items:await collectLocalPackages(home,inv.items,Array.isArray(req.items)?req.items.slice(0,300):[],{dataDir:dirname(dirname(resolve(reqEncPath))),password:req.password,salt:req.salt,placements:inv.placements})};
       } else if (req.action === 'apply' || req.action === 'rollback') {
         result = await handleApply(req);
       } else {

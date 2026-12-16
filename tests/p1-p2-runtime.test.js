@@ -845,3 +845,22 @@ test('role inventory ignores installer metadata; partial resources retain prior 
     assert(skipped.skipped.some(x=>x.id==='role-a'));
   }finally{await rm(root,{recursive:true,force:true});}
 });
+
+
+test('registered Studio role resources restore and roll back without serializing Studio IDs',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hana-studio-role-'));
+  try{
+    const hostHome=join(root,'host'),dataDir=join(root,'sync'),studio=join(hostHome,'studios','studio-local'),dir=join(studio,'roles','role-a');
+    await mkdir(dir,{recursive:true});await mkdir(join(studio,'extensions'),{recursive:true});await mkdir(dataDir);
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    await writeFile(join(studio,'extensions','studio-local-installs.json'),JSON.stringify({records:[{id:'role-a',kind:'role',version:'1',ref:'role:role-a'}]}));
+    const path=join(dir,'prompt.md');await writeFile(path,'old');
+    const ctx=createRealWorkerCtx(dataDir),col=await runRuntimeCollect(ctx,{hostHome,domains:['roles']});
+    assert.equal(col.domainStatus.roles,'complete');assert.equal(col.roles.length,1);assert.equal(col.roles[0].files['prompt.md'],'old');assert(!JSON.stringify(col.roles).includes('studios/studio-local'));
+    const snap={roles:[{...col.roles[0],files:{'prompt.md':'new'}}]};
+    const result=await runRuntimeApply(ctx,{hostHome,domains:['roles'],snapshot:snap,reason:'restore-remote',expectedHashes:col.fileHashes});
+    assert.equal(await readFile(path,'utf8'),'new');
+    await runRuntimeRollback(ctx,{hostHome,backupId:result.backupId});
+    assert.equal(await readFile(path,'utf8'),'old');
+  }finally{await rm(root,{recursive:true,force:true});}
+});
