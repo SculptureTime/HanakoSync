@@ -828,7 +828,7 @@ async function handleApply(req) {
       const before = buf === null ? null : sha256(buf);
       const actual = live === null ? null : sha256(live);
       if (actual === before) continue;
-      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rel.startsWith('roles/')||isExtRegistry(rel))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
+      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rel.startsWith('roles/')||isExtRegistry(rel)||isPortableConfigPath(rel))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
       if(isExtRegistry(rel)){if(!buf||!live)throw Error('禁止新增或删除扩展安装登记');assertExtensionFlagOnly(live.toString('utf8'),buf.toString('utf8'),{rollback:true});}
       operations.push({relPath: rel, buf, binary, remove: !hasOriginal, observedHash: actual, effectMode: 'RESTART_REQUIRED'});
     }
@@ -1232,7 +1232,10 @@ async function handleApply(req) {
   if(nativeAgents){
     const ids=new Set(nativeAgents.map(x=>String(x.id).toLowerCase()));
     if(operations.some(op=>{const parts=op.relPath.toLowerCase().split('/');return parts[0]==='agents'&&ids.has(parts[1])&&parts[2]==='config.yaml';}))throw Error('同一助手禁止 SDK 与 config.yaml 重复写入');
-    if(skipped.length)throw Error('混合事务存在无法执行的文件项目，未写入');
+    // Expected manual-install and portable-field skips are reported without
+    // blocking unrelated verified native/file operations. Unexpected write
+    // errors still abort the shared transaction and trigger rollback.
+    if(skipped.some(x=>!['settings','roles','extensions'].includes(x.domain)))throw Error('混合事务存在无法执行的助手或模型文件项目，未写入');
   }
   if (operations.length === 0 && !nativeAgents) {
     if (req.action === 'rollback' && req.recovery && !originalMixedBackup) {

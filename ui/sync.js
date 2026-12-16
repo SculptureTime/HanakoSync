@@ -145,6 +145,7 @@ updateConnectionBanner();
 $('envelope').addEventListener('input', () => {
   if ($('restore-source').value === 'offline') resetSource();
 });
+$('offline-package-file').addEventListener('change',()=>{if($('restore-source').value==='offline')resetSource();});
 $('offline-password').addEventListener('input', () => {
   if ($('restore-source').value !== 'cloud') resetSource();
 });
@@ -172,19 +173,20 @@ $('restore-source').addEventListener('change',updateSourceUi);
 function renderPackageRecovery(r){
   document.getElementById('package-recovery')?.remove();
   if(!r.packages?.length)return;
-  const box=node('div','domain-card');box.id='package-recovery';
-  box.append(node('strong','','安装包恢复'));
-  const list=node('div','detail-scroll');box.append(list);
+  const box=node('details','domain-card package-recovery');box.id='package-recovery';
+  const pending=r.packages.filter(x=>!x.installed).length;
+  box.append(node('summary','package-heading','安装包 · '+r.packages.length+' 项，待安装 '+pending+' 项'));
+  const list=node('div','package-list');box.append(list);
   const draw=items=>{
     list.replaceChildren();
     for(const x of items){
-      const p=x.package,row=node('div','detail-item');
-      row.append(node('p','',x.id+' · '+(x.version||'未知版本')+' · '+(x.installed?'已安装同版本':'待手动安装')));
+      const p=x.package,row=node('div','package-row');
+      const title=node('div','package-title');title.append(node('strong','',x.id),node('span','note',(x.version||'未知版本')+' · '+(x.installed?'已安装同版本':'待手动安装')));row.append(title);
       if(p.stale)row.append(node('p','note','上次备份保留，本次未能重新验证'));
       if(p.mode==='link'){
-        const a=document.createElement('a');a.href=p.url;a.target='_blank';a.rel='noopener noreferrer';a.textContent='下载对应版本安装包';row.append(a,node('p','note','SHA256: '+p.sha256));
+        const a=document.createElement('a');a.href=p.url;a.target='_blank';a.rel='noopener noreferrer';a.textContent='下载安装包';a.title='SHA256: '+p.sha256;row.append(a);
       }else if(p.mode==='archive'||p.mode==='directory'){
-        row.append(action(p.mode==='directory'?'导出重建目录 ZIP（待宿主验证）':'导出原始安装包',async()=>{
+        row.append(action(p.mode==='directory'?'导出 ZIP（待验证）':'导出安装包',async()=>{
           if(!r.packageSourceId)return toast('请先重新读取备份','warning');
           try{
             if(p.stream){
@@ -204,14 +206,14 @@ function renderPackageRecovery(r){
             const a=document.createElement('a');a.href=url;a.download=p.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
             toast('已发起安装包导出，请使用 Hanako 手动安装','success');
           }catch(e){toast(e.message,'danger');}
-        }),node('p','note','SHA256: '+p.sha256));
+        }));
       }else row.append(node('p','note','没有可用安装包，请从原市场或原作者手动获取'));
       list.append(row);
     }
   };
   draw(r.packages);
   if(r.packageSourceId)box.append(action('重新检测安装状态',async()=>{
-    try{const next=await req('packages.recheck',{packageSourceId:r.packageSourceId});draw(next.packages);toast('安装状态已刷新；请点击确认恢复配置','success');}catch(e){toast(e.message,'danger');}
+    try{const next=await req('packages.recheck',{packageSourceId:r.packageSourceId});draw(next.packages);box.querySelector('summary').textContent='安装包 · '+next.packages.length+' 项，待安装 '+next.packages.filter(x=>!x.installed).length+' 项';toast('安装状态已刷新；请点击确认恢复配置','success');}catch(e){toast(e.message,'danger');}
   }));
   $('source-inventory').after(box);
 }
@@ -333,6 +335,7 @@ const domainIds = ['providers','agents','roles','settings','extensions','skills'
 let inventory = null;
 let inventoryStatus = {};
 let inventoryCaps = {};
+let inventoryDiagnostics = {};
 const excludedItems = Object.fromEntries(domainIds.map(d => [d,new Set()]));
 const excludedModels = new Set();
 const excludedKeys = new Set();
@@ -390,7 +393,7 @@ function updateCounts() {
       if(d==='roles'&&st==='unsupported')label='角色库未验证';
       else if(['failed','denied','unsupported'].includes(st))label='不可读取';
       else if(st==='partial'&&d!=='sessions')label+='（部分）';
-      else if(inventoryCaps[d]?.write===false)label+=' · 仅备份';
+      if(!['failed','denied','unsupported','excluded'].includes(st)&&inventoryCaps[d]?.write===false)label+=inventoryCaps[d]?.restoreWrite?' · 可恢复':' · 仅备份';
     }
     card.querySelector('.domain-count').textContent=label;
   }
@@ -459,7 +462,12 @@ function renderDomain(d) {
   if(d==='providers'){renderProviders(body);return;}
   body.replaceChildren();
   // detailToolbar(d,body,()=>renderDomain(d)); // [legacy] 移除重复全选按钮
-  if(inventoryCaps[d]?.write===false){body.append(node('p','domain-note','当前仅支持备份，不支持自动恢复'));}
+  if(inventoryCaps[d]?.write===false){body.append(node('p','domain-note',inventoryCaps[d]?.restoreWrite?'支持在恢复页写回；扩展和角色需先安装。':'当前仅支持备份，不支持自动恢复'));}
+  const diagnostic=inventoryDiagnostics[d];
+  if(diagnostic?.warnings?.length&&['partial','unsupported','failed','denied'].includes(inventoryStatus[d])){
+    const info=node('details','domain-note');info.append(node('summary','','查看未完整读取的原因'));for(const msg of diagnostic.warnings)info.append(node('p','',msg));body.append(info);
+  }
+  if(d==='settings'&&diagnostic?.mcpStatus==='unsupported')body.append(node('p','domain-note','MCP 配置封存或格式未验证，未读取；原有备份保留。'));
   if(d==='sessions'){body.append(node('p','domain-note','这里只展示会话名称，同步时读取正文'));}
   if(d==='extensions'){
     const detail=node('div','domain-note'),btn=action('查看远端安装差异',async()=>{
@@ -497,7 +505,7 @@ for(const d of domainIds){
 $('select-all').onclick=()=>{if(busy)return;for(const d of domainIds)setDomainItems(d,true);redrawOpen();};
 $('select-none').onclick=()=>{if(busy)return;for(const d of domainIds)setDomainItems(d,false);redrawOpen();};
 function setInventory(r){
-  inventory=r.inventory||{};inventoryStatus=r.snapshot?.domainStatus||{};inventoryCaps=r.host?.domainCapabilities||{};
+  inventory=r.inventory||{};inventoryStatus=r.snapshot?.domainStatus||{};inventoryCaps=r.host?.domainCapabilities||{};inventoryDiagnostics=r.snapshot?.domainDiagnostics||{};
   for(const d of domainIds)if(!domainEnabled(d))setDomainItems(d,false);
   redrawOpen();
 }

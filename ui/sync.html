@@ -137,7 +137,20 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
 .sub-tab{height:30px;border:0;background:transparent;color:var(--muted);padding:0 12px;border-radius:7px;font-size:13px;font-weight:500;box-shadow:none}
 .sub-tab:hover{color:CanvasText;background:var(--surface-hover)}
 .sub-tab[aria-selected="true"]{color:var(--accent);background:var(--accent-soft)}
-.setting-group{display:flex;flex-direction:column;gap:12px}
+.setting-group{display:flex;flex-direction:column;gap:12px;flex-shrink:0;min-width:0}
+.package-recovery{padding:8px 10px;min-width:0}
+.package-heading{cursor:pointer;font-weight:550;overflow-wrap:anywhere}
+.package-list{display:flex;flex-direction:column;gap:0;margin:6px 0;min-width:0}
+.package-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:8px 2px;border-top:1px solid var(--border);min-width:0}
+.package-title{display:flex;flex:1 1 180px;flex-direction:column;gap:2px;min-width:0;overflow-wrap:anywhere}
+.package-row p{flex:1 1 100%;margin:2px 0;overflow-wrap:anywhere}
+.package-row button,.package-row a{flex-shrink:0;max-width:100%;font-size:12px}
+.plan-item-head,.plan-item-cols div,.plan-panel p{overflow-wrap:anywhere;min-width:0}
+.plan-item-cols{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.plan-list{min-height:0}
+.domain-count{max-width:62%;overflow:hidden;text-overflow:ellipsis}
+#source-inventory .domain-card{padding:8px 10px}
+#source-inventory .detail-scroll{margin-top:6px}
 .history-tip{font-size:12px;color:var(--muted);margin:0}
 
 /* 弹窗与 Toast */
@@ -286,7 +299,7 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
           <button id="source-load" type="button">读取 GitHub 备份</button>
         </div>
         <small id="source-note">使用已保存的 GitHub 连接，单向恢复，不修改云端快照。</small>
-        <small class="note">全局设置及角色的原生保存能力待宿主接口验证；可在设置页运行自检查看接口元数据，不会修改配置。</small>
+
       </section>
       <section class="setting-group">
         <div class="card-head"><h2 id="source-inventory-title">恢复范围</h2><div class="btn-row"><button id="source-all" type="button">全选</button><button id="source-none" type="button">取消全选</button></div></div>
