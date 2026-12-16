@@ -135,3 +135,30 @@ test('sync preview and commit route profile/config-only change through encrypted
     assert.equal(backup.nativeAgents[0].profileBefore.name,'Before');
   }finally{await rm(root,{recursive:true,force:true});}
 });
+
+test('documented model binding IDs are portable but agent identity and credential fields are not',()=>{
+  const before={models:{chat:{id:'model-a',provider:'openai',temperature:0.1},utility:{id:'util-a',provider:'local'},embedding:{id:'emb-a',provider:'local'}},memory:{id:'identity'},search:{api_keys:{tavily:'local-only'}}};
+  const after={models:{chat:{id:'model-b',provider:'deepseek',temperature:0.5},utility:{id:'util-b',provider:'local'},embedding:{id:'emb-b',provider:'local'}},memory:{id:'changed'},search:{api_keys:{tavily:'remote-only'}}};
+  assert.deepEqual(nativeAgentConfigFields(before,after),['models']);
+  assert.deepEqual(nativeAgentConfigFields({models:{unknown:{id:'a'}}},{models:{unknown:{id:'b'}}}),[]);
+  assert.deepEqual(nativeAgentConfigFields({models:{chat:{id:'a',provider:'p'}}},{models:{chat:{id:'b',provider:'p',temperature:0.4}}}),[]);
+  assert.deepEqual(nativeAgentConfigFields({models:{chat:{id:'a',apiKey:'x'}}},{models:{chat:{id:'b',apiKey:'y'}}}),[]);
+  assert.deepEqual(nativeAgentConfigFields({models:{chat:{id:'a'}}},{models:{chat:{id:'HANA-SECRET-1.ciphertext'}}}),[]);
+});
+test('model binding restore verifies SDK payload and rollback without touching other sections',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-native-model-'));
+  try{
+    const local=make(100),remote=make(100);
+    const oldModels={chat:{id:'gpt-5',provider:'openai',temperature:0.2},utility:{id:'util',provider:'local'},embedding:{id:'embed',provider:'local'}};
+    const newModels={...structuredClone(oldModels),chat:{id:'deepseek-chat',provider:'deepseek',temperature:0.7}};
+    local.agents[0].config.models=oldModels;remote.agents[0].config.models=newModels;
+    const plan=planFileRestore(local,remote,{domains:['agents'],nativeConfig:true});
+    assert.equal(plan.nativeBlocked.length,0);assert.deepEqual(plan.nativeAgentChanges,[{id:'a',before:{models:oldModels},after:{models:newModels}}]);
+    let live={models:structuredClone(oldModels),memory:{token_budget:100},bridge:{telegram:{token:'local-only'}}},calls=[];
+    const ctx={dataDir:root,agents:{list:async()=>({agents:[{id:'a'}]}),config:async()=>({config:{models:structuredClone(live.models),memory:live.memory}}),updateConfig:async({partial})=>{calls.push(structuredClone(partial));Object.assign(live,structuredClone(partial));return {ok:true};}}};
+    const res=await applySnapshotToHost(ctx,remote,{hostHome:join(root,'missing'),dataDir:root,domains:['agents'],nativeAgentChanges:plan.nativeAgentChanges});
+    assert.deepEqual(live.models,newModels);assert.deepEqual(calls[0],{models:newModels});assert.equal(live.bridge.telegram.token,'local-only');
+    await restoreFromEncryptedBackup({ctx,dataDir:root,backupId:res.backupId,hostHome:join(root,'missing')});
+    assert.deepEqual(live.models,oldModels);assert.equal(live.bridge.telegram.token,'local-only');
+  }finally{await rm(root,{recursive:true,force:true});}
+});
