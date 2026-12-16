@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';
+import {packageKey,packageSalt,packageObjectStore,packagePlaintext} from '../lib/package-stream.js';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
@@ -29,15 +30,17 @@ test('verified original is preferred, otherwise reconstruct exact identity and p
   try{
     await mkdir(join(home,'extensions','snapshots'),{recursive:true});await writeFile(join(home,'extensions','snapshots','original.zip'),zip);
     const verified={...item,packageHint:{...item.packageHint,sha256:sha(zip)}};
-    const original=(await collectLocalPackages(home,[verified],[verified]))[0];
-    assert.equal(original.packageBackup.mode,'archive');assert.deepEqual(packageBytes(original),zip);
+    const options={dataDir:home,password:'long-test-password',salt:packageSalt('owner/test')};
+    async function unpack(record){const key=await packageKey(options.password,options.salt);try{const parts=[];for await(const bytes of packagePlaintext(record,key,id=>packageObjectStore(home).get(id)))parts.push(Buffer.from(bytes));return Buffer.concat(parts);}finally{key.fill(0);}}
+    const original=(await collectLocalPackages(home,[verified],[verified],options))[0];
+    assert.equal(original.packageBackup.mode,'archive');assert.deepEqual(await unpack(original),zip);
     await mkdir(join(home,'apps','demo'),{recursive:true});await writeFile(join(home,'apps','demo','manifest.json'),'{"id":"demo","version":"1.2.3"}');
     await writeFile(join(home,'apps','demo','image.png'),Buffer.from([0,1,2,255]));
-    const rebuilt=(await collectLocalPackages(home,[item],[item]))[0];
+    const rebuilt=(await collectLocalPackages(home,[item],[item],options))[0];
     assert.equal(rebuilt.packageBackup.mode,'directory');
-    assert.deepEqual(Buffer.from(unzipSync(packageBytes(rebuilt))['demo/image.png']),Buffer.from([0,1,2,255]));
+    assert.deepEqual(Buffer.from(unzipSync(await unpack(rebuilt))['demo/image.png']),Buffer.from([0,1,2,255]));
     await writeFile(join(home,'apps','demo','.env'),'private');
-    assert.equal((await collectLocalPackages(home,[item],[item]))[0].packageBackup.mode,'missing');
+    assert.equal((await collectLocalPackages(home,[item],[item],options))[0].packageBackup.mode,'missing');
   }finally{await rm(home,{recursive:true,force:true});}
 });
 test('package bytes encrypted separately, unaffected by configuration change, archive export verified',async()=>{

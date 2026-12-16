@@ -1411,7 +1411,7 @@ async function main() {
       } else if (req.action === 'collect-packages') {
         const home=await validateHostHomeArg(req.hostHome);
         const inv=await collectExtensionInventory(home);
-        result={items:await collectLocalPackages(home,inv.items,Array.isArray(req.items)?req.items.slice(0,300):[])};
+        result={items:await collectLocalPackages(home,inv.items,Array.isArray(req.items)?req.items.slice(0,300):[],{dataDir:dirname(dirname(resolve(reqEncPath))),password:req.password,salt:req.salt})};
       } else if (req.action === 'apply' || req.action === 'rollback') {
         result = await handleApply(req);
       } else {
