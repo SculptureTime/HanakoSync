@@ -149,6 +149,7 @@ $('offline-password').addEventListener('input', () => {
   if ($('restore-source').value !== 'cloud') resetSource();
 });
 function resetSource() {
+  document.getElementById('package-recovery')?.remove();
   sourceState=null; sourceRows=[];
   $('source-inventory').replaceChildren();
   $('source-inventory').append(Object.assign(document.createElement('p'),{className:'note',textContent:'先读取数据，再选择具体项目。'}));
@@ -167,6 +168,46 @@ function updateSourceUi() {
   resetSource();
 }
 $('restore-source').addEventListener('change',updateSourceUi);
+function renderPackageRecovery(r){
+  document.getElementById('package-recovery')?.remove();
+  if(!r.packages?.length)return;
+  const box=node('div','domain-card');box.id='package-recovery';
+  box.append(node('strong','','安装包恢复'));
+  const list=node('div','detail-scroll');box.append(list);
+  const draw=items=>{
+    list.replaceChildren();
+    for(const x of items){
+      const p=x.package,row=node('div','detail-item');
+      row.append(node('p','',x.id+' · '+(x.version||'未知版本')+' · '+(x.installed?'已安装同版本':'待手动安装')));
+      if(p.mode==='link'){
+        const a=document.createElement('a');a.href=p.url;a.target='_blank';a.rel='noopener noreferrer';a.textContent='下载对应版本安装包';row.append(a,node('p','note','SHA256: '+p.sha256));
+      }else if(p.mode==='archive'||p.mode==='directory'){
+        row.append(action(p.mode==='directory'?'导出重建目录 ZIP（待宿主验证）':'导出原始安装包',async()=>{
+          if(!r.packageSourceId)return toast('请先重新读取备份','warning');
+          try{
+            const parts=[];let offset=0;
+            while(offset<p.size){
+              const chunk=await req('packages.chunk',{packageSourceId:r.packageSourceId,id:x.id,offset});
+              if(chunk.size!==p.size)throw Error('安装包大小不一致');
+              const bytes=Uint8Array.from(atob(chunk.data),c=>c.charCodeAt(0));
+              if(!bytes.length||bytes.length!==Math.min(256*1024,p.size-offset))throw Error('安装包分片异常');
+              parts.push(bytes);offset+=bytes.length;
+            }
+            const url=URL.createObjectURL(new Blob(parts,{type:'application/zip'}));
+            const a=document.createElement('a');a.href=url;a.download=p.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+            toast('已发起安装包导出，请使用 Hanako 手动安装','success');
+          }catch(e){toast(e.message,'danger');}
+        }),node('p','note','SHA256: '+p.sha256));
+      }else row.append(node('p','note','没有可用安装包，请从原市场或原作者手动获取'));
+      list.append(row);
+    }
+  };
+  draw(r.packages);
+  if(r.packageSourceId)box.append(action('重新检测安装状态',async()=>{
+    try{const next=await req('packages.recheck',{packageSourceId:r.packageSourceId});draw(next.packages);toast('安装状态已刷新；请点击确认恢复配置','success');}catch(e){toast(e.message,'danger');}
+  }));
+  $('source-inventory').after(box);
+}
 function renderSourceInventory(r) {
   const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置',skills:'Skills 脚本',extensions:'扩展清单',sessions:'聊天记录'};
   const root=$('source-inventory');root.replaceChildren();sourceRows=[];
@@ -668,6 +709,7 @@ bind('source-load',async()=>{
   }else r=await req('restore.cloud',inputs());
   sourceState={...r,mode};
   renderSourceInventory(r);
+  renderPackageRecovery(r);
   $('restore-result').textContent=formatDomains(r.snapshot.domains);
   toast('数据读取完成，请选择范围','success');
 });
@@ -678,7 +720,7 @@ bind('export',async()=>{
   if(!selected.domains.length)throw Error('请至少选择一个备份项目');
   const r=await req('export',{...selected,password:$('offline-password').value});
   $('envelope').value=r.envelope;
-  $('restore-result').textContent=formatDomains(r.snapshot.domains);
+  $('restore-result').textContent=formatDomains(r.snapshot.domains)+(r.packages?.length?'\n安装包：'+r.packages.map(x=>x.id+' / '+x.package.mode).join('、'):'');
   toast('离线加密备份已生成，请复制保存密文','success');
 });
 

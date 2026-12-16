@@ -35,6 +35,8 @@ import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,re
 import {runResourceIoProbe} from './lib/resource-probe.js';
 import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
 import {extensionInstallPlan} from './lib/extension-inventory.js';
+import {prepareInstallPackages,packagePlan,packageBytes} from './lib/install-packages.js';
+import {runRuntimeCollectPackages} from './lib/runtime-runner.js';
 
 const DOMAIN_EFFECT_MODES = Object.freeze({
   providers: 'RESTART_REQUIRED',
@@ -130,6 +132,13 @@ export async function apply(ctx) {
   const pendingPlans = new Map();
   const assistantPreviewPlans = new Map();
   let busy = false;
+  const packageSources=new Map();
+  async function preparePackages(target,local,previous,b,online=true){
+    if(!target.extensions?.length)return target;
+    return prepareInstallPackages(target,local,previous,{online,fetcher:ctx.network?.fetch?.bind(ctx.network),localReader:async items=>{
+      try{return await runRuntimeCollectPackages(ctx,{hostHome:b.hostHome,items});}catch{return [];}
+    }});
+  }
 
   // 存在未完成的异常事务时，阻断一切新的修改操作，防止覆盖上次事务日志
   async function assertNoPendingRecovery() {
@@ -226,6 +235,7 @@ export async function apply(ctx) {
     }
 
     const txId = restoreReport?.txId || randomUUID();
+    if(mergeResult.remoteWriteNeeded&&domains.includes('extensions'))await preparePackages(mergeResult.remoteTarget,localSnapshot,remoteSnapshot,b);
     const expectedRemoteFp = snapshotFingerprint(mergeResult.remoteTarget);
     let nextSha = currentSha;
     let nextEnvelope = remoteRead?.envelope || '';
@@ -727,7 +737,8 @@ export async function apply(ctx) {
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
       const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome});
       const selected = projectSelection(s,b.selection);
-      return {envelope: await seal(selected, b.password, {shardSessions:true}), snapshot: summary(selected)};
+      await preparePackages(selected,s,null,b,false);
+      return {envelope: await seal(selected, b.password, {shardSessions:true}), snapshot: summary(selected),packages:packagePlan(s,selected)};
     });
 
     route('inspect', async (b) => {
@@ -740,7 +751,13 @@ export async function apply(ctx) {
 
     async function describeRestoreSource(s,b) {
       const {compatibility}=await getHostAdapter(ctx,{hostHome:b.hostHome,dataDir:ctx.dataDir});
-      return {snapshot:summary(s),inventory:localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities}};
+      let packageSourceId=null,packages=[];
+      if(s.extensions?.length){
+        const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions'],hostHome:b.hostHome});
+        packages=packagePlan(local,s);
+        packageSources.clear();packageSourceId=randomUUID();packageSources.set(packageSourceId,{snapshot:s,expires:Date.now()+30*60*1000});
+      }
+      return {snapshot:summary(s),inventory:localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities},packages,packageSourceId};
     }
     route('restore.inventory',async b=>describeRestoreSource(await openSnapshot(b.envelope,b.password),b));
     route('restore.cloud',async b=>{
@@ -748,6 +765,21 @@ export async function apply(ctx) {
       if(!remote)throw new SyncError('GitHub 仓库暂无备份');
       const s=await openSnapshot(remote.envelope,b.password);
       return {envelope:remote.envelope,sha:remote.sha,...await describeRestoreSource(s,b)};
+    });
+    route('packages.chunk',async b=>{
+      const source=packageSources.get(b.packageSourceId);
+      if(!source||source.expires<Date.now())throw new SyncError('安装包读取已过期，请重新读取备份');
+      const record=source.snapshot.extensions.find(x=>x.id===b.id);
+      const bytes=packageBytes(record);
+      const offset=b.offset;
+      if(!Number.isSafeInteger(offset)||offset<0||offset>=bytes.length||offset%(256*1024)!==0)throw new SyncError('安装包分片位置无效');
+      return {data:bytes.subarray(offset,offset+256*1024).toString('base64'),size:bytes.length};
+    });
+    route('packages.recheck',async b=>{
+      const source=packageSources.get(b.packageSourceId);
+      if(!source||source.expires<Date.now())throw new SyncError('请重新读取备份');
+      const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions'],hostHome:b.hostHome});
+      return {packages:packagePlan(local,source.snapshot)};
     });
     route('extensions.plan',async b=>{
       const remote=await github(b).read();if(!remote)throw new SyncError('GitHub 仓库暂无备份');
@@ -819,6 +851,7 @@ export async function apply(ctx) {
           throw new SyncError('所选数据域均未完整读取，已阻止首次上传');
         }
       }
+      if(appliedDomains.includes('extensions'))await preparePackages(toWrite,s,current?await openSnapshot(current.envelope,b.password):null,b);
       const written = await gh.write(await seal(toWrite, b.password, {shardSessions:true,previousEnvelope:current?.envelope}), expectedSha);
       const prevBase = await syncState.load(b.repo);
       const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, appliedDomains,b.selection).snapshot : toWrite;

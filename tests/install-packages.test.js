@@ -1,0 +1,53 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {createHash} from 'node:crypto';
+import {unzipSync} from 'fflate';
+import {installedPackageHint,resolvePackageLink,collectLocalPackages,prepareInstallPackages,packageBytes,packagePlan,zipInstalledFiles} from '../lib/install-packages.js';
+import {seal,openSnapshot} from '../lib/core.js';
+import {parseShardBundle} from '../lib/session-shards.js';
+const sha=b=>createHash('sha256').update(b).digest('hex');
+const item={id:'demo',kind:'app',version:'1.2.3',installScope:'device',ref:'app:demo',packageHint:{repo:'owner/demo'}};
+const zip=zipInstalledFiles([['demo/manifest.json',Buffer.from('{"id":"demo","version":"1.2.3"}')],['demo/image.png',Buffer.from([0,1,2,255])]]);
+test('exact release asset metadata, no token and no source archive or wrong version',async()=>{
+  const url='https://github.com/owner/demo/releases/download/v1.2.3/app-demo-1.2.3.zip';
+  const fetcher=async (url2,opts)=>{
+    assert.equal(opts.headers.Authorization,undefined);assert(url2.startsWith('https://api.github.com/repos/owner/demo/'));
+    return {ok:true,json:async()=>({tag_name:'v1.2.3',assets:[{name:'app-demo-1.2.4.zip',size:8,digest:'sha256:'+sha(zip),browser_download_url:url.replace('1.2.3.zip','1.2.4.zip')},{name:'app-demo-1.2.3.zip',size:zip.length,digest:'sha256:'+sha(zip),browser_download_url:url}]})};
+  };
+  assert.equal((await resolvePackageLink(item,fetcher)).url,url);
+  assert.equal(await resolvePackageLink({...item,packageHint:{...item.packageHint,sha256:'f'.repeat(64)}},fetcher),null);
+  const hint=installedPackageHint({source:{archive:{url,sha256:sha(zip)},token:'private'},approval:{local:true}});
+  assert.equal(hint.sha256,sha(zip));assert(!JSON.stringify(hint).includes('private'));
+});
+test('verified original is preferred, otherwise reconstruct exact identity and preserve binary resources',async()=>{
+  const home=await mkdtemp(join(tmpdir(),'hana-package-'));
+  try{
+    await mkdir(join(home,'extensions','snapshots'),{recursive:true});await writeFile(join(home,'extensions','snapshots','original.zip'),zip);
+    const verified={...item,packageHint:{...item.packageHint,sha256:sha(zip)}};
+    const original=(await collectLocalPackages(home,[verified],[verified]))[0];
+    assert.equal(original.packageBackup.mode,'archive');assert.deepEqual(packageBytes(original),zip);
+    await mkdir(join(home,'apps','demo'),{recursive:true});await writeFile(join(home,'apps','demo','manifest.json'),'{"id":"demo","version":"1.2.3"}');
+    await writeFile(join(home,'apps','demo','image.png'),Buffer.from([0,1,2,255]));
+    const rebuilt=(await collectLocalPackages(home,[item],[item]))[0];
+    assert.equal(rebuilt.packageBackup.mode,'directory');
+    assert.deepEqual(Buffer.from(unzipSync(packageBytes(rebuilt))['demo/image.png']),Buffer.from([0,1,2,255]));
+    await writeFile(join(home,'apps','demo','.env'),'private');
+    assert.equal((await collectLocalPackages(home,[item],[item]))[0].packageBackup.mode,'missing');
+  }finally{await rm(home,{recursive:true,force:true});}
+});
+test('package bytes encrypted separately, unaffected by configuration change, archive export verified',async()=>{
+  const record={...item,packageBackup:{mode:'archive',name:'app-demo-1.2.3.zip',size:zip.length,sha256:sha(zip),data:zip.toString('base64')}};
+  const snap={version:2,createdAt:'2026-12-16T00:00:00Z',providers:[],extensions:[record],settings:{x:1}};
+  const a=await seal(snap,'long-password-for-test');
+  const next=await seal({...snap,settings:{x:2}},'long-password-for-test',{previousEnvelope:a});
+  const decoded=await openSnapshot(next,'long-password-for-test');
+  assert.deepEqual(packageBytes(decoded.extensions[0]),zip);
+  assert(parseShardBundle(a).root.refs.some(id=>parseShardBundle(next).root.refs.includes(id)));
+  assert.equal(packagePlan({extensions:[item]},decoded)[0].installed,true);
+  const clone={...snap,extensions:[{...item}]};
+  await prepareInstallPackages(clone,{extensions:[item]},snap,{online:false,localReader:()=>{throw Error('already backed up');}});
+  assert.equal(clone.extensions[0].packageBackup.sha256,sha(zip));
+});

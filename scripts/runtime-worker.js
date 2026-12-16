@@ -18,6 +18,7 @@ import {
 
 import {collectExtensionInventory,extensionInstallPlan} from '../lib/extension-inventory.js';
 import {parseMcpStore,portableMcpRows,restoreMcpStore} from '../lib/portable-mcp.js';
+import {collectLocalPackages} from '../lib/install-packages.js';
 
 const SEALED_PREFIX = 'HANA-SECRET-';
 const SUPPORTED_CATALOG_VERSIONS = new Set([1, 2]);
@@ -1407,6 +1408,10 @@ async function main() {
         result = await handleProbe(req, dirname(resolve(keyPath)));
       } else if (req.action === 'collect') {
         result = await handleCollect(req);
+      } else if (req.action === 'collect-packages') {
+        const home=await validateHostHomeArg(req.hostHome);
+        const inv=await collectExtensionInventory(home);
+        result={items:await collectLocalPackages(home,inv.items,Array.isArray(req.items)?req.items.slice(0,300):[])};
       } else if (req.action === 'apply' || req.action === 'rollback') {
         result = await handleApply(req);
       } else {
