@@ -179,6 +179,7 @@ function renderPackageRecovery(r){
     for(const x of items){
       const p=x.package,row=node('div','detail-item');
       row.append(node('p','',x.id+' · '+(x.version||'未知版本')+' · '+(x.installed?'已安装同版本':'待手动安装')));
+      if(p.stale)row.append(node('p','note','上次备份保留，本次未能重新验证'));
       if(p.mode==='link'){
         const a=document.createElement('a');a.href=p.url;a.target='_blank';a.rel='noopener noreferrer';a.textContent='下载对应版本安装包';row.append(a,node('p','note','SHA256: '+p.sha256));
       }else if(p.mode==='archive'||p.mode==='directory'){
@@ -209,7 +210,7 @@ function renderPackageRecovery(r){
   $('source-inventory').after(box);
 }
 function renderSourceInventory(r) {
-  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置',skills:'Skills 脚本',extensions:'扩展清单',sessions:'聊天记录'};
+  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置 / MCP',skills:'Skills 脚本',extensions:'扩展及安装包（含角色、Skills、连接器）',sessions:'聊天记录'};
   const root=$('source-inventory');root.replaceChildren();sourceRows=[];
   const isBackup=$('restore-source').value==='backup';
   const check=(label,disabled=false)=>{

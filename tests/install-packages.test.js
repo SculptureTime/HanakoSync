@@ -8,6 +8,8 @@ import {unzipSync} from 'fflate';
 import {installedPackageHint,resolvePackageLink,collectLocalPackages,prepareInstallPackages,packageBytes,packagePlan,zipInstalledFiles} from '../lib/install-packages.js';
 import {seal,openSnapshot} from '../lib/core.js';
 import {parseShardBundle} from '../lib/session-shards.js';
+import {mergeSnapshots} from '../lib/merge.js';
+import {portableMcpConnector,restoreMcpStore} from '../lib/portable-mcp.js';
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const item={id:'demo',kind:'app',version:'1.2.3',installScope:'device',ref:'app:demo',packageHint:{repo:'owner/demo'}};
 const zip=zipInstalledFiles([['demo/manifest.json',Buffer.from('{"id":"demo","version":"1.2.3"}')],['demo/image.png',Buffer.from([0,1,2,255])]]);
@@ -48,6 +50,28 @@ test('package bytes encrypted separately, unaffected by configuration change, ar
   assert(parseShardBundle(a).root.refs.some(id=>parseShardBundle(next).root.refs.includes(id)));
   assert.equal(packagePlan({extensions:[item]},decoded)[0].installed,true);
   const clone={...snap,extensions:[{...item}]};
-  await prepareInstallPackages(clone,{extensions:[item]},snap,{online:false,localReader:()=>{throw Error('already backed up');}});
+  await prepareInstallPackages(clone,{extensions:[item]},snap,{online:false,localReader:()=>[]});
   assert.equal(clone.extensions[0].packageBackup.sha256,sha(zip));
+});
+
+test('package metadata is not a host configuration conflict and selected remote artifact survives no-op sync',()=>{
+  const local={version:2,createdAt:'2026-12-16T00:00:00Z',scope:['extensions'],domainStatus:{extensions:'complete'},providers:[],extensions:[item]};
+  const remote={...local,extensions:[{...item,packageBackup:{mode:'archive',name:'app-demo-1.2.3.zip',size:zip.length,sha256:sha(zip),data:zip.toString('base64')}}]};
+  const out=mergeSnapshots(remote,local,remote,{strategy:'local'});
+  assert.equal(out.localWriteNeeded,false);assert.equal(out.remoteWriteNeeded,false);assert.equal(out.conflicts.length,0);
+  assert.deepEqual(packageBytes(out.remoteTarget.extensions[0]),zip);
+  const legacy=mergeSnapshots(local,local,local,{strategy:'local'});
+  assert.equal(legacy.remoteWriteNeeded,true);assert(legacy.remoteWritableDomains.includes('extensions'));
+});
+test('MCP portable launch options preserve target credentials and never activate restored commands',()=>{
+  const input={id:'demo',transport:'stdio',command:'npx',args:['-y','@modelcontextprotocol/server-test'],env:{LOG_LEVEL:'info',API_KEY:'secret',PATH:'C:\\secret'},enabled:true};
+  const portable=portableMcpConnector(input);
+  assert.deepEqual(portable.args,input.args);assert.deepEqual(portable.env,{LOG_LEVEL:'info'});
+  assert.equal(portableMcpConnector({...input,args:['--token','private']}).args,undefined);
+  const old={mcp:{connectors:[{...input,args:['--token','local-token'],env:{API_KEY:'target'}}]}};
+  const restored=restoreMcpStore(JSON.stringify(old),[portable,{...portable,id:'new'}]);
+  assert.deepEqual(restored.data.mcp.connectors[0].args,['--token','local-token']);
+  assert.equal(restored.data.mcp.connectors[0].env.API_KEY,'target');
+  assert.equal(restored.data.mcp.connectors[1].enabled,false);
+  assert.deepEqual(restored.data.mcp.connectors[1].args,input.args);
 });

@@ -135,7 +135,7 @@ export async function apply(ctx) {
   const packageSources=new Map();
   async function preparePackages(target,local,previous,b,online=true){
     if(!target.extensions?.length)return target;
-    return prepareInstallPackages(target,local,previous,{online,fetcher:ctx.network?.fetch?.bind(ctx.network),localReader:async items=>{
+    return prepareInstallPackages(target,projectSelection(local,b.selection),previous,{online,fetcher:ctx.network?.fetch?.bind(ctx.network),localReader:async items=>{
       try{return await runRuntimeCollectPackages(ctx,{hostHome:b.hostHome,items});}catch{return [];}
     }});
   }
@@ -207,6 +207,8 @@ export async function apply(ctx) {
     const baseState = await syncState.load(b.repo);
     const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, decisions, selection:b.selection});
 
+    if(mergeResult.remoteWriteNeeded&&mergeResult.remoteWritableDomains.includes('extensions'))await preparePackages(mergeResult.remoteTarget,localSnapshot,remoteSnapshot,b);
+    const plannedEnvelope=mergeResult.remoteWriteNeeded?await seal(mergeResult.remoteTarget,b.password,{shardSessions:true,previousEnvelope:remoteRead?.envelope}):null;
     let restoreReport = null;
     if (mergeResult.localWriteNeeded) {
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
@@ -235,14 +237,13 @@ export async function apply(ctx) {
     }
 
     const txId = restoreReport?.txId || randomUUID();
-    if(mergeResult.remoteWriteNeeded&&domains.includes('extensions'))await preparePackages(mergeResult.remoteTarget,localSnapshot,remoteSnapshot,b);
     const expectedRemoteFp = snapshotFingerprint(mergeResult.remoteTarget);
     let nextSha = currentSha;
     let nextEnvelope = remoteRead?.envelope || '';
     let remoteVerified = !mergeResult.remoteWriteNeeded;
 
     if (mergeResult.remoteWriteNeeded) {
-      nextEnvelope = await seal(mergeResult.remoteTarget, b.password, {shardSessions:true,previousEnvelope:remoteRead?.envelope});
+      nextEnvelope = plannedEnvelope;
       await journal.write({
         txId,
         type: 'sync',
@@ -755,7 +756,7 @@ export async function apply(ctx) {
       if(s.extensions?.length){
         const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions'],hostHome:b.hostHome});
         packages=packagePlan(local,s);
-        packageSources.clear();packageSourceId=randomUUID();packageSources.set(packageSourceId,{snapshot:s,expires:Date.now()+30*60*1000});
+        packageSources.clear();packageSourceId=randomUUID();packageSources.set(packageSourceId,{snapshot:{extensions:s.extensions},expires:Date.now()+30*60*1000});
       }
       return {snapshot:summary(s),inventory:localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities},packages,packageSourceId};
     }
@@ -856,7 +857,7 @@ export async function apply(ctx) {
       const prevBase = await syncState.load(b.repo);
       const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, appliedDomains,b.selection).snapshot : toWrite;
       await syncState.save(b.repo, written.sha, nextBase);
-      return {...written, blockedDomains, appliedDomains};
+      return {...written, blockedDomains, appliedDomains,packages:appliedDomains.includes('extensions')?packagePlan(s,toWrite):[]};
     }
 
     route('push.preview', async (b) => {
