@@ -722,7 +722,7 @@ bind('auto-restore',async()=>{
   if (r.mode === 'local') {
     lines.push('已保留本地数据，未对宿主目录执行写回。');
   } else if (rep.noChanges) {
-    lines.push('本地与合并结果完全一致，未执行文件写入。');
+    lines.push((rep.blockedDomains?.length||r.merge?.blockedDomains?.length)?'没有可执行的恢复变更，以下项目尚未恢复。':'所选数据无可执行差异，未执行写入。');
   } else {
     if(rep.effectMode==='LIVE'&&rep.sdkApplied?.length){
       lines.push('原生配置已恢复并回读校验：' + rep.sdkApplied.length + ' 个助手，无需重启。');
@@ -735,10 +735,11 @@ bind('auto-restore',async()=>{
     }
     for (const warning of rep.warnings || []) lines.push('注意：' + warning);
   }
-  for (const blocked of [...(rep.blockedDomains || []),...(r.merge?.blockedDomains || [])]) lines.push('跳过：' + blocked.domain + '（' + blocked.reason + '）');
+  const blockedRestore=[...(rep.blockedDomains || []),...(r.merge?.blockedDomains || []),...(rep.skipped||[])];
+  for (const blocked of blockedRestore) lines.push('未恢复：' + blocked.domain + (blocked.entityId?' / '+blocked.entityId:blocked.id?' / '+blocked.id:'') + '（' + blocked.reason + '）');
   $('restore-result').textContent=lines.join('\n');
   await refreshBackupsList().catch(() => {});
-  toast(r.mode === 'local' ? '已按「以本地为准」保留本地数据' : rep.noChanges ? '无差异，无需写入宿主' : '恢复完成' + (rep.restartRecommended ? '，建议重启宿主' : ''), 'success');
+  toast(r.mode === 'local' ? '已按「以本地为准」保留本地数据' : blockedRestore.length ? (rep.noChanges?'所选项目未能恢复，请查看结果':'部分数据已恢复，仍有未恢复项目') : rep.noChanges ? '无差异，无需写入宿主' : rep.restartRecommended ? '文件已恢复，重启宿主后确认生效' : '恢复完成', blockedRestore.length?'warning':'success');
 });
 
 bind('sync', async () => {

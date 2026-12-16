@@ -347,7 +347,7 @@ export async function apply(ctx) {
     return local;
   }
   function fileRestorePlan(b,local,backup,compatibility,domains,decisions={}) {
-    return planFileRestore(local,backup,{mode:b.mode||'remote',strategy:b.mergePriority||'local',decisions,selection:b.selection,domains,allowDeletes:!compatibility.compatible&&compatibility.runtimeAvailable===true,nativeConfig:compatibility.domainCapabilities?.agents?.nativeConfigLive===true,nativeProfile:compatibility.domainCapabilities?.agents?.nativeProfileLive===true});
+    return planFileRestore(local,backup,{mode:b.mode||'remote',strategy:b.mergePriority||'local',decisions,selection:b.selection,domains,allowDeletes:compatibility.runtimeAvailable===true,nativeConfig:compatibility.domainCapabilities?.agents?.nativeConfigLive===true,nativeProfile:compatibility.domainCapabilities?.agents?.nativeProfileLive===true});
   }
   function mixedAgentRestoreAvailable(compatibility,domains){return compatibility.runtimeAvailable===true&&domains.every(d=>['providers','agents','skills'].includes(d));}
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
@@ -463,10 +463,22 @@ export async function apply(ctx) {
     // 不可写或未备份的数据域不得阻断其他可恢复数据域，也不得被误写。
     const {writable, blocked} = restoreScope(compatibility, domains, cloudSnapshot);
     if (!writable.length) throw new SyncError('没有可恢复的数据域：' + compatibility.reason);
-    const target = selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection);
+    // The managed restore merges only selected backup models into the
+    // receiving catalog. Do not feed excluded local model projections back
+    // into authoritative field replacement.
+    const target = b.source&&compatibility.runtimeAvailable
+      ? structuredClone(projectSelection(cloudSnapshot,b.selection))
+      : selectedWriteTarget(cloudSnapshot,localSnapshot,b.selection);
     const filePlan=b.source?fileRestorePlan({...b,mode},localSnapshot,cloudSnapshot,compatibility,writable):null;
     if(filePlan)for(const d of ['agents','skills'])target[d]=filePlan.target[d];
     blocked.push(...(filePlan?.nativeBlocked||[]));
+    if(filePlan){
+      for(const d of ['agents','skills']){
+        if(!filePlan.changedDomains.includes(d)&&writable.includes(d))writable.splice(writable.indexOf(d),1);
+      }
+      if(writable.includes('providers')&&!target.providers.length)writable.splice(writable.indexOf('providers'),1);
+      if(!writable.length)return {mode,report:{hostHome:compatibility.hostHome,backupId:null,applied:{providers:0,models:0,agents:0,roles:0,settings:0,skills:0,extensions:0,sessions:0},filesWritten:[],filesDeleted:[],sdkApplied:[],warnings:[],restartRecommended:false,noChanges:true,blockedDomains:blocked},snapshot:summary(localSnapshot)};
+    }
     if(filePlan?.nativeAgentChanges.length && (writable.some(d=>d!=='agents')||filePlan.target.agents.length||filePlan.deletes.length)&&!mixedAgentRestoreAvailable(compatibility,writable))throw new SyncError('原生助手配置与文件恢复需分开确认，请仅选择助手配置恢复');
     const report = await applySnapshotToHost(ctx, target, {
       hostHome: b.hostHome,

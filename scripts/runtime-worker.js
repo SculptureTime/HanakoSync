@@ -686,7 +686,7 @@ async function handleApply(req) {
       includeKeys: req.includeKeys !== false,
       replace: req.replace === true,
       preserveLocalModels: req.reason === 'restore-remote' || req.reason === 'restore-merge',
-      restoreFields: req.restoreDefaults === true && snapshot.version === 2 && snapshot.domainStatus?.providers === 'complete' && req.reason === 'restore-merge',
+      restoreFields: req.restoreDefaults === true && snapshot.version === 2 && snapshot.domainStatus?.providers === 'complete' && ['restore-remote','restore-merge'].includes(req.reason),
     });
     const localPlugins = await readProviderPlugins(hostHome);
     for (const p of snapshot.providers) {
@@ -726,7 +726,7 @@ async function handleApply(req) {
         const next = restoreNativeModelFields(prior,spec||{},authoritative);
         return Object.keys(next).length ? {...next,id:mid} : mid;
       });
-      const exactProvider=req.restoreDefaults===true && snapshot.domainStatus?.providers==='complete' && p.extra?.localProviderPlugin===true && req.reason==='restore-merge';
+      const exactProvider=req.restoreDefaults===true && snapshot.domainStatus?.providers==='complete' && p.extra?.localProviderPlugin===true && ['restore-remote','restore-merge'].includes(req.reason);
       const definition = {...previous,id:p.id,displayName:p.extra?.displayName || (exactProvider?p.id:previous.displayName) || p.id,
         authType:previous.authType || 'api-key',defaultBaseUrl:exactProvider?(p.baseUrl||''):(p.baseUrl || previous.defaultBaseUrl || ''),
         defaultApi:exactProvider?(p.api||'openai-completions'):(p.api || previous.defaultApi || 'openai-completions'),models};

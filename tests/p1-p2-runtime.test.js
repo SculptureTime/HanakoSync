@@ -534,3 +534,58 @@ test('mixed SDK and managed file restore share one encrypted backup and rollback
     assert.equal(await readFile(prompt,'utf8'),'old prompt');
   }finally{await rm(work,{recursive:true,force:true});}
 });
+
+test('actual backup export to independent receiving device via offline and GitHub restore RPC',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-backup-roundtrip-'));
+  try{
+    const sourceHome=join(root,'source'),sourceData=join(root,'source-app');
+    await mkdir(join(sourceHome,'agents','a','avatars'),{recursive:true});await mkdir(join(sourceHome,'skills','demo'),{recursive:true});await mkdir(sourceData,{recursive:true});
+    const catalog={catalogVersion:2,providers:{deepseek:{base_url:'https://api.deepseek.com',api:'openai-completions',api_key:'sk-fixture-ordinary',headers:{'X-Client':'source'},models:[{id:'chat',maxTokens:8192}]}}};
+    await writeFile(join(sourceHome,'provider-catalog.json'),JSON.stringify(catalog));
+    const yaml='agent:\n  name: Backup Agent\nmodels:\n  chat:\n    id: chat\n    provider: deepseek\n';
+    await writeFile(join(sourceHome,'agents','a','config.yaml'),yaml);
+    await writeFile(join(sourceHome,'agents','a','AGENTS.md'),'backup instructions');
+    const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==','base64');
+    await writeFile(join(sourceHome,'agents','a','avatars','avatar.png'),png);
+    await writeFile(join(sourceHome,'skills','demo','SKILL.md'),'# backup skill');
+    const {apply}=await import('../index.js');
+    const mount=async(ctx)=>{const routes={};ctx.routes={register:async fn=>fn({get:(p,h)=>{routes[p]=h;},post:(p,h)=>{routes[p]=h;}})};ctx.models={listAvailable:async()=>({models:[]})};await apply(ctx);return (method,params)=>routes['/rpc']({req:{json:async()=>({method,params})},json:x=>x});};
+    const sourceCtx=createRealWorkerCtx(sourceData);
+    sourceCtx.agents={list:async()=>({agents:[{id:'a'}]}),profile:async()=>({profile:{name:'Backup Agent'}}),config:async()=>({config:{models:{chat:{id:'chat',provider:'deepseek'}}}})};
+    const src=await mount(sourceCtx),password='roundtrip-test-password-123456',domains=['providers','agents','skills'];
+    const exp=await src('export',{password,domains,includeKeys:['deepseek'],hostHome:sourceHome});
+    assert.equal(exp.ok,true,JSON.stringify(exp));assert.equal(exp.snapshot.domains.agents,1);assert.equal(exp.snapshot.domains.skills,1);assert.equal(exp.snapshot.domains.providers,1);
+    for(const source of ['offline','cloud']){
+      const hostHome=join(root,'target-'+source),dataDir=join(root,'app-'+source);
+      await mkdir(hostHome,{recursive:true});await mkdir(dataDir,{recursive:true});
+      const old={catalogVersion:2,providers:{deepseek:{api:'openai-completions',base_url:'https://old.example',api_key:'old-local-key',models:[{id:'chat',maxTokens:1000,temperature:0.9,hostOnly:true},{id:'local-only',maxTokens:100}]},local:{models:['keep'],base_url:'https://local.example',api:'openai-completions'}}};
+      await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify(old));
+      let fetches=0;const ctx=createRealWorkerCtx(dataDir);
+      ctx.agents={list:async()=>({agents:[]}),profile:async()=>({profile:{}}),config:async()=>({config:{}})};
+      ctx.network={fetch:async(url,opt)=>{fetches++;assert.notEqual(opt.method,'PUT');return url.includes('/contents/')?Response.json({sha:'sha-backup',type:'file',encoding:'base64',content:Buffer.from(exp.envelope).toString('base64'),size:exp.envelope.length}):Response.json({private:true,default_branch:'main'});}};
+      const rpc=await mount(ctx);
+      const loaded=source==='offline'?await rpc('restore.inventory',{password,envelope:exp.envelope,hostHome}):await rpc('restore.cloud',{password,repo:'owner/sync-repo',token:'test-token-123456789',hostHome});
+      assert.equal(loaded.ok,true,JSON.stringify(loaded));
+      const preview=await rpc('restore.preview',{source,password,envelope:source==='offline'?exp.envelope:loaded.envelope,mode:'remote',domains,hostHome});
+      assert.equal(preview.ok,true,JSON.stringify(preview));assert.equal(preview.hostCompatible,true,JSON.stringify(preview));
+      const result=await rpc('restore.commit',{planId:preview.planId,decisions:{}});
+      assert.equal(result.ok,true,JSON.stringify(result));assert.equal(result.report.restartRecommended,true);
+      const restored=JSON.parse(await readFile(join(hostHome,'provider-catalog.json'),'utf8'));
+      assert.equal(restored.providers.deepseek.api_key,'sk-fixture-ordinary');assert.deepEqual(restored.providers.deepseek.headers,{'X-Client':'source'});
+      const chat=restored.providers.deepseek.models.find(m=>m.id==='chat');assert.equal(chat.maxTokens,8192);assert.equal(chat.temperature,undefined);assert.equal(chat.hostOnly,true);
+      assert(restored.providers.deepseek.models.some(m=>m.id==='local-only'));assert(restored.providers.local);
+      assert.equal(await readFile(join(hostHome,'agents','a','config.yaml'),'utf8'),yaml);assert.equal(await readFile(join(hostHome,'agents','a','AGENTS.md'),'utf8'),'backup instructions');
+      assert.deepEqual(await readFile(join(hostHome,'agents','a','avatars','avatar.png')),png);assert.equal(await readFile(join(hostHome,'skills','demo','SKILL.md'),'utf8'),'# backup skill');
+      if(source==='offline')assert.equal(fetches,0);
+      const before=await createEncryptedBackupStore(dataDir).load(result.report.backupId);assert(before.absentPaths.includes('agents/a/config.yaml'));
+      await restoreFromEncryptedBackup({ctx,dataDir,hostHome,backupId:result.report.backupId});
+      assert.deepEqual(JSON.parse(await readFile(join(hostHome,'provider-catalog.json'),'utf8')),old);
+      await assert.rejects(readFile(join(hostHome,'agents','a','config.yaml')),/ENOENT/);
+    }
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+test('backup with missing agent config reports the unrestorable item rather than successful empty restore',()=>{
+  const local={version:2,domainStatus:{agents:'complete'},agents:[]},backup={...local,agents:[{id:'missing',profile:{name:'Missing'},files:{'AGENTS.md':'prompt'}}]};
+  const plan=planFileRestore(local,backup,{domains:['agents']});
+  assert.equal(plan.target.agents.length,0);assert.equal(plan.nativeBlocked[0].entityId,'missing');assert.match(plan.nativeBlocked[0].reason,/config.yaml/);
+});
