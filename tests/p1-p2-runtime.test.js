@@ -715,7 +715,7 @@ test('registered role files and images restore with rollback; unregistered role 
     const ctx=createRealWorkerCtx(dataDir);
     const col=await runRuntimeCollect(ctx,{hostHome,domains:['roles']});
     assert.equal(col.roles[0].files['prompt.md'],'old');
-    const snapshot={roles:[{id:'role-a',files:{'prompt.md':'restored'},images:{'avatar.png':'iVBORw0KGgo='}},{id:'not-installed',files:{'prompt.md':'not written'}}],extensions:[{id:'missing-app',kind:'app',version:'1'}]};
+    const snapshot={roles:[{id:'role-a',installation:col.roles[0].installation,files:{'prompt.md':'restored'},images:{'avatar.png':'iVBORw0KGgo='}},{id:'not-installed',files:{'prompt.md':'not written'}}],extensions:[{id:'missing-app',kind:'app',version:'1'}]};
     const res=await runRuntimeApply(ctx,{hostHome,domains:['roles','extensions'],snapshot,reason:'restore-remote',expectedHashes:col.fileHashes});
     assert.equal(res.restartRequired,true);
     assert.equal(await readFile(path,'utf8'),'restored');
@@ -744,5 +744,41 @@ test('extension recovery only disables matching local installation, preserves ap
     assert(res.skipped.some(x=>x.id==='app-b'));assert.equal(res.restartRequired,true);
     await runRuntimeRollback(ctx,{hostHome,backupId:res.backupId});
     assert.deepEqual(JSON.parse(await readFile(path,'utf8')),old);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
+
+
+test('installed v2 extension portable settings restore global and agent KV, preserve target secrets and unknown state, rollback',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hana-ext-config-'));
+  try{
+    const hostHome=join(root,'host'),dataDir=join(root,'sync'),app=join(hostHome,'apps','demo'),storage=join(hostHome,'app-data','demo','storage');
+    await mkdir(join(hostHome,'extensions'),{recursive:true});await mkdir(app,{recursive:true});await mkdir(storage,{recursive:true});await mkdir(dataDir);
+    await mkdir(join(hostHome,'agents','a'),{recursive:true});
+    await writeFile(join(hostHome,'agents','a','config.yaml'),'visibility: public\n');
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    await writeFile(join(hostHome,'extensions','installs.json'),JSON.stringify({records:[{id:'demo',kind:'app',version:'1',ref:'app:demo',approval:{local:true}}]}));
+    await writeFile(join(app,'manifest.json'),JSON.stringify({manifestVersion:2,id:'demo',version:'1',contributes:{settings:[{fields:[{key:'refreshInterval',type:'number'},{key:'apiKey',type:'string',sensitive:true}]}]}}));
+    const global=join(storage,'global.json'),agent=join(storage,'agent-a.json');
+    const before={settings:{theme:'old',token:'device-secret',localPath:'/local/path'},refreshInterval:60,runtimeState:{active:true}};
+    await writeFile(global,JSON.stringify(before));await writeFile(agent,JSON.stringify({preferences:{locale:'en'}}));
+    const ctx=createRealWorkerCtx(dataDir),col=await runRuntimeCollect(ctx,{hostHome,domains:['extensions']});
+    const record=col.extensions[0];assert.equal(record.userConfig.status,'partial');
+    assert(!JSON.stringify(record).includes('device-secret'));assert(!JSON.stringify(record).includes('/local/path'));assert(!JSON.stringify(record).includes('runtimeState'));
+    assert.equal(record.userConfig.stores.length,2);
+    const backup={...record,userConfig:{version:1,status:'complete',stores:[{scope:'global',values:{settings:{theme:'new',token:'foreign'},refreshInterval:30}},{scope:'agent',agentId:'a',values:{preferences:{locale:'zh'}}}]}};
+    // Malicious input containing a secret is skipped, without overriding target secret.
+    const tamper=await runRuntimeApply(ctx,{hostHome,domains:['extensions'],snapshot:{extensions:[backup]},reason:'restore-remote',expectedHashes:col.fileHashes});
+    assert.equal(JSON.parse(await readFile(global,'utf8')).settings.token,'device-secret');
+    assert.equal(JSON.parse(await readFile(global,'utf8')).refreshInterval,30);
+    assert.equal(JSON.parse(await readFile(agent,'utf8')).preferences.locale,'zh');
+    assert.equal(tamper.restoredExtensionIds.length,1);
+    await runRuntimeRollback(ctx,{hostHome,backupId:tamper.backupId});
+    assert.deepEqual(JSON.parse(await readFile(global,'utf8')),before);
+    const safe={...backup,userConfig:{version:1,status:'complete',stores:[{scope:'global',values:{settings:{theme:'new'},refreshInterval:25}}]}};
+    const applied=await runRuntimeApply(ctx,{hostHome,domains:['extensions'],snapshot:{extensions:[safe]},reason:'restore-remote'});
+    assert.deepEqual(JSON.parse(await readFile(global,'utf8')),{...before,settings:{...before.settings,theme:'new'},refreshInterval:25});
+    await runRuntimeRollback(ctx,{hostHome,backupId:applied.backupId});
+    const mismatch=await runRuntimeApply(ctx,{hostHome,domains:['extensions'],snapshot:{extensions:[{...safe,version:'2'}]},reason:'restore-remote'});
+    assert.equal(mismatch.writtenFiles.length,0);assert(mismatch.skipped.some(x=>x.id==='demo'));
   }finally{await rm(root,{recursive:true,force:true});}
 });
