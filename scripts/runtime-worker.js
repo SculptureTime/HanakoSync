@@ -24,6 +24,8 @@ const SUPPORTED_CATALOG_VERSIONS = new Set([1, 2]);
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_BYTES = 1024 * 1024;
 const MCP_REL='plugin-data/mcp/config.json';
+const EXT_REGISTRY_RELS=['extensions/installs.json','extensions/studio-installs.json','extensions/studio-local-installs.json'];
+const isExtRegistry=rel=>EXT_REGISTRY_RELS.includes(rel);
 const roleFileAllowed=rel=>typeof rel==='string'&&rel.split('/').length<=5&&rel.split('/').every(x=>/^[^\\/:\x00-\x1f]+$/.test(x)&&x!=='.'&&x!=='..'&&!x.startsWith('.')&&!['__proto__','constructor','prototype','node_modules'].includes(x.toLowerCase())&&!FORBIDDEN_SECRET_FILE_RE.test(x)&&!/^(?:auth|oauth|credentials?|secrets?|tokens?)\./i.test(x))&&/\.(?:json|yaml|yml|md|txt|png|jpg|jpeg|webp)$/i.test(rel);
 const roleIdAllowed=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(id)&&!id.includes('..')&&!['__proto__','constructor','prototype'].includes(id.toLowerCase());
 const AGENT_TEXT_FILES = ['config.yaml', 'identity.md', 'AGENTS.md', 'AGENTS.public.md', 'description.md'];
@@ -681,6 +683,27 @@ function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKey
 }
 
 // 统一使用现有 createEncryptedBackupStore（加密落盘，绝不留明文备份）与 createSyncJournal（统一 sync-journal.json）
+// Permit a narrow extension disable transaction only. Never construct a
+// registration, copy another device's approval, location or integrity, or
+// activate a restored executable. Rollback may restore the original local flag.
+function assertExtensionFlagOnly(before,after,{rollback=false}={}){
+  const old=JSON.parse(before),next=JSON.parse(after);
+  const a=old.records,b=next.records;
+  if(!a||!b||Array.isArray(a)!==Array.isArray(b)||typeof a!=='object'||typeof b!=='object')throw Error('扩展登记结构不合法');
+  const copy=structuredClone(old);
+  const keys=Object.keys(a);
+  if(keys.length!==Object.keys(b).length)throw Error('禁止新增或删除扩展安装登记');
+  for(const key of keys){
+    if(!Object.hasOwn(b,key)||!a[key]||!b[key]||typeof a[key]!=='object'||typeof b[key]!=='object')throw Error('扩展登记记录不合法');
+    for(const flag of ['hostEnabled','enabled']){
+      if(a[key][flag]===b[key][flag])continue;
+      if(typeof a[key][flag]!=='boolean'||typeof b[key][flag]!=='boolean'||(!rollback&&b[key][flag]!==false))throw Error('禁止修改扩展授权或自动启用');
+      copy.records[key][flag]=b[key][flag];
+    }
+  }
+  if(JSON.stringify(copy)!==JSON.stringify(next))throw Error('扩展登记只允许恢复已有记录的禁用状态');
+}
+
 async function handleApply(req) {
   const hostHome = await validateHostHomeArg(req.hostHome);
   if (typeof req.dataDir !== 'string' || !req.dataDir.trim()) {
@@ -713,13 +736,13 @@ async function handleApply(req) {
     }
     if (!loaded.meta?.hostHome || resolve(loaded.meta.hostHome) !== hostHome) throw new Error('历史备份不属于当前宿主目录');
     if (req.recovery && !loaded.expectedAfter) throw new Error('旧版备份缺少事务写后校验信息，不能安全自动回滚；请先检查当前文件');
-    const allowed = rel => rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md',MCP_REL].includes(rel) || (/^roles\/[^/]+\/.+/.test(rel)&&roleIdAllowed(rel.split('/')[1])&&roleFileAllowed(rel.split('/').slice(2).join('/'))) ||
+    const allowed = rel => isExtRegistry(rel) || rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md',MCP_REL].includes(rel) || (/^roles\/[^/]+\/.+/.test(rel)&&roleIdAllowed(rel.split('/')[1])&&roleFileAllowed(rel.split('/').slice(2).join('/'))) ||
       /^provider-plugins\/[A-Za-z0-9][A-Za-z0-9._-]*\/(?:manifest\.json|providers\/[A-Za-z0-9][A-Za-z0-9._-]*\.json)$/.test(rel) ||
       /^agents\/[^/]+\/(?:config\.yaml|identity\.md|AGENTS\.md|AGENTS\.public\.md|description\.md|avatars\/[^/]+\.(?:png|jpg|jpeg|webp|svg))$/i.test(rel) ||
       /^skills\/[^/]+\/.+/.test(rel);
     const paths = new Set([...Object.keys(loaded.files || {}), ...(loaded.absentPaths || [])]);
     for (const rel of paths) {
-      if (!allowed(rel) || isForbiddenHostRel(rel) || FORBIDDEN_SECRET_FILE_RE.test(basename(rel))) throw new Error('历史备份包含不支持的路径：' + rel);
+      if (!allowed(rel) || (isForbiddenHostRel(rel)&&!isExtRegistry(rel)) || FORBIDDEN_SECRET_FILE_RE.test(basename(rel))) throw new Error('历史备份包含不支持的路径：' + rel);
       const full = await assertNoSymlinkOrEscape(hostHome, rel);
       const exists = await pathExists(full);
       const live = exists ? await readFile(full) : null;
@@ -732,7 +755,8 @@ async function handleApply(req) {
       const before = buf === null ? null : sha256(buf);
       const actual = live === null ? null : sha256(live);
       if (actual === before) continue;
-      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rel.startsWith('roles/'))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
+      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rel.startsWith('roles/')||isExtRegistry(rel))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
+      if(isExtRegistry(rel)){if(!buf||!live)throw Error('禁止新增或删除扩展安装登记');assertExtensionFlagOnly(live.toString('utf8'),buf.toString('utf8'),{rollback:true});}
       operations.push({relPath: rel, buf, binary, remove: !hasOriginal, observedHash: actual, effectMode: 'RESTART_REQUIRED'});
     }
     restartRequired = operations.length > 0;
@@ -979,8 +1003,39 @@ async function handleApply(req) {
   }
   if (req.action !== 'rollback' && domains.includes('extensions')) {
     const local=await collectExtensionInventory(hostHome);
+    const restoredIds=new Set();
+    if(['restore-remote','restore-merge'].includes(req.reason)){
+      // A matching existing registration can be disabled without importing
+      // grants or installing executable content. New installs/updates and
+      // enabling disabled packages must still go through the host UI.
+      const remote=new Map((snapshot.extensions||[]).map(x=>[x.id,x]));
+      const scopes=['device','studio-shared','studio-local'];
+      for(let n=0;n<EXT_REGISTRY_RELS.length;n++){
+        if(n>0&&await pathExists(join(hostHome,'studios')))continue;
+        const relPath=EXT_REGISTRY_RELS[n],full=await assertNoSymlinkOrEscape(hostHome,relPath);
+        if(!await pathExists(full))continue;
+        const old=await readFile(full);if(old.length>4*MAX_TEXT_BYTES)continue;
+        let registry;try{registry=JSON.parse(old.toString('utf8'));}catch{continue;}
+        if(!registry.records||typeof registry.records!=='object')continue;
+        let changed=false;
+        for(const rec of Object.values(registry.records)){
+          const want=remote.get(rec?.id),current=local.items.find(x=>x.id===rec?.id&&x.installScope===scopes[n]);
+          if(!want||!current||want.id==='hanako-sync'||want.hostEnabled!==false||want.kind!==current.kind||want.version!==current.version||want.installScope!==current.installScope||want.ref!==current.ref||JSON.stringify(want.source??null)!==JSON.stringify(current.source??null))continue;
+          const flags=['hostEnabled','enabled'].filter(k=>typeof rec[k]==='boolean');
+          if(!flags.length||!flags.some(k=>rec[k]===true))continue;
+          for(const k of flags)rec[k]=false;
+          changed=true;restoredIds.add(rec.id);
+        }
+        if(changed){
+          const buf=Buffer.from(JSON.stringify(registry,null,2)+'\n');
+          assertExtensionFlagOnly(old.toString('utf8'),buf.toString('utf8'));
+          operations.push({relPath,buf,binary:false,observedHash:sha256(old),effectMode:'RESTART_REQUIRED'});
+        }
+      }
+      if(restoredIds.size){appliedDomains.push('extensions');restartRequired=true;}
+    }
     for(const item of extensionInstallPlan(local.items,snapshot.extensions||[])){
-      if(item.action==='local-only')continue;
+      if(item.action==='local-only'||(item.action==='enabled'&&restoredIds.has(item.id)))continue;
       skipped.push({domain:'extensions',id:item.id,action:item.action,source:item.source,reason:'扩展 '+item.id+' 需要通过宿主安装、更新或确认启用状态；本机批准记录未写入'});
     }
     if(!['restore-remote','restore-merge'].includes(req.reason))skipped.push({domain:'extensions',reason:'UNSUPPORTED：自动扩展安装未启用'});
@@ -1034,7 +1089,9 @@ async function handleApply(req) {
 
   for (const op of operations) {
     if (isForbiddenHostRel(op.relPath)) {
-      throw new Error('拒绝写入受保护宿主路径：' + op.relPath);
+      if(!isExtRegistry(op.relPath)||op.remove)throw new Error('拒绝写入受保护宿主路径：' + op.relPath);
+      const current=await assertNoSymlinkOrEscape(hostHome,op.relPath);
+      assertExtensionFlagOnly(await readFile(current,'utf8'),op.buf.toString('utf8'),{rollback:req.action==='rollback'});
     }
     // Also enforce this during the read-only mixed rollback preflight, before
     // native SDK changes can be undone. Recheck again at transaction preparation.

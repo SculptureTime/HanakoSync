@@ -736,7 +736,10 @@ bind('auto-restore',async()=>{
     for (const warning of rep.warnings || []) lines.push('注意：' + warning);
   }
   const blockedRestore=[...(rep.blockedDomains || []),...(r.merge?.blockedDomains || []),...(rep.skipped||[])];
-  for (const blocked of blockedRestore) lines.push('未恢复：' + blocked.domain + (blocked.entityId?' / '+blocked.entityId:blocked.id?' / '+blocked.id:'') + '（' + blocked.reason + '）');
+  for (const blocked of blockedRestore) {
+    lines.push('未恢复：' + blocked.domain + (blocked.entityId?' / '+blocked.entityId:blocked.id?' / '+blocked.id:'') + '（' + blocked.reason + '）');
+    if(blocked.domain==='extensions'&&blocked.source)lines.push('安装来源：'+(typeof blocked.source==='string'?blocked.source:JSON.stringify(blocked.source)));
+  }
   $('restore-result').textContent=lines.join('\n');
   await refreshBackupsList().catch(() => {});
   toast(r.mode === 'local' ? '已按「以本地为准」保留本地数据' : blockedRestore.length ? (rep.noChanges?'所选项目未能恢复，请查看结果':'部分数据已恢复，仍有未恢复项目') : rep.noChanges ? '无差异，无需写入宿主' : rep.restartRecommended ? '文件已恢复，重启宿主后确认生效' : '恢复完成', blockedRestore.length?'warning':'success');

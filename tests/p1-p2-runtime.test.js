@@ -725,3 +725,24 @@ test('registered role files and images restore with rollback; unregistered role 
     assert.equal(await readFile(path,'utf8'),'old');
   }finally{await rm(root,{recursive:true,force:true});}
 });
+
+
+test('extension recovery only disables matching local installation, preserves approval, and rolls back',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-extension-disable-'));
+  try{
+    const hostHome=join(root,'host'),dataDir=join(root,'app-data');
+    await mkdir(join(hostHome,'extensions'),{recursive:true});await mkdir(dataDir,{recursive:true});
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    const path=join(hostHome,'extensions','installs.json');
+    const old={schemaVersion:1,records:[{id:'app-a',kind:'app',version:'1',ref:'app:app-a',hostEnabled:true,approval:{local:true},location:'target-only'},{id:'app-b',kind:'app',version:'1',ref:'app:app-b',hostEnabled:false,approval:{local:false}}]};
+    await writeFile(path,JSON.stringify(old));
+    const ctx=createRealWorkerCtx(dataDir);
+    const snapshot={extensions:[{id:'app-a',kind:'app',version:'1',ref:'app:app-a',hostEnabled:false,installScope:'device',approval:{foreign:true},location:'foreign'},{id:'app-b',kind:'app',version:'1',ref:'app:app-b',hostEnabled:true,installScope:'device'}]};
+    const res=await runRuntimeApply(ctx,{hostHome,domains:['extensions'],snapshot,reason:'restore-remote'});
+    const next=JSON.parse(await readFile(path,'utf8'));
+    assert.deepEqual(next,{...old,records:[{...old.records[0],hostEnabled:false},old.records[1]]});
+    assert(res.skipped.some(x=>x.id==='app-b'));assert.equal(res.restartRequired,true);
+    await runRuntimeRollback(ctx,{hostHome,backupId:res.backupId});
+    assert.deepEqual(JSON.parse(await readFile(path,'utf8')),old);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
