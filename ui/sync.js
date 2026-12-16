@@ -218,7 +218,7 @@ function renderPackageRecovery(r){
 function packageVolumeNote(volume){
   if(!volume||(!volume.packages&&!volume.links&&!volume.missing))return '';
   const mb=n=>(n/1024/1024).toFixed(2)+' MiB';
-  return '；安装包实际体积 '+mb(volume.size)+'，本次候选密文体积 '+mb(volume.newBytes)+'（远端已有分片会去重），链接 '+volume.links+' 项，缺失 '+volume.missing+' 项'+(volume.large?'。备份体积较大，确认后仍可继续。':'');
+  return '；安装包实际体积 '+mb(volume.size)+'，预计新增密文最多 '+mb(volume.newBytes)+'（上传时核对远端已有分片并去重），链接 '+volume.links+' 项，缺失 '+volume.missing+' 项'+(volume.large?'。备份体积较大，确认后仍可继续，请确保磁盘及 GitHub 仓库空间充足。':'');
 }
 async function importOfflineFile(file,password){
   const reader=file.stream().getReader(),decoder=new TextDecoder();
@@ -245,7 +245,7 @@ async function importOfflineFile(file,password){
     if(pending)await consume(pending);
     if(!importId)throw Error('离线文件不完整');
     await req('packages.offline.finish',{importId});return envelope;
-  }finally{reader.releaseLock();}
+  }catch(e){if(importId)await req('packages.offline.abort',{importId}).catch(()=>{});await reader.cancel().catch(()=>{});throw e;}finally{reader.releaseLock();}
 }
 function renderSourceInventory(r) {
   const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置 / MCP',skills:'Skills 脚本',extensions:'扩展及安装包（含角色、Skills、连接器）',sessions:'聊天记录'};

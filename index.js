@@ -814,7 +814,12 @@ export async function apply(ctx) {
       const key=await packageKey(source.password,meta.salt);
       try{
         if(source.remote)await source.remote.check();
-        const get=source.remote?id=>source.remote.readPackageObject(id):id=>packageStore.get(id);
+        const get=source.remote?async id=>{
+          try{return await packageStore.get(id);}catch(e){if(e.code!=='ENOENT')throw e;}
+          const text=await source.remote.readPackageObject(id);
+          const {raw}=decryptPackageObject(key,id,text);raw.fill(0);
+          await packageStore.put(id,text);return text;
+        }:id=>packageStore.get(id);
         return await exportPackageFile(ctx.dataDir,record,key,get);
       }finally{key.fill(0);}
     });
@@ -837,6 +842,10 @@ export async function apply(ctx) {
       for(const key of session.keys.values())try{const {raw}=decryptPackageObject(key,b.id,b.text);raw.fill(0);valid=true;break;}catch{}
       if(!valid)throw new SyncError('离线安装包分片认证失败');
       await packageStore.put(b.id,b.text);session.expires=Date.now()+30*60*1000;return {stored:true};
+    });
+    route('packages.offline.abort',async b=>{
+      const x=offlineImports.get(b.importId);if(x){for(const key of x.keys.values())key.fill(0);offlineImports.delete(b.importId);}
+      return {closed:true};
     });
     route('packages.offline.finish',async b=>{
       pruneOfflineImports();const session=offlineImports.get(b.importId);
