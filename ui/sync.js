@@ -179,7 +179,7 @@ function renderSourceInventory(r) {
   for(const d of domainIds){
     const entries=r.inventory?.[d]||[],status=r.snapshot?.domainStatus?.[d];
     if(!entries.length)continue;
-    const disabled=(!isBackup && r.host?.domainCapabilities?.[d]?.write===false)||['failed','denied','unsupported','excluded'].includes(status);
+    const disabled=(!isBackup && r.host?.domainCapabilities?.[d]?.write===false && !r.host?.domainCapabilities?.[d]?.restoreWrite)||['failed','denied','unsupported','excluded'].includes(status);
     const card=document.createElement('details');card.className='domain-card';card.open=false;
     const head=document.createElement('summary');
     const group=check(labels[d]+' · '+entries.length+(disabled?'（仅备份/不可用）':''),disabled);
@@ -966,7 +966,7 @@ bind('diagnostics', async () => {
     '受管脚本运行时：' + rtState + '（' + (d.runtime?.reason || '未知') + '）',
     '宿主数据目录：' + (d.host?.hostHome || '未知'),
     '原生设置/角色接口：' + (d.nativeRestore?.catalogState || '未知') + '；相关系统能力 ' + (d.nativeRestore?.systemCapabilities?.length || 0) + ' 项（仅探测，未验证写入）',
-    '数据域恢复方式：供应商/模型 RESTART_REQUIRED · 助手 RESTART_REQUIRED · 全局设置 OFFLINE_REQUIRED · Skills LIVE · 扩展/角色/聊天 UNSUPPORTED',
+    '数据域恢复方式：供应商/模型 RESTART_REQUIRED · 助手 RESTART_REQUIRED · 全局设置 RESTART_REQUIRED（单向恢复） · Skills LIVE · 扩展/角色/聊天 UNSUPPORTED',
     '',
     JSON.stringify(d, null, 2),
   ];

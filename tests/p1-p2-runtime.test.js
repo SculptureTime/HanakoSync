@@ -114,7 +114,7 @@ test('P1: complete collection reads catalogVersion 2 providers with opt-in keys,
     assert.equal(col.agents[0].avatars['avatar.png'], pngBytes.toString('base64'));
     assert.equal(col.settings['preferences.json'].data.locale, 'zh-CN');
     assert.equal(col.settings['preferences.json'].data.workspace_ui_state, undefined);
-    assert.equal(col.domainMeta.settings.effectMode, 'OFFLINE_REQUIRED');
+    assert.equal(col.domainMeta.settings.effectMode, 'RESTART_REQUIRED');
     assert.equal(col.extensions.length, 1);
     assert.equal(col.extensions[0].id, 'demo');
     assert.equal(col.extensions[0].location, undefined);
@@ -615,5 +615,28 @@ test('protected agent config is excluded from collection and cannot be overwritt
     await writeFile(config,portable);
     await assert.rejects(applyConfig(protectedYaml),/本机凭据/);
     assert.equal(await readFile(config,'utf8'),portable);
+  } finally {await rm(root,{recursive:true,force:true});}
+});
+
+
+test('explicit settings restore writes verified user files, preserves target-only preferences and supports rollback',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-settings-restore-'));
+  try {
+    const hostHome=join(root,'host'),dataDir=join(root,'app-data');
+    await mkdir(join(hostHome,'user'),{recursive:true});await mkdir(dataDir,{recursive:true});
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    const prefs=join(hostHome,'user','preferences.json'),md=join(hostHome,'user','user.md');
+    const old={locale:'en',appearance:{color:'blue',localOnly:true},workspace_ui_state:{mountId:'local'},hostSecret:'local-fixture'};
+    await writeFile(prefs,JSON.stringify(old));await writeFile(md,'old profile');
+    const ctx=createRealWorkerCtx(dataDir);
+    const col=await runRuntimeCollect(ctx,{hostHome,domains:['settings']});
+    const snapshot={settings:{'preferences.json':{format:'json',data:{locale:'zh-CN',appearance:{color:'red'},workspace_ui_state:{mountId:'remote'}}},'user.md':{format:'text',content:'restored profile'}}};
+    const res=await runRuntimeApply(ctx,{hostHome,domains:['settings'],snapshot,reason:'restore-remote',expectedHashes:col.fileHashes});
+    assert.equal(res.state,'PENDING_RESTART');assert.equal(res.restartRequired,true);
+    assert.deepEqual(JSON.parse(await readFile(prefs,'utf8')),{...old,locale:'zh-CN',appearance:{color:'red',localOnly:true}});
+    assert.equal(await readFile(md,'utf8'),'restored profile');
+    await runRuntimeRollback(ctx,{hostHome,backupId:res.backupId});
+    assert.deepEqual(JSON.parse(await readFile(prefs,'utf8')),old);
+    assert.equal(await readFile(md,'utf8'),'old profile');
   } finally {await rm(root,{recursive:true,force:true});}
 });

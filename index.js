@@ -39,7 +39,7 @@ import {extensionInstallPlan} from './lib/extension-inventory.js';
 const DOMAIN_EFFECT_MODES = Object.freeze({
   providers: 'RESTART_REQUIRED',
   agents: 'RESTART_REQUIRED',
-  settings: 'OFFLINE_REQUIRED',
+  settings: 'RESTART_REQUIRED',
   skills: 'LIVE',
   extensions: 'UNSUPPORTED',
   roles: 'UNSUPPORTED',
@@ -163,9 +163,9 @@ export async function apply(ctx) {
     return plan;
   }
 
-  function domainsWritableOnHost(compatibility, domains) {
+  function domainsWritableOnHost(compatibility, domains, explicitRestore=false) {
     const caps = compatibility?.domainCapabilities || {};
-    const unsupported = domains.filter((d) => !caps[d]?.write);
+    const unsupported = domains.filter((d) => !caps[d]?.write && !(explicitRestore && caps[d]?.restoreWrite));
     return {
       ok: unsupported.length === 0,
       unsupported,
@@ -327,7 +327,7 @@ export async function apply(ctx) {
     for (const domain of domains) {
       const status = cloudSnapshot.domainStatus?.[domain] ?? (cloudSnapshot.version === 1 && domain !== 'providers' ? 'excluded' : 'complete');
       if (!['complete','partial'].includes(status)) blocked.push({domain, reason: '云端快照状态：' + status});
-      else if (!compatibility?.domainCapabilities?.[domain]?.write) blocked.push({domain, reason: '当前宿主不支持自动写回'});
+      else if (!compatibility?.domainCapabilities?.[domain]?.write && !compatibility?.domainCapabilities?.[domain]?.restoreWrite) blocked.push({domain, reason: '当前宿主不支持自动写回'});
       else writable.push(domain);
     }
     return {writable, blocked};
@@ -349,7 +349,7 @@ export async function apply(ctx) {
   function fileRestorePlan(b,local,backup,compatibility,domains,decisions={}) {
     return planFileRestore(local,backup,{mode:b.mode||'remote',strategy:b.mergePriority||'local',decisions,selection:b.selection,domains,allowDeletes:compatibility.runtimeAvailable===true,nativeConfig:compatibility.domainCapabilities?.agents?.nativeConfigLive===true,nativeProfile:compatibility.domainCapabilities?.agents?.nativeProfileLive===true});
   }
-  function mixedAgentRestoreAvailable(compatibility,domains){return compatibility.runtimeAvailable===true&&domains.every(d=>['providers','agents','skills'].includes(d));}
+  function mixedAgentRestoreAvailable(compatibility,domains){return compatibility.runtimeAvailable===true&&domains.every(d=>['providers','agents','skills','settings'].includes(d));}
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
@@ -418,7 +418,7 @@ export async function apply(ctx) {
           snapshot: summary(mergeResult.localTarget),
         };
       }
-      const writableCheck = domainsWritableOnHost(compatibility, mergeResult.localWritableDomains);
+      const writableCheck = domainsWritableOnHost(compatibility, mergeResult.localWritableDomains, true);
       if (!writableCheck.ok) {
         throw new SyncError(writableCheck.reason);
       }
@@ -1074,7 +1074,7 @@ export async function apply(ctx) {
         ? {ok: false, unsupported: domains, reason: '没有可恢复的数据域：' + compatibility.reason}
         : mode === 'local' || targetWriteDomains.length === 0
         ? {ok: true, unsupported: [], reason: compatibility.reason}
-        : domainsWritableOnHost(compatibility, targetWriteDomains);
+        : domainsWritableOnHost(compatibility, targetWriteDomains, true);
 
       const localFingerprint = restoreFingerprint(localSnapshot);
       const planId = storePlan({

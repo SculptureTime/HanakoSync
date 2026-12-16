@@ -506,14 +506,15 @@ async function handleCollect(req) {
   }
 
   if (domainSet.has('settings')) {
-    const prefPath = join(hostHome, 'user', 'preferences.json');
+    const prefPath = await assertNoSymlinkOrEscape(hostHome, 'user/preferences.json');
     if (await pathExists(prefPath)) {
       const buf = await readFile(prefPath);
       fileHashes['user/preferences.json'] = sha256(buf);
       const parsed = JSON.parse(buf.toString('utf8'));
       result.settings['preferences.json'] = {format: 'json', data: sanitizePortablePreferences(parsed)};
     }
-    const userMdPath = join(hostHome, 'user', 'user.md');
+    else absentPaths.push('user/preferences.json');
+    const userMdPath = await assertNoSymlinkOrEscape(hostHome, 'user/user.md');
     if (await pathExists(userMdPath)) {
       const buf = await readFile(userMdPath);
       if (buf.length <= MAX_TEXT_BYTES) {
@@ -521,8 +522,9 @@ async function handleCollect(req) {
         result.settings['user.md'] = {format: 'text', content: buf.toString('utf8')};
       }
     }
+    else absentPaths.push('user/user.md');
     domainStatus.settings = 'complete';
-    domainMeta.settings = {sourceMode: 'runtime-complete', effectMode: 'OFFLINE_REQUIRED', count: Object.keys(result.settings).length};
+    domainMeta.settings = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', count: Object.keys(result.settings).length};
   }
 
   if (domainSet.has('extensions')) {
@@ -647,7 +649,7 @@ async function handleApply(req) {
     }
     if (!loaded.meta?.hostHome || resolve(loaded.meta.hostHome) !== hostHome) throw new Error('历史备份不属于当前宿主目录');
     if (req.recovery && !loaded.expectedAfter) throw new Error('旧版备份缺少事务写后校验信息，不能安全自动回滚；请先检查当前文件');
-    const allowed = rel => rel === 'provider-catalog.json' ||
+    const allowed = rel => rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md'].includes(rel) ||
       /^provider-plugins\/[A-Za-z0-9][A-Za-z0-9._-]*\/(?:manifest\.json|providers\/[A-Za-z0-9][A-Za-z0-9._-]*\.json)$/.test(rel) ||
       /^agents\/[^/]+\/(?:config\.yaml|identity\.md|AGENTS\.md|AGENTS\.public\.md|description\.md|avatars\/[^/]+\.(?:png|jpg|jpeg|webp|svg))$/i.test(rel) ||
       /^skills\/[^/]+\/.+/.test(rel);
@@ -666,7 +668,7 @@ async function handleApply(req) {
       const before = buf === null ? null : sha256(buf);
       const actual = live === null ? null : sha256(live);
       if (actual === before) continue;
-      if (req.recovery && (!Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
+      if ((req.recovery || ['user/preferences.json','user/user.md'].includes(rel)) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
       operations.push({relPath: rel, buf, binary, remove: !hasOriginal, observedHash: actual, effectMode: 'RESTART_REQUIRED'});
     }
     restartRequired = operations.length > 0;
@@ -822,7 +824,54 @@ async function handleApply(req) {
   }
 
   if (req.action !== 'rollback' && domains.includes('settings')) {
-    skipped.push({domain: 'settings', reason: 'OFFLINE_REQUIRED：user/preferences.json 存在宿主运行期整文件内存缓存覆盖风险，首版仅支持读取、备份和对比'});
+    if (!['restore-remote','restore-merge'].includes(req.reason)) {
+      skipped.push({domain:'settings',reason:'OFFLINE_REQUIRED：全局设置仅支持用户确认的单向恢复，自动双向写入未启用'});
+    } else {
+      const record = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+      const merge = (old, incoming) => {
+        if (record(incoming) && (record(old) || old === undefined)) {
+          const out = {...old};
+          for (const [k,v] of Object.entries(incoming)) {
+            if (['__proto__','constructor','prototype'].includes(k)) continue;
+            out[k] = merge(Object.hasOwn(out,k) ? out[k] : undefined,v);
+          }
+          return out;
+        }
+        if (hasAgentLocalCredential(JSON.stringify(old))) throw Error('目标设置含本机凭据，禁止覆盖');
+        return incoming;
+      };
+      for (const [name, entry] of Object.entries(snapshot.settings || {})) {
+        if (!['preferences.json','user.md'].includes(name)) {
+          skipped.push({domain:'settings',id:name,reason:'未验证的设置文件，禁止写入'});continue;
+        }
+        const relPath='user/'+name;
+        const full=await assertNoSymlinkOrEscape(hostHome,relPath);
+        const old=await pathExists(full)?await readFile(full):null;
+        const observedHash=old===null?null:sha256(old);
+        let buf;
+        if (name==='preferences.json') {
+          if (entry?.format!=='json'||!record(entry.data)) throw Error('全局偏好备份格式不合法');
+          const incoming=sanitizePortablePreferences(entry.data);
+          if (hasAgentLocalCredential(JSON.stringify(incoming))) throw Error('备份设置含本机凭据，禁止导入');
+          if (!Object.keys(incoming).length) continue;
+          const prior=old===null?{}:JSON.parse(old.toString('utf8'));
+          if (!record(prior)) throw Error('目标全局偏好格式不合法，禁止覆盖');
+          const next=merge(prior,incoming);
+          if (JSON.stringify(next)===JSON.stringify(prior)) continue;
+          buf=Buffer.from(JSON.stringify(next,null,2)+'\n');
+        } else {
+          if (entry?.format!=='text'||typeof entry.content!=='string'||Buffer.byteLength(entry.content)>MAX_TEXT_BYTES) throw Error('用户配置文本备份格式不合法');
+          if (/HANA-SECRET-/i.test(entry.content)||/HANA-SECRET-/i.test(old?.toString('utf8')||'')) throw Error('用户配置文本含本机封存凭据，禁止覆盖');
+          buf=Buffer.from(entry.content,'utf8');
+          if (old?.equals(buf)) continue;
+        }
+        if (buf.length>MAX_TEXT_BYTES) throw Error('全局设置文件过大');
+        operations.push({relPath,buf,binary:false,observedHash,effectMode:'RESTART_REQUIRED'});
+      }
+      if (operations.some(op=>op.relPath.startsWith('user/'))) {
+        appliedDomains.push('settings');restartRequired=true;
+      }
+    }
   }
   if (req.action !== 'rollback' && domains.includes('extensions')) {
     skipped.push({domain: 'extensions', reason: 'UNSUPPORTED：extensions/installs.json 含本机安装批准记录，仅支持清单备份与对比'});
