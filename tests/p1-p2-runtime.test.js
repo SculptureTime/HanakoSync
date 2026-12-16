@@ -782,3 +782,39 @@ test('installed v2 extension portable settings restore global and agent KV, pres
     assert.equal(mismatch.writtenFiles.length,0);assert(mismatch.skipped.some(x=>x.id==='demo'));
   }finally{await rm(root,{recursive:true,force:true});}
 });
+
+
+test('MCP portable keys are separately selected, same destination only, launch settings restored disabled and rollback verified',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hana-mcp-keys-'));
+  try{
+    const hostHome=join(root,'host'),dataDir=join(root,'sync');
+    await mkdir(join(hostHome,'plugin-data','mcp'),{recursive:true});await mkdir(dataDir);
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    const path=join(hostHome,'plugin-data','mcp','config.json'),ctx=createRealWorkerCtx(dataDir);
+    const source={mcp:{connectors:[{id:'remote',transport:'remote',url:'https://example.test/mcp',headers:{'X-API-Key':'sk-source-ordinary-key-123456','X-Client':'source'},enabled:true},{id:'stdio',transport:'stdio',command:'npx',args:['-y','server'],env:{SERVICE_API_KEY:'source-ordinary',LOG_LEVEL:'debug',CUSTOM_SETTING:'yes',PATH:'/local/path'},enabled:true},{id:'oauth',transport:'remote',url:'https://oauth.test/mcp',apiKey:'device-key',authType:'oauth',accessToken:'device-oauth'}]}};
+    await writeFile(path,JSON.stringify(source));
+    const noKeys=await runRuntimeCollect(ctx,{hostHome,domains:['settings']});
+    assert.equal(noKeys.settings['mcp-credentials.json'],undefined);
+    assert(!JSON.stringify(noKeys.settings).includes('source-ordinary'));
+    assert.equal(noKeys.domainMeta.settings.mcpKeyCount,2);
+    const backup=await runRuntimeCollect(ctx,{hostHome,domains:['settings'],includeKeys:['@mcp-api-keys']});
+    assert.equal(backup.settings['mcp-credentials.json'].data.connectors.length,2);
+    assert(!JSON.stringify(backup.settings).includes('device-oauth'));
+    const target={mcp:{connectors:[{id:'remote',transport:'remote',url:'https://example.test/mcp',headers:{'x-api-key':'target-ordinary','X-Client':'old'},enabled:true},{id:'stdio',transport:'stdio',command:'npx',args:['-y','old-server'],env:{SERVICE_API_KEY:'target-ordinary',LOG_LEVEL:'warn',PATH:'/target'},enabled:true},{id:'oauth',transport:'remote',url:'https://oauth.test/mcp',authType:'oauth',accessToken:'target-oauth'}]}};
+    await writeFile(path,JSON.stringify(target));
+    const result=await runRuntimeApply(ctx,{hostHome,domains:['settings'],snapshot:{settings:backup.settings},reason:'restore-remote',includeKeys:true});
+    const next=JSON.parse(await readFile(path,'utf8')).mcp.connectors;
+    assert.equal(next[0].headers['x-api-key'],'sk-source-ordinary-key-123456');assert.equal(next[0].headers['X-Client'],'source');assert.equal(next[0].enabled,false);
+    assert.deepEqual(next[1].args,['-y','server']);assert.equal(next[1].env.CUSTOM_SETTING,'yes');assert.equal(next[1].env.PATH,'/target');assert.equal(next[1].env.SERVICE_API_KEY,'source-ordinary');assert.equal(next[1].enabled,false);
+    assert.equal(next[2].accessToken,'target-oauth');assert.equal(next[2].apiKey,undefined);
+    await runRuntimeRollback(ctx,{hostHome,backupId:result.backupId});
+    assert.deepEqual(JSON.parse(await readFile(path,'utf8')),target);
+    const without=await runRuntimeApply(ctx,{hostHome,domains:['settings'],snapshot:{settings:backup.settings},reason:'restore-remote',includeKeys:false});
+    assert.equal(JSON.parse(await readFile(path,'utf8')).mcp.connectors[0].headers['x-api-key'],'target-ordinary');
+    await runRuntimeRollback(ctx,{hostHome,backupId:without.backupId});
+    const changedTarget=structuredClone(target);changedTarget.mcp.connectors[0].url='https://different.test/mcp';
+    await writeFile(path,JSON.stringify(changedTarget));
+    const mismatch=await runRuntimeApply(ctx,{hostHome,domains:['settings'],snapshot:{settings:backup.settings},reason:'restore-remote',includeKeys:true});
+    assert.equal(JSON.parse(await readFile(path,'utf8')).mcp.connectors[0].headers['x-api-key'],'target-ordinary');assert(mismatch.skipped.some(x=>x.id==='remote'));
+  }finally{await rm(root,{recursive:true,force:true});}
+});

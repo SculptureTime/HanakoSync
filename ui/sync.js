@@ -294,6 +294,7 @@ function sourceSelection(){
     domains.push(g.domain);
     for(const x of g.rows){
       if(!x.input.checked)items[g.domain].push(x.id);
+      if(g.domain==='settings'&&x.id==='mcp-credentials.json'&&x.input.checked)includeKeys.push('@mcp-api-keys');
       if(g.domain==='providers'){
         for(const m of x.models)if(!x.input.checked||!m.input.checked)models.push([x.id,m.id]);
         if(x.input.checked&&x.key?.checked)includeKeys.push(x.id);
@@ -343,7 +344,9 @@ const entries = d => inventory?.[d] || [];
 const domainEnabled = d => domainBox(d).checked;
 function selectedDomains() { return domainIds.filter(domainEnabled); }
 function keys() {
-  return domainEnabled('providers') ? entries('providers').filter(p => !excludedItems.providers.has(p.id) && !p.isOAuth && p.hasKey && !excludedKeys.has(p.id)).map(p => p.id) : [];
+  const ids=domainEnabled('providers') ? entries('providers').filter(p => !excludedItems.providers.has(p.id) && !p.isOAuth && p.hasKey && !excludedKeys.has(p.id)).map(p => p.id) : [];
+  if(domainEnabled('settings')&&entries('settings').some(x=>x.id==='mcp-credentials.json')&&!excludedItems.settings.has('mcp-credentials.json'))ids.push('@mcp-api-keys');
+  return ids;
 }
 function selection() {
   return {items:Object.fromEntries(domainIds.map(d=>[d,[...excludedItems[d]]])),models:[...excludedModels].map(s=>JSON.parse(s)),keys:[...excludedKeys]};

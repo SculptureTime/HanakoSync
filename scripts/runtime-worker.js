@@ -17,7 +17,7 @@ import {
 } from '../lib/host/adapter.js';
 
 import {collectExtensionInventory,extensionInstallPlan} from '../lib/extension-inventory.js';
-import {parseMcpStore,portableMcpRows,restoreMcpStore} from '../lib/portable-mcp.js';
+import {parseMcpStore,portableMcpRows,restoreMcpStore,collectMcpCredentialRows,MCP_CONFIG,MCP_KEYS,MCP_KEY_SELECTION} from '../lib/portable-mcp.js';
 import {collectLocalPackages} from '../lib/install-packages.js';
 import {sameInstallation,portableInstallation,configStorePath,isPortableConfigPath,declaredConfigKeys,parseConfigStore,collectPortableConfig,restorePortableConfig} from '../lib/portable-extension-config.js';
 
@@ -628,22 +628,25 @@ async function handleCollect(req) {
       }
     }
     else absentPaths.push('user/user.md');
-    // Keep MCP independently selectable within settings; a sealed/unknown
-    // MCP store is explicitly excluded without hiding ordinary preferences.
+    // MCP ordinary API keys are separately selected, and never included in list/diagnostics.
+    let mcpKeyCount=0,mcpStatus='absent';
     try{
       const mcpPath=await assertNoSymlinkOrEscape(hostHome,MCP_REL);
       if(await pathExists(mcpPath)){
         const buf=await readFile(mcpPath);
         if(buf.length>MAX_TEXT_BYTES)throw Error('MCP 配置过大');
         const parsed=parseMcpStore(buf.toString('utf8'));
-        const rows=portableMcpRows(parsed.rows);
-        if(rows.length)result.settings['mcp-connectors.json']={format:'json',data:{connectors:rows}};
+        const rows=portableMcpRows(parsed.rows),keys=collectMcpCredentialRows(parsed.rows);
+        mcpKeyCount=keys.length;
+        mcpStatus=rows.length===parsed.rows.length?'complete':'partial';
+        result.settings[MCP_CONFIG]={format:'json',coverage:mcpStatus,data:{connectors:rows}};
+        if(includeKeySet.has(MCP_KEY_SELECTION)&&keys.length)result.settings[MCP_KEYS]={format:'json',coverage:'partial',data:{connectors:keys}};
         fileHashes[MCP_REL]=sha256(buf);
         if(rows.length!==parsed.rows.length)warnings.push('部分 MCP 连接器不可移植');
       }else absentPaths.push(MCP_REL);
-    }catch{warnings.push('MCP 配置封存、不可读或结构未验证，未采集');}
+    }catch{mcpStatus='unsupported';warnings.push('MCP 配置封存、不可读或结构未验证，未采集');}
     domainStatus.settings = 'complete';
-    domainMeta.settings = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', count: Object.keys(result.settings).length};
+    domainMeta.settings = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', count: Object.keys(result.settings).length,mcpStatus,mcpKeyCount};
   }
 
   if (domainSet.has('extensions')) {
@@ -987,24 +990,28 @@ async function handleApply(req) {
         if (hasAgentLocalCredential(JSON.stringify(old))) throw Error('目标设置含本机凭据，禁止覆盖');
         return incoming;
       };
-      for (const [name, entry] of Object.entries(snapshot.settings || {})) {
-        if(name==='mcp-connectors.json'){
-          const full=await assertNoSymlinkOrEscape(hostHome,MCP_REL);
-          // The store schema is verified for existing installations only.
-          if(!await pathExists(full)){skipped.push({domain:'settings',id:name,reason:'目标机尚无 MCP 配置，请先在宿主初始化 MCP'});continue;}
+      const mcpConfig=snapshot.settings?.[MCP_CONFIG],mcpKeys=snapshot.settings?.[MCP_KEYS];
+      if(mcpConfig||mcpKeys){
+        const full=await assertNoSymlinkOrEscape(hostHome,MCP_REL);
+        if(!await pathExists(full))skipped.push({domain:'settings',id:MCP_CONFIG,reason:'目标机尚无 MCP 配置，请先在宿主初始化 MCP'});
+        else{
           const old=await readFile(full);
           if(old.length>MAX_TEXT_BYTES)throw Error('目标 MCP 配置过大');
           let restored;
-          try{restored=restoreMcpStore(old.toString('utf8'),entry?.data?.connectors);}
-          catch(e){skipped.push({domain:'settings',id:name,reason:'MCP 配置封存或格式不合法，未写入'});continue;}
-          skipped.push(...restored.skipped.map(x=>({...x,domain:'settings'})));
-          if(restored.changed){
-            const buf=Buffer.from(JSON.stringify(restored.data,null,2)+'\n');
-            if(buf.length>MAX_TEXT_BYTES)throw Error('MCP 配置过大');
-            operations.push({relPath:MCP_REL,buf,binary:false,observedHash:sha256(old),effectMode:'RESTART_REQUIRED'});
+          try{restored=restoreMcpStore(old.toString('utf8'),mcpConfig?.data?.connectors??[],{credentialRows:mcpKeys?.data?.connectors??[],includeKeys:req.includeKeys!==false&&!!mcpKeys});}
+          catch{skipped.push({domain:'settings',id:MCP_CONFIG,reason:'MCP 配置封存或格式不合法，未写入'});}
+          if(restored){
+            skipped.push(...restored.skipped.map(x=>({...x,domain:'settings'})));
+            if(restored.changed){
+              const buf=Buffer.from(JSON.stringify(restored.data,null,2)+'\n');
+              if(buf.length>MAX_TEXT_BYTES)throw Error('MCP 配置过大');
+              operations.push({relPath:MCP_REL,buf,binary:false,observedHash:sha256(old),effectMode:'RESTART_REQUIRED'});
+            }
           }
-          continue;
         }
+      }
+      for (const [name, entry] of Object.entries(snapshot.settings || {})) {
+        if(name===MCP_CONFIG||name===MCP_KEYS)continue;
         if (!['preferences.json','user.md'].includes(name)) {
           skipped.push({domain:'settings',id:name,reason:'未验证的设置文件，禁止写入'});continue;
         }

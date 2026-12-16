@@ -684,7 +684,7 @@ export async function apply(ctx) {
       collected: await runRuntimeCollect(ctx, {
         hostHome: b.hostHome || null,
         domains: Array.isArray(b.domains) ? b.domains : ['providers', 'agents', 'settings', 'extensions'],
-        includeKeys: Array.isArray(b.includeKeys) ? b.includeKeys : [],
+        includeKeys: Array.isArray(b.includeKeys) ? b.includeKeys.filter(x=>x!=='@mcp-api-keys') : [],
       }),
     }));
     route('runtime.preview', async (b) => {
