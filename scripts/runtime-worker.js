@@ -10,6 +10,7 @@ import {
   sanitizeProviderExtra,
   sanitizeModelSpec,
   restoreNativeModelFields,
+  mergePortableMedia,
   hasAgentLocalCredential,
   isAgentConfigPath,
   assertAgentConfigPortable,
@@ -575,8 +576,12 @@ function mergeProviderCatalogPayload(existingObj, snapshotProviders, {includeKey
     // A legacy SDK-only projection has no reliable catalog configuration.
     if (!Object.hasOwn(origProviders, p.id) && !p.baseUrl && !p.api) continue;
     const merged = {...prev};
-    if (restoreFields) for(const key of Object.keys(sanitizeProviderExtra(prev))) delete merged[key];
-    Object.assign(merged,sanitizeProviderExtra(p.extra));
+    if (restoreFields) for(const key of Object.keys(sanitizeProviderExtra(prev))) if(key!=='media')delete merged[key];
+    const extra=sanitizeProviderExtra(p.extra);
+    const media=extra.media;
+    delete extra.media;
+    Object.assign(merged,extra);
+    if(media)merged.media=mergePortableMedia(prev.media,media);
     if (p.baseUrl || restoreFields) {
       delete merged.baseUrl;
       if(p.baseUrl)merged.base_url = p.baseUrl;else delete merged.base_url;

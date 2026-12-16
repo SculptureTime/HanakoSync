@@ -640,3 +640,39 @@ test('explicit settings restore writes verified user files, preserves target-onl
     assert.equal(await readFile(md,'utf8'),'old profile');
   } finally {await rm(root,{recursive:true,force:true});}
 });
+
+
+test('media models round-trip through catalog collection and restore without copying credential lanes',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-media-models-'));
+  try{
+    const source=join(root,'source'),target=join(root,'target'),dataDir=join(root,'app-data');
+    for(const path of [source,target,dataDir])await mkdir(path,{recursive:true});
+    const catalog=(providers)=>({catalogVersion:2,providers});
+    const sourceProvider={base_url:'https://example.test/v1',api:'openai-completions',models:['chat'],media:{
+      image_generation:{models:[{id:'image',displayName:'Image',protocolId:'openai-images',apiKey:'sk-fixture-not-portable',unknown:'omit'}],credentialLanes:[{secret:'omit'}]},
+      video_generation:{models:['video']},
+      speechGeneration:{models:[{id:'tts',protocolId:'speech'}]},
+      speech_recognition:{models:['asr']}
+    }};
+    await writeFile(join(source,'provider-catalog.json'),JSON.stringify(catalog({demo:sourceProvider})));
+    const old=catalog({demo:{base_url:'https://example.test/v1',api:'openai-completions',models:['chat'],media:{image_generation:{models:[{id:'image',displayName:'Old',localOnly:'keep'},{id:'local-model'}],localOption:'keep'}}}});
+    await writeFile(join(target,'provider-catalog.json'),JSON.stringify(old));
+    const ctx=createRealWorkerCtx(dataDir);
+    const col=await runRuntimeCollect(ctx,{hostHome:source,domains:['providers']});
+    const p=col.providers[0];
+    assert.equal(p.extra.media.image_generation.models[0].displayName,'Image');
+    assert.equal(p.extra.media.image_generation.models[0].apiKey,undefined);
+    assert.equal(p.extra.media.image_generation.credentialLanes,undefined);
+    assert(!JSON.stringify(p.extra.media).includes('omit'));
+    const res=await runRuntimeApply(ctx,{hostHome:target,domains:['providers'],snapshot:{version:2,domainStatus:{providers:'complete'},providers:[p]},reason:'restore-remote',restoreDefaults:true});
+    const next=JSON.parse(await readFile(join(target,'provider-catalog.json'),'utf8'));
+    assert.equal(res.restartRequired,true);
+    assert.deepEqual(next.providers.demo.media.image_generation.models,[{id:'image',displayName:'Image',localOnly:'keep',protocolId:'openai-images'},{id:'local-model'}]);
+    assert.equal(next.providers.demo.media.image_generation.localOption,'keep');
+    assert.deepEqual(next.providers.demo.media.video_generation.models,['video']);
+    assert.equal(next.providers.demo.media.speech_generation.models[0].id,'tts');
+    assert.deepEqual(next.providers.demo.media.speech_recognition.models,['asr']);
+    await runRuntimeRollback(ctx,{hostHome:target,backupId:res.backupId});
+    assert.deepEqual(JSON.parse(await readFile(join(target,'provider-catalog.json'),'utf8')),old);
+  }finally{await rm(root,{recursive:true,force:true});}
+});
