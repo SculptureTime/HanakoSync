@@ -1125,7 +1125,10 @@ async function handleApply(req) {
       // Restore only portable fields in a verified installed app's documented
       // global/agent KV files. No arbitrary file path is accepted from backup.
       for(const want of snapshot.extensions||[]){
-        if(want.kind!=='app'||!want.userConfig?.stores?.length)continue;
+        if(want.kind!=='app')continue;
+        if(!want.userConfig){skipped.push({domain:'extensions',id:want.id,reason:'旧备份不含扩展用户配置，需要从原电脑重新备份'});continue;}
+        if(['partial','unsupported'].includes(want.userConfig.status))skipped.push({domain:'extensions',id:want.id,reason:'备份仅含可识别的普通配置，未知或本机私有配置不会覆盖'});
+        if(!want.userConfig.stores?.length)continue;
         const current=local.items.find(x=>x.id===want.id);
         if(!sameInstallation(want,current)){skipped.push({domain:'extensions',id:want.id,reason:'配置等待同版本同来源扩展安装'});continue;}
         let allowed;
