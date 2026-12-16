@@ -41,7 +41,7 @@ async function setupFakeHost(prefix, {hostVersion = '1.6.60-beta'} = {}) {
   }, null, 2));
   await writeFile(join(hostHome, 'config.json'), JSON.stringify({theme: 'dark', language: 'zh-CN', accessToken: 'must-strip-oauth', cookie: 'strip-cookie'}, null, 2));
   await writeFile(join(hostHome, 'agents', 'hana', 'AGENTS.md'), '# Hana Agent\nFriendly assistant.');
-  await writeFile(join(hostHome, 'agents', 'hana', 'config.yaml'), 'model: openai/gpt-5\nrefreshToken: strip-me\n');
+  await writeFile(join(hostHome, 'agents', 'hana', 'config.yaml'), 'model: openai/gpt-5\n');
   await writeFile(join(hostHome, 'roles', 'reviewer.json'), JSON.stringify({id: 'reviewer', prompt: 'Review code carefully'}));
   await writeFile(join(hostHome, 'skills', 'code-review', 'SKILL.md'), '---\nname: code-review\n---\nCheck diffs.');
   await writeFile(join(hostHome, 'plugins', 'demo-ext', 'manifest.json'), JSON.stringify({id: 'demo-ext', name: 'Demo', version: '1.0.0'}));
@@ -147,13 +147,16 @@ test('3 & 4 & 12. SDK permission denial blocks protected read; corrupted config 
       models: {list: async () => ({models: [{provider: 'openai', id: 'gpt-5', contextWindow: 128000}]})},
       bus: {request: async () => ({})},
     };
+    await writeFile(join(dev.hostHome, 'agents', 'hana', 'config.yaml'), 'model: openai/gpt-5\nrefreshToken: strip-me\n');
     const partialSnap = await collect(okCtx, ['openai'], {full: true, hostHome: dev.hostHome});
     assert.equal(partialSnap.domainStatus.settings, 'failed');
     assert.equal(partialSnap.settings['config.json'], undefined);
 
     // 12. OAuth / cookie / non-whitelist fields stripped
     assert.equal(partialSnap.providers[0].modelSpecs['gpt-5'].secretLeak, undefined);
-    assert(!partialSnap.agents[0].files['config.yaml'].includes('refreshToken'));
+    assert.equal(partialSnap.agents[0].files['config.yaml'], undefined);
+    assert.equal(partialSnap.domainStatus.agents, 'partial');
+    assert(!JSON.stringify(partialSnap.agents).includes('strip-me'));
     assert(!JSON.stringify(partialSnap.extensions).includes('strip-me'));
 
     const remoteWithSettings = {
