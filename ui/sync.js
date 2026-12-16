@@ -159,6 +159,7 @@ function resetSource() {
 function updateSourceUi() {
   const mode=$('restore-source').value;
   $('offline-fields').hidden=mode==='cloud';
+  $('offline-file-row').hidden=mode!=='offline';
   $('restore-options').hidden=mode==='backup';
   $('auto-restore').hidden=mode==='backup';
   $('export').hidden=mode!=='backup';
@@ -186,6 +187,11 @@ function renderPackageRecovery(r){
         row.append(action(p.mode==='directory'?'导出重建目录 ZIP（待宿主验证）':'导出原始安装包',async()=>{
           if(!r.packageSourceId)return toast('请先重新读取备份','warning');
           try{
+            if(p.stream){
+              const exported=await req('packages.export',{packageSourceId:r.packageSourceId,id:x.id});
+              row.append(node('p','note','安装包已校验并保存：'+exported.path));
+              toast('安装包已保存，请在宿主手动安装','success');return;
+            }
             const parts=[];let offset=0;
             while(offset<p.size){
               const chunk=await req('packages.chunk',{packageSourceId:r.packageSourceId,id:x.id,offset});
@@ -208,6 +214,38 @@ function renderPackageRecovery(r){
     try{const next=await req('packages.recheck',{packageSourceId:r.packageSourceId});draw(next.packages);toast('安装状态已刷新；请点击确认恢复配置','success');}catch(e){toast(e.message,'danger');}
   }));
   $('source-inventory').after(box);
+}
+function packageVolumeNote(volume){
+  if(!volume||(!volume.packages&&!volume.links&&!volume.missing))return '';
+  const mb=n=>(n/1024/1024).toFixed(2)+' MiB';
+  return '；安装包实际体积 '+mb(volume.size)+'，本次候选密文体积 '+mb(volume.newBytes)+'（远端已有分片会去重），链接 '+volume.links+' 项，缺失 '+volume.missing+' 项'+(volume.large?'。备份体积较大，确认后仍可继续。':'');
+}
+async function importOfflineFile(file,password){
+  const reader=file.stream().getReader(),decoder=new TextDecoder();
+  let pending='',lineNo=0,envelope='',importId=null;
+  async function consume(line){
+    lineNo++;
+    if(lineNo===1){if(line!=='HANAKOSYNC-PACKAGES-1')throw Error('离线文件格式错误');return;}
+    if(lineNo===2){
+      envelope=JSON.parse(line).envelope;
+      if(typeof envelope!=='string')throw Error('离线文件索引缺失');
+      importId=(await req('packages.offline.start',{envelope,password})).importId;return;
+    }
+    if(!line)return;
+    const tab=line.indexOf('\t');if(tab!==64||!importId)throw Error('离线文件分片格式错误');
+    await req('packages.offline.put',{importId,id:line.slice(0,tab),text:line.slice(tab+1)});
+  }
+  try{
+    for(;;){
+      const {value,done}=await reader.read();pending+=decoder.decode(value||new Uint8Array(),{stream:!done});
+      for(let n;(n=pending.indexOf('\n'))>=0;){const line=pending.slice(0,n);pending=pending.slice(n+1);await consume(line);}
+      if(done)break;
+      if(lineNo>=2&&pending.length>800000)throw Error('离线文件分片过大或损坏');
+    }
+    if(pending)await consume(pending);
+    if(!importId)throw Error('离线文件不完整');
+    await req('packages.offline.finish',{importId});return envelope;
+  }finally{reader.releaseLock();}
 }
 function renderSourceInventory(r) {
   const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置 / MCP',skills:'Skills 脚本',extensions:'扩展及安装包（含角色、Skills、连接器）',sessions:'聊天记录'};
@@ -703,8 +741,9 @@ bind('source-load',async()=>{
   let r;
   if(mode==='backup')r=await req('list',{domains:domainIds});
   else if(mode==='offline'){
-    const envelope=$('envelope').value.trim(),password=$('offline-password').value;
-    if(!envelope)throw Error('请先粘贴离线密文');
+    const password=$('offline-password').value,file=$('offline-package-file').files?.[0];
+    const envelope=file?await importOfflineFile(file,password):$('envelope').value.trim();
+    if(!envelope)throw Error('请先选择离线备份文件或粘贴密文');
     r=await req('restore.inventory',{envelope,password});
     r.envelope=envelope;
   }else r=await req('restore.cloud',inputs());
@@ -720,9 +759,9 @@ bind('export',async()=>{
   const selected=sourceSelection();
   if(!selected.domains.length)throw Error('请至少选择一个备份项目');
   const r=await req('export',{...selected,password:$('offline-password').value});
-  $('envelope').value=r.envelope;
-  $('restore-result').textContent=formatDomains(r.snapshot.domains)+(r.packages?.length?'\n安装包：'+r.packages.map(x=>x.id+' / '+x.package.mode).join('、'):'');
-  toast('离线加密备份已生成，请复制保存密文','success');
+  $('envelope').value=r.envelope||'';
+  $('restore-result').textContent=formatDomains(r.snapshot.domains)+(r.packages?.length?'\n安装包：'+r.packages.map(x=>x.id+' / '+x.package.mode).join('、'):'')+packageVolumeNote(r.packageVolume)+(r.offlineFile?'\n完整离线备份文件（请复制到安全位置）：'+r.offlineFile:'');
+  toast(r.offlineFile?'完整加密备份文件已保存':'离线加密备份已生成，请复制保存密文','success');
 });
 
 bind('auto-restore',async()=>{
@@ -805,7 +844,7 @@ bind('sync', async () => {
   }
   const choice = await askPlanConfirmation({
     title: '同步冲突确认',
-    subtitle: '发现 ' + preview.items.length + ' 项差异（其中冲突 ' + preview.counts.conflicts + ' 项）。确认后才执行写回与上传。',
+    subtitle: '发现 ' + preview.items.length + ' 项差异（其中冲突 ' + preview.counts.conflicts + ' 项）。确认后才执行写回与上传。'+packageVolumeNote(preview.packageVolume),
     counts: preview.counts,
     items: preview.items,
     acceptLabel: '确认执行同步',
@@ -879,7 +918,7 @@ bind('push', async () => {
     : '';
   const choice = await askPlanConfirmation({
     title: remote === null ? '首次上传加密快照确认' : '强制覆盖上传差异确认',
-    subtitle: '仅已勾选且完整读取的项目（' + preview.appliedDomains.join(', ') + '）会更新远端，未勾选项目保留远端原样' + blockedNote,
+    subtitle: '仅已勾选且完整读取的项目（' + preview.appliedDomains.join(', ') + '）会更新远端，未勾选项目保留远端原样' + blockedNote+packageVolumeNote(preview.packageVolume),
     counts: preview.counts,
     items: preview.items,
     acceptLabel: '确认上传',

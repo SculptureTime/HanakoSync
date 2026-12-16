@@ -35,7 +35,8 @@ import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,re
 import {runResourceIoProbe} from './lib/resource-probe.js';
 import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
 import {extensionInstallPlan} from './lib/extension-inventory.js';
-import {prepareInstallPackages,packagePlan,packageBytes} from './lib/install-packages.js';
+import {prepareInstallPackages,packagePlan,packageBytes,packageIdentity,packageMeta} from './lib/install-packages.js';
+import {packageSalt,packageKey,packageObjectStore,packageVolume,uploadPackageObjects,exportPackageFile,exportOfflinePackageBundle,decryptPackageObject,packagePlaintext,streamMeta} from './lib/package-stream.js';
 import {runRuntimeCollectPackages} from './lib/runtime-runner.js';
 
 const DOMAIN_EFFECT_MODES = Object.freeze({
@@ -132,12 +133,46 @@ export async function apply(ctx) {
   const pendingPlans = new Map();
   const assistantPreviewPlans = new Map();
   let busy = false;
-  const packageSources=new Map();
+  const packageSources=new Map(),offlineImports=new Map();
+  const packageStore=packageObjectStore(ctx.dataDir);
   async function preparePackages(target,local,previous,b,online=true){
     if(!target.extensions?.length)return target;
-    return prepareInstallPackages(target,projectSelection(local,b.selection),previous,{online,fetcher:ctx.network?.fetch?.bind(ctx.network),localReader:async items=>{
-      try{return await runRuntimeCollectPackages(ctx,{hostHome:b.hostHome,items});}catch{return [];}
-    }});
+    const salt=packageSalt(online?normalizeRepository(b.repo):null);
+    return prepareInstallPackages(target,projectSelection(local,b.selection),previous,{online,fetcher:ctx.network?.fetch?.bind(ctx.network),localReader:items=>runRuntimeCollectPackages(ctx,{hostHome:b.hostHome,items,password:b.password,salt})});
+  }
+  async function stageSelectedPackages(local,previous,b){
+    if(local.domainStatus?.extensions!=='complete')return [];
+    const selected=structuredClone(projectSelection(local,b.selection));
+    await preparePackages(selected,local,previous,b);
+    return selected.extensions||[];
+  }
+  function attachPreparedPackages(target,prepared){
+    const map=new Map((prepared||[]).map(x=>[x.id,x]));
+    for(const item of target.extensions||[]){
+      const ready=map.get(item.id);
+      if(ready&&packageIdentity(ready)===packageIdentity(item)&&packageMeta(ready))item.packageBackup=ready.packageBackup;
+    }
+  }
+  function attachSyncPackages(result,local,remote,prepared){
+    if(local.domainStatus?.extensions!=='complete'||result.remoteTarget.domainStatus?.extensions!=='complete')return;
+    const before=new Map((result.remoteTarget.extensions||[]).map(x=>[x.id,JSON.stringify(x.packageBackup??null)]));
+    attachPreparedPackages(result.remoteTarget,prepared);
+    const changed=(result.remoteTarget.extensions||[]).filter(x=>before.get(x.id)!==JSON.stringify(x.packageBackup??null));
+    if(changed.length){
+      result.remoteWriteNeeded=true;
+      if(!result.remoteWritableDomains.includes('extensions'))result.remoteWritableDomains.push('extensions');
+      for(const x of changed)if(!result.planItems.some(y=>y.id==='extensions.'+x.id+'.package'))result.planItems.push({id:'extensions.'+x.id+'.package',domain:'extensions',entityId:x.id,kind:'modify',title:x.id,detail:'更新安装包链接或加密分片索引',defaultChoice:'local'});
+    }
+  }
+  async function publishPackages(target,previous,b,gh){
+    if(!target.extensions?.some(x=>streamMeta(x.packageBackup?.stream)))return {uploaded:0,reused:0,bytes:0};
+    await gh.check();
+    return uploadPackageObjects(target.extensions,b.password,packageStore,(id,text)=>gh.putPackageObject(id,text),{previous:previous?.extensions||[]});
+  }
+  function pruneOfflineImports(){
+    for(const [id,x] of offlineImports)if(x.expires<Date.now()){
+      for(const key of x.keys.values())key.fill(0);offlineImports.delete(id);
+    }
   }
 
   // 存在未完成的异常事务时，阻断一切新的修改操作，防止覆盖上次事务日志
@@ -182,7 +217,7 @@ export async function apply(ctx) {
     };
   }
 
-  async function executeSyncCore(b, {expectedShaOverride = undefined, expectedLocalFp = null, decisions = {}} = {}) {
+  async function executeSyncCore(b, {expectedShaOverride = undefined, expectedLocalFp = null, decisions = {}, preparedPackages = null} = {}) {
     await assertNoPendingRecovery();
     const strategy = ['manual', 'local', 'remote'].includes(b.strategy) ? b.strategy : 'manual';
     const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
@@ -207,8 +242,10 @@ export async function apply(ctx) {
     const baseState = await syncState.load(b.repo);
     const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, decisions, selection:b.selection});
 
-    if(mergeResult.remoteWriteNeeded&&mergeResult.remoteWritableDomains.includes('extensions'))await preparePackages(mergeResult.remoteTarget,localSnapshot,remoteSnapshot,b);
+    if(domains.includes('extensions'))attachSyncPackages(mergeResult,localSnapshot,remoteSnapshot,preparedPackages??await stageSelectedPackages(localSnapshot,remoteSnapshot,b));
     const plannedEnvelope=mergeResult.remoteWriteNeeded?await seal(mergeResult.remoteTarget,b.password,{shardSessions:true,previousEnvelope:remoteRead?.envelope}):null;
+    // Upload/verify immutable package objects before any host write or root CAS.
+    if(mergeResult.remoteWriteNeeded)await publishPackages(mergeResult.remoteTarget,remoteSnapshot,b,gh);
     let restoreReport = null;
     if (mergeResult.localWriteNeeded) {
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
@@ -739,7 +776,9 @@ export async function apply(ctx) {
       const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome});
       const selected = projectSelection(s,b.selection);
       await preparePackages(selected,s,null,b,false);
-      return {envelope: await seal(selected, b.password, {shardSessions:true}), snapshot: summary(selected),packages:packagePlan(s,selected)};
+      const envelope=await seal(selected,b.password,{shardSessions:true});
+      const offlineFile=selected.extensions?.some(x=>streamMeta(x.packageBackup?.stream))?await exportOfflinePackageBundle(ctx.dataDir,envelope,selected.extensions,b.password,packageStore):null;
+      return {envelope:offlineFile?null:envelope,offlineFile,snapshot:summary(selected),packages:packagePlan(s,selected),packageVolume:packageVolume(selected.extensions)};
     });
 
     route('inspect', async (b) => {
@@ -750,13 +789,13 @@ export async function apply(ctx) {
       return {snapshot: summary(r), diff: diff(l, r), domainDiff: diffDomains(l, r)};
     });
 
-    async function describeRestoreSource(s,b) {
+    async function describeRestoreSource(s,b,cloud=false) {
       const {compatibility}=await getHostAdapter(ctx,{hostHome:b.hostHome,dataDir:ctx.dataDir});
       let packageSourceId=null,packages=[];
       if(s.extensions?.length){
         const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions'],hostHome:b.hostHome});
         packages=packagePlan(local,s);
-        packageSources.clear();packageSourceId=randomUUID();packageSources.set(packageSourceId,{snapshot:{extensions:s.extensions},expires:Date.now()+30*60*1000});
+        packageSources.clear();packageSourceId=randomUUID();packageSources.set(packageSourceId,{snapshot:{extensions:s.extensions},password:b.password,remote:cloud?github(b):null,expires:Date.now()+30*60*1000});
       }
       return {snapshot:summary(s),inventory:localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities},packages,packageSourceId};
     }
@@ -765,7 +804,47 @@ export async function apply(ctx) {
       const remote=await github(b).read();
       if(!remote)throw new SyncError('GitHub 仓库暂无备份');
       const s=await openSnapshot(remote.envelope,b.password);
-      return {envelope:remote.envelope,sha:remote.sha,...await describeRestoreSource(s,b)};
+      return {envelope:remote.envelope,sha:remote.sha,...await describeRestoreSource(s,b,true)};
+    });
+    route('packages.export',async b=>{
+      const source=packageSources.get(b.packageSourceId);
+      if(!source||source.expires<Date.now())throw new SyncError('请重新读取备份');
+      const record=source.snapshot.extensions.find(x=>x.id===b.id),meta=streamMeta(record?.packageBackup?.stream);
+      if(!meta)throw new SyncError('此安装包不是流式备份格式');
+      const key=await packageKey(source.password,meta.salt);
+      try{
+        if(source.remote)await source.remote.check();
+        const get=source.remote?id=>source.remote.readPackageObject(id):id=>packageStore.get(id);
+        return await exportPackageFile(ctx.dataDir,record,key,get);
+      }finally{key.fill(0);}
+    });
+    route('packages.offline.start',async b=>{
+      pruneOfflineImports();
+      const snapshot=await openSnapshot(b.envelope,b.password),records=(snapshot.extensions||[]).filter(x=>streamMeta(x.packageBackup?.stream));
+      if(!records.length)throw new SyncError('离线文件不含流式安装包索引');
+      for(const x of offlineImports.values())for(const key of x.keys.values())key.fill(0);
+      offlineImports.clear();
+      const keys=new Map();
+      try{for(const x of records){const salt=x.packageBackup.stream.salt;if(!keys.has(salt))keys.set(salt,await packageKey(b.password,salt));}}
+      catch(e){for(const key of keys.values())key.fill(0);throw e;}
+      const importId=randomUUID();offlineImports.set(importId,{keys,records,expires:Date.now()+30*60*1000});
+      return {importId};
+    });
+    route('packages.offline.put',async b=>{
+      pruneOfflineImports();const session=offlineImports.get(b.importId);
+      if(!session)throw new SyncError('离线文件导入已过期，请重新选择文件');
+      let valid=false;
+      for(const key of session.keys.values())try{const {raw}=decryptPackageObject(key,b.id,b.text);raw.fill(0);valid=true;break;}catch{}
+      if(!valid)throw new SyncError('离线安装包分片认证失败');
+      await packageStore.put(b.id,b.text);session.expires=Date.now()+30*60*1000;return {stored:true};
+    });
+    route('packages.offline.finish',async b=>{
+      pruneOfflineImports();const session=offlineImports.get(b.importId);
+      if(!session)throw new SyncError('离线文件导入已过期，请重新选择文件');
+      try{
+        for(const record of session.records)for await(const chunk of packagePlaintext(record,session.keys.get(record.packageBackup.stream.salt),id=>packageStore.get(id))){/* verify full hash, no accumulation */}
+        return {verified:true};
+      }finally{for(const key of session.keys.values())key.fill(0);offlineImports.delete(b.importId);}
     });
     route('packages.chunk',async b=>{
       const source=packageSources.get(b.packageSourceId);
@@ -803,7 +882,7 @@ export async function apply(ctx) {
     });
 
     // 强制覆盖上传：仅允许 complete 状态的数据域覆盖远端，partial/failed/excluded/unsupported 保留远端
-    async function executePushCore(b, {expectedShaOverride = undefined, expectedLocalFp = null} = {}) {
+    async function executePushCore(b, {expectedShaOverride = undefined, expectedLocalFp = null, preparedPackages = null} = {}) {
       await assertNoPendingRecovery();
       const expectedSha = expectedShaOverride !== undefined ? expectedShaOverride : b.expectedSha;
       if (!(expectedSha === null || typeof expectedSha === 'string')) {
@@ -852,12 +931,17 @@ export async function apply(ctx) {
           throw new SyncError('所选数据域均未完整读取，已阻止首次上传');
         }
       }
-      if(appliedDomains.includes('extensions'))await preparePackages(toWrite,s,current?await openSnapshot(current.envelope,b.password):null,b);
-      const written = await gh.write(await seal(toWrite, b.password, {shardSessions:true,previousEnvelope:current?.envelope}), expectedSha);
+      const previous=current?await openSnapshot(current.envelope,b.password):null;
+      if(appliedDomains.includes('extensions')){
+        attachPreparedPackages(toWrite,preparedPackages??await stageSelectedPackages(s,previous,b));
+      }
+      const envelope=await seal(toWrite,b.password,{shardSessions:true,previousEnvelope:current?.envelope});
+      const packageUpload=await publishPackages(toWrite,previous,b,gh);
+      const written = await gh.write(envelope, expectedSha);
       const prevBase = await syncState.load(b.repo);
       const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, appliedDomains,b.selection).snapshot : toWrite;
       await syncState.save(b.repo, written.sha, nextBase);
-      return {...written, blockedDomains, appliedDomains,packages:appliedDomains.includes('extensions')?packagePlan(s,toWrite):[]};
+      return {...written, blockedDomains, appliedDomains,packages:appliedDomains.includes('extensions')?packagePlan(s,toWrite):[],packageUpload};
     }
 
     route('push.preview', async (b) => {
@@ -906,8 +990,11 @@ export async function apply(ctx) {
         const previewDiff = mergeSnapshots(null, filtered.snapshot, null, {strategy: 'local'});
         items = previewDiff.planItems;
       }
+      const preparedPackages=appliedDomains.includes('extensions')?await stageSelectedPackages(s,old,b):[];
+      const volume=packageVolume(preparedPackages,old?.extensions||[]);
       const localFingerprint = snapshotFingerprint(s);
       const planId = storePlan({
+        preparedPackages,
         type: 'push',
         expectedSha: b.expectedSha,
         localFingerprint,
@@ -921,6 +1008,7 @@ export async function apply(ctx) {
         items,
         blockedDomains,
         appliedDomains,
+        packageVolume:volume,
         snapshot: summary(s),
       };
     });
@@ -930,6 +1018,7 @@ export async function apply(ctx) {
       return await executePushCore(plan.params, {
         expectedShaOverride: plan.expectedSha,
         expectedLocalFp: plan.localFingerprint,
+        preparedPackages:plan.preparedPackages,
       });
     });
 
@@ -1016,11 +1105,15 @@ export async function apply(ctx) {
         : mergeResult.localWriteNeeded
         ? domainsWritableOnHost(compatibility, mergeResult.localWritableDomains)
         : {ok: true, unsupported: [], reason: compatibility.reason};
+      const preparedPackages=domains.includes('extensions')?await stageSelectedPackages(localSnapshot,remoteSnapshot,b):[];
+      attachSyncPackages(mergeResult,localSnapshot,remoteSnapshot,preparedPackages);
+      const volume=packageVolume(preparedPackages,remoteSnapshot?.extensions||[]);
       const extensionPlan=domains.includes('extensions')?extensionInstallPlan(projectSelection(localSnapshot,b.selection).extensions,projectSelection(mergeResult.remoteTarget,b.selection).extensions):[];
       const localFingerprint = snapshotFingerprint(localSnapshot);
       const expectedSha = remoteRead?.sha || null;
       const planId = storePlan({
         type: 'sync',
+        preparedPackages,
         expectedSha,
         localFingerprint,
         params: {...b, strategy, domains},
@@ -1035,6 +1128,7 @@ export async function apply(ctx) {
         conflicts: mergeResult.conflicts,
         blockedDomains: mergeResult.blockedDomains,
         extensionPlan,
+        packageVolume:volume,
         localWriteNeeded: mergeResult.localWriteNeeded,
         remoteWriteNeeded: mergeResult.remoteWriteNeeded,
         hostCompatible: writableCheck.ok,
@@ -1049,6 +1143,7 @@ export async function apply(ctx) {
         expectedShaOverride: plan.expectedSha,
         expectedLocalFp: plan.localFingerprint,
         decisions: b.decisions || {},
+        preparedPackages:plan.preparedPackages,
       });
     });
 

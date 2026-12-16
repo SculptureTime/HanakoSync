@@ -275,7 +275,10 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
           <label>离线加密密码（至少 16 字符）
             <input id="offline-password" type="password" autocomplete="off">
           </label>
-          <label>离线加密密文
+          <label id="offline-file-row" hidden>完整离线备份文件（.hspkg）
+            <input id="offline-package-file" type="file" accept=".hspkg">
+          </label>
+          <label>离线加密密文（旧格式或纯配置）
             <textarea id="envelope" placeholder="粘贴或复制本地生成的加密密文"></textarea>
           </label>
         </div>
