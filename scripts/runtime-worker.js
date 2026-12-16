@@ -10,6 +10,9 @@ import {
   sanitizeProviderExtra,
   sanitizeModelSpec,
   restoreNativeModelFields,
+  hasAgentLocalCredential,
+  isAgentConfigPath,
+  assertAgentConfigPortable,
 } from '../lib/host/adapter.js';
 
 import {collectExtensionInventory} from '../lib/extension-inventory.js';
@@ -428,6 +431,7 @@ async function handleCollect(req) {
 
   if (domainSet.has('agents')) {
     const agentsDir = join(hostHome, 'agents');
+    let protectedConfigFound = false;
     if (await pathExists(agentsDir)) {
       const entries = await readdir(agentsDir, {withFileTypes: true});
       const agents = [];
@@ -458,6 +462,12 @@ async function handleCollect(req) {
           if (fileName === 'config.yaml' && /visibility:\s*["']?plugin_private["']?/i.test(text)) {
             isPrivate = true;
             break;
+          }
+          if (fileName === 'config.yaml' && hasAgentLocalCredential(text)) {
+            complete = false;
+            protectedConfigFound = true;
+            warnings.push('助手 ' + entry.name + ' 的 config.yaml 包含本机凭据，已排除整文件');
+            continue;
           }
           files[fileName] = text;
           fileHashes['agents/' + entry.name + '/' + fileName] = sha256(buf);
@@ -491,8 +501,8 @@ async function handleCollect(req) {
       agents.sort((a, b) => a.id.localeCompare(b.id));
       result.agents = agents;
     }
-    domainStatus.agents = 'complete';
-    domainMeta.agents = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', count: result.agents.length};
+    domainStatus.agents = protectedConfigFound ? 'partial' : 'complete';
+    domainMeta.agents = {sourceMode: protectedConfigFound ? 'runtime-partial' : 'runtime-complete', effectMode: 'RESTART_REQUIRED', count: result.agents.length};
   }
 
   if (domainSet.has('settings')) {
@@ -895,8 +905,10 @@ async function handleApply(req) {
 
   for (const op of operations) {
     const full = await assertNoSymlinkOrEscape(hostHome, op.relPath);
+    if (isAgentConfigPath(op.relPath) && !op.remove) assertAgentConfigPortable(op.buf.toString('utf8'));
     if (await pathExists(full)) {
       const oldBuf = await readFile(full);
+      if (isAgentConfigPath(op.relPath)) assertAgentConfigPortable(oldBuf.toString('utf8'));
       origRawMap.set(op.relPath, oldBuf);
       origHashMap.set(op.relPath, sha256(oldBuf));
       if ((Object.hasOwn(op, 'observedHash') && op.observedHash !== sha256(oldBuf)) || (Object.hasOwn(expectedHashes,op.relPath)&&expectedHashes[op.relPath]!==sha256(oldBuf)) || expectedAbsentSet.has(op.relPath)) throw new Error('回滚前文件已变化：' + op.relPath);

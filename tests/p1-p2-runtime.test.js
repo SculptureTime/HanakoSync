@@ -589,3 +589,31 @@ test('backup with missing agent config reports the unrestorable item rather than
   const plan=planFileRestore(local,backup,{domains:['agents']});
   assert.equal(plan.target.agents.length,0);assert.equal(plan.nativeBlocked[0].entityId,'missing');assert.match(plan.nativeBlocked[0].reason,/config.yaml/);
 });
+
+
+test('protected agent config is excluded from collection and cannot be overwritten or imported', async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hanako-agent-local-credential-'));
+  try {
+    const hostHome=join(root,'host'),dataDir=join(root,'app-data');
+    await mkdir(join(hostHome,'agents','a'),{recursive:true});await mkdir(dataDir,{recursive:true});
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    const config=join(hostHome,'agents','a','config.yaml');
+    const protectedYaml='agent:\\n  name: Local\\n  auth: HANA-SECRET-1.fixture-only\\n'.replaceAll('\\n','\n');
+    const portable='agent:\\n  name: Portable\\n'.replaceAll('\\n','\n');
+    await writeFile(config,protectedYaml);
+    await writeFile(join(hostHome,'agents','a','AGENTS.md'),'safe prompt');
+    const ctx=createRealWorkerCtx(dataDir);
+    const col=await runRuntimeCollect(ctx,{hostHome,domains:['agents']});
+    assert.equal(col.domainStatus.agents,'partial');
+    assert.equal(col.agents[0].files['config.yaml'],undefined);
+    assert.equal(col.agents[0].files['AGENTS.md'],'safe prompt');
+    assert.equal(col.agents[0].portableFileScope,undefined);
+    assert(!JSON.stringify(col).includes('fixture-only'));
+    const applyConfig=text=>runRuntimeApply(ctx,{hostHome,domains:['agents'],snapshot:{agents:[{id:'a',files:{'config.yaml':text}}]},reason:'restore-remote'});
+    await assert.rejects(applyConfig(portable),/本机凭据/);
+    assert.equal(await readFile(config,'utf8'),protectedYaml);
+    await writeFile(config,portable);
+    await assert.rejects(applyConfig(protectedYaml),/本机凭据/);
+    assert.equal(await readFile(config,'utf8'),portable);
+  } finally {await rm(root,{recursive:true,force:true});}
+});
