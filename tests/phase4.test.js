@@ -1,3 +1,4 @@
+import {indexedFixture,mockIndexedGithub} from './indexed-fixtures.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,rm} from 'node:fs/promises';
@@ -51,7 +52,7 @@ test('phase4-1: SDK-only agents restore succeeds even when Node FS hostHome is i
       providers: [],
       agents: [{id: 'test-sync-agent', profile: {name: 'Test Agent'}, config: {memory: {token_budget: 12000}}, files: {}}],
     };
-    const env = await seal(cloudSnap, PW);
+    const env = await indexedFixture(cloudSnap, PW);
 
     // Point hostHome at a non-existent path (Node FS incompatible), yet SDK agents restore MUST succeed!
     const prev = await rpc('restore.preview', {envelope: env, password: PW, mode: 'remote', domains: ['agents'], hostHome: join(root, 'does-not-exist')});

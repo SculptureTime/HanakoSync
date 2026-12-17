@@ -1,3 +1,4 @@
+import {indexedFixture,mockIndexedGithub} from './indexed-fixtures.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm,readFile} from 'node:fs/promises';
@@ -61,7 +62,7 @@ test('explicit offline restore RPC routes config-only change through SDK and rep
     await apply({dataDir:root,agents:{list:async()=>({agents:[{id:'a'}]}),config:async()=>({config:{memory:{token_budget:value}}}),updateConfig:async({partial})=>{value=partial.memory.token_budget;return {ok:true};}},routes:{register:async fn=>fn({get:(p,h)=>{routes[p]=h;},post:(p,h)=>{routes[p]=h;}})}});
     const rpc=(method,params)=>routes['/rpc']({req:{json:async()=>({method,params})},json:x=>x});
     const password='test-only-password-123456';
-    const envelope=await seal(make(200),password);
+    const envelope=await indexedFixture(make(200),password);
     const preview=await rpc('restore.preview',{source:'offline',envelope,password,mode:'remote',domains:['agents'],hostHome:join(root,'missing')});
     assert.equal(preview.ok,true);assert.equal(preview.hostCompatible,true);
     assert(preview.items.some(x=>x.id==='restore-agent-config:'+JSON.stringify(['a','memory'])));
@@ -118,13 +119,9 @@ test('sync preview and commit route profile/config-only change through encrypted
   try{
     let value=100,name='Before',writes=0;const routes={};
     const remote=make(200);remote.agents[0].profile={name:'After'};
-    const password='test-only-password-123456',envelope=await seal(remote,password);
-    const state={sha:'sha-1',content:Buffer.from(envelope).toString('base64')};
-    const fetch=async(url,opt)=>{
-      if(!url.includes('/contents/'))return Response.json({private:true,default_branch:'main'});
-      if(opt.method==='PUT'){const body=JSON.parse(opt.body);assert.equal(body.sha,state.sha);state.sha='sha-2';state.content=body.content;return Response.json({content:{sha:state.sha}});}
-      return Response.json({sha:state.sha,type:'file',encoding:'base64',content:state.content,size:state.content.length});
-    };
+    const password='test-only-password-123456',gh=mockIndexedGithub();
+    await gh.seed(remote,password,'sha-1');
+    const fetch=gh.fetch;
     await apply({dataDir:root,network:{fetch},agents:{list:async()=>({agents:[{id:'a'}]}),config:async()=>({config:{memory:{token_budget:value}}}),profile:async()=>({profile:{name}}),updateConfig:async({partial})=>{writes++;value=partial.memory.token_budget;return {ok:true};},update:async(p)=>{writes++;name=p.name;return {ok:true};}},routes:{register:async fn=>fn({get:(p,h)=>{routes[p]=h;},post:(p,h)=>{routes[p]=h;}})}});
     const rpc=(method,params)=>routes['/rpc']({req:{json:async()=>({method,params})},json:x=>x});
     const preview=await rpc('sync.preview',{repo:'owner/sync-repo',token:'fake-token-123456789',password,domains:['agents'],strategy:'remote',hostHome:join(root,'missing')});

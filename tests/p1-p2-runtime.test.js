@@ -1,3 +1,4 @@
+import {indexedFixture,mockIndexedGithub} from './indexed-fixtures.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
@@ -562,7 +563,8 @@ test('actual backup export to independent receiving device via offline and GitHu
       await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify(old));
       let fetches=0;const ctx=createRealWorkerCtx(dataDir);
       ctx.agents={list:async()=>({agents:[]}),profile:async()=>({profile:{}}),config:async()=>({config:{}})};
-      ctx.network={fetch:async(url,opt)=>{fetches++;assert.notEqual(opt.method,'PUT');return url.includes('/contents/')?Response.json({sha:'sha-backup',type:'file',encoding:'base64',content:Buffer.from(exp.envelope).toString('base64'),size:exp.envelope.length}):Response.json({private:true,default_branch:'main'});}};
+      const gh=mockIndexedGithub();gh.seedEnvelope(exp.envelope,'sha-backup');
+      ctx.network={fetch:async(url,opt)=>{fetches++;assert.notEqual(opt.method,'PUT');return gh.fetch(url,opt);}};
       const rpc=await mount(ctx);
       const loaded=source==='offline'?await rpc('restore.inventory',{password,envelope:exp.envelope,hostHome}):await rpc('restore.cloud',{password,repo:'owner/sync-repo',token:'test-token-123456789',hostHome});
       assert.equal(loaded.ok,true,JSON.stringify(loaded));

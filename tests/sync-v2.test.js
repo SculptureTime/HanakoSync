@@ -1,3 +1,4 @@
+import {indexedFixture,mockIndexedGithub} from './indexed-fixtures.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises';
@@ -54,32 +55,7 @@ async function setupFakeHost(prefix, {hostVersion = '1.6.60-beta'} = {}) {
   return {root, hostHome, dataDir};
 }
 
-function createMockGithub() {
-  const state = {sha: null, content: '', puts: 0, failNextPutWithCommit: false};
-  const fetch = async (url, opt) => {
-    if (!url.includes('/contents/')) {
-      return Response.json({private: true, default_branch: 'main'});
-    }
-    if (opt.method === 'PUT') {
-      state.puts++;
-      const body = JSON.parse(opt.body);
-      if ((body.sha ?? null) !== state.sha) {
-        return new Response(null, {status: 409});
-      }
-      state.sha = 'sha-' + state.puts;
-      state.content = body.content;
-      if (state.failNextPutWithCommit) {
-        state.failNextPutWithCommit = false;
-        throw new Error('network timeout after commit');
-      }
-      return Response.json({content: {sha: state.sha}});
-    }
-    return state.sha
-      ? Response.json({sha: state.sha, type: 'file', encoding: 'base64', content: state.content, size: state.content.length})
-      : new Response(null, {status: 404});
-  };
-  return {state, fetch};
-}
+const createMockGithub=mockIndexedGithub;
 
 async function mountApp(dev, {githubFetch, modelsList, busRequest} = {}) {
   const routes = {};
@@ -118,7 +94,7 @@ test('1 & 2. domain isolation: syncing only providers preserves remote other dom
     assert.equal(r2.ok, true);
 
     // Remote snapshot must STILL have Device A's skills & agents intact!
-    const remoteSnap = await openSnapshot(Buffer.from(gh.state.content, 'base64').toString('utf8'), PW);
+    const remoteSnap = await gh.snapshot(PW);
     assert.equal(remoteSnap.skills.length, 1);
     assert.equal(remoteSnap.agents.length, 1);
   } finally {
@@ -289,7 +265,7 @@ test('8 & 9 & 15. transactional rollback on mid-restore failure, crash recovery 
     // 15. Incompatible host version blocks automatic restore (after resolving crashed journal)
     await rpc('journal.resolve', {action: 'dismiss'});
     await writeFile(join(dev.hostHome, 'version.json'), JSON.stringify({version: '2.5.0'}));
-    const env = await seal(cloudSnap, PW);
+    const env = await indexedFixture(cloudSnap, PW);
     const blocked = await rpc('restore', {envelope: env, password: PW, mode: 'remote', confirm: true, hostHome: dev.hostHome});
     assert.equal(blocked.ok, false);
     assert.match(blocked.error, /尚未通过兼容验证|不兼容/);
@@ -298,7 +274,7 @@ test('8 & 9 & 15. transactional rollback on mid-restore failure, crash recovery 
   }
 });
 
-test('10 & 11 & 13 & 16. GitHub upload timeout verification, stale SHA rejection, v1 snapshot restore, and restart persistence', async () => {
+test('10 & 11 & 13 & 16. GitHub upload timeout verification, stale SHA rejection, legacy v1 rejection, and restart persistence', async () => {
   const dev = await setupFakeHost('hanako-net-');
   const gh = createMockGithub();
   try {
@@ -318,7 +294,7 @@ test('10 & 11 & 13 & 16. GitHub upload timeout verification, stale SHA rejection
     assert.equal(staleCommit.ok, false);
     assert.match(staleCommit.error, /SHA 已发生变化/);
 
-    // 13. Legacy v1 snapshot opens and restores cleanly
+    // 13. Legacy v1 backup is explicitly rejected without touching the host.
     const v1Snap = {
       version: 1,
       createdAt: '2026-12-01T00:00:00Z',
@@ -326,9 +302,9 @@ test('10 & 11 & 13 & 16. GitHub upload timeout verification, stale SHA rejection
     };
     const v1Env = await seal(v1Snap, PW);
     const v1Restore = await rpc('restore', {envelope: v1Env, password: PW, mode: 'merge', mergePriority: 'remote', confirm: true, hostHome: dev.hostHome});
-    assert.equal(v1Restore.ok, true);
+    assert.equal(v1Restore.ok, false);
     const modelsAfterV1 = JSON.parse(await readFile(join(dev.hostHome, 'models.json'), 'utf8'));
-    assert.equal(modelsAfterV1.providers.deepseek.apiKey, 'sk-v1-key');
+    assert.equal(modelsAfterV1.providers.deepseek,undefined);
     assert(modelsAfterV1.providers.openai);
 
     // 16. Extension restart preserves encrypted connection & sync base state
@@ -360,7 +336,7 @@ test('regressions 01-09: overwrite preview parity, partial truncation, absentPat
       providers: [{id: 'anthropic', models: ['claude'], modelSpecs: {claude: {id: 'claude', maxTokens: 8192}}, baseUrl: 'https://api.anthropic.example', api: 'anthropic', apiKey: 'sk-cloud'}],
       settings: {'config.json': {format: 'json', data: {theme: 'light'}}},
     };
-    const env = await seal(cloudSnap, PW);
+    const env = await indexedFixture(cloudSnap, PW);
     const rp = await rpc('restore.preview', {envelope: env, password: PW, mode: 'remote', domains: ['providers', 'settings'], hostHome: dev.hostHome});
     assert.equal(rp.ok, true);
     assert.equal(rp.readOnlyChoices, true);
@@ -483,11 +459,10 @@ test('regressions 01-09: overwrite preview parity, partial truncation, absentPat
       ],
       skills: [{id: 'keep-remote-skill', files: {'SKILL.md': 'must keep'}}],
     };
-    gh.state.sha = 'sha-initial';
-    gh.state.content = Buffer.from(await seal(fullRemote, PW)).toString('base64');
+    await gh.seed(fullRemote,PW,'sha-initial');
     const pushRes = await rpc('push', {...CONN, expectedSha: 'sha-initial', domains: ['providers'], hostHome: dev.hostHome});
     assert.equal(pushRes.ok, true);
-    const pushedSnap = await openSnapshot(Buffer.from(gh.state.content, 'base64').toString('utf8'), PW);
+    const pushedSnap = await gh.snapshot(PW);
     assert.deepEqual(pushedSnap.providers.map((p) => p.id), ['openai']);
     assert.equal(pushedSnap.skills[0].id, 'keep-remote-skill');
 
@@ -526,8 +501,7 @@ test('v0.1.10-1: push blocks partial/failed domain from overwriting remote while
       providers: [{id: 'openai', models: ['gpt-4o'], baseUrl: 'https://api.openai.example/v1', api: 'openai-completions'}],
       settings: {'config.json': {format: 'json', data: {theme: 'remote-precious'}}},
     };
-    gh.state.sha = 'sha-rem';
-    gh.state.content = Buffer.from(await seal(remoteFull, PW)).toString('base64');
+    await gh.seed(remoteFull,PW,'sha-rem');
 
     // Corrupt local config.json so settings domain becomes 'failed', while providers is 'complete'
     await writeFile(join(dev.hostHome, 'config.json'), '{broken!');
@@ -536,7 +510,7 @@ test('v0.1.10-1: push blocks partial/failed domain from overwriting remote while
     assert(res.blockedDomains.some((b) => b.domain === 'settings'));
     assert.deepEqual(res.appliedDomains, ['providers']);
 
-    const after = await openSnapshot(Buffer.from(gh.state.content, 'base64').toString('utf8'), PW);
+    const after = await gh.snapshot(PW);
     assert.deepEqual(after.providers[0].models, ['gpt-5']);
     // Remote settings must remain untouched despite being selected!
     assert.equal(after.settings['config.json'].data.theme, 'remote-precious');
@@ -556,7 +530,7 @@ test('v0.1.10-2: cloud restore preserves existing local API Key when remote prov
       domainStatus: {providers: 'complete', agents: 'excluded', roles: 'excluded', settings: 'excluded', skills: 'excluded', extensions: 'excluded', sessions: 'excluded'},
       providers: [{id: 'openai', models: ['gpt-5', 'o3'], baseUrl: 'https://api.openai.example/v1', api: 'openai-completions'}],
     };
-    const env = await seal(cloudNoKey, PW);
+    const env = await indexedFixture(cloudNoKey, PW);
     const res = await rpc('restore', {envelope: env, password: PW, mode: 'remote', domains: ['providers'], confirm: true, hostHome: dev.hostHome});
     assert.equal(res.ok, true);
 
@@ -652,7 +626,7 @@ test('v0.2.10: one-way merge requires explicit strategy and missing fields follo
     const local={version:2,createdAt:'2026-12-14T00:00:00Z',scope:['providers'],domainStatus:{providers:'complete'},
       providers:[{id:'p',baseUrl:'https://example.com/v1',api:'openai-completions',models:['m','local-only'],modelSpecs:{m:{context:32768,image:true,maxOutput:262144}}}]};
     const backup={...local,providers:[{id:'p',baseUrl:'https://example.org/v1',api:'openai-completions',models:['m','backup-only'],modelSpecs:{m:{context:1048576,image:false,reasoning:true}}}]};
-    const env=await seal(backup,PW);
+    const env=await indexedFixture(backup,PW);
     const params={source:'offline',envelope:env,password:PW,mode:'merge',domains:['providers'],hostHome:dev.hostHome};
     const missing=await rpc('restore.preview',params);
     assert.equal(missing.ok,false);
@@ -684,7 +658,7 @@ test('compact pull returns all backed-up credential IDs, not the full envelope o
       {id:'two',models:['m'],baseUrl:'https://two.example',api:'openai',apiKey:'sk-test-two-123'},
       {id:'no-key',models:['m'],baseUrl:'https://none.example',api:'openai'}
     ]};
-    gh.state.sha='sha-compact';gh.state.content=Buffer.from(await seal(snapshot,PW)).toString('base64');
+    await gh.seed(snapshot,PW,'sha-compact');
     const req={...CONN,hostHome:dev.hostHome,domains:['providers'],compact:true,selection:{items:{providers:['two']},keys:['one']}};
     const pulled=await rpc('pull',req);
     assert.equal(pulled.ok,true,pulled.error);assert.equal(pulled.envelope,undefined);assert.equal(typeof pulled.snapshotId,'string');

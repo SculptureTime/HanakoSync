@@ -1,3 +1,4 @@
+import {indexedFixture,mockIndexedGithub} from './indexed-fixtures.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,readFile,rm,writeFile} from 'node:fs/promises';
@@ -138,17 +139,7 @@ test('phase3-3: 3 read-only assistant tools register cleanly, leak zero secrets,
   const registeredTools = [];
   const routes = {};
 
-  let remoteContent = '';
-  const ghFetch = async (url, opt) => {
-    if (!url.includes('/contents/')) {
-      return Response.json({private: true, default_branch: 'main'});
-    }
-    if (opt.method === 'PUT') {
-      remoteContent = JSON.parse(opt.body).content;
-      return Response.json({content: {sha: 'sha-1'}});
-    }
-    return remoteContent ? Response.json({sha: 'sha-1', type: 'file', encoding: 'base64', content: remoteContent, size: remoteContent.length}) : new Response(null, {status: 404});
-  };
+  const gh=mockIndexedGithub(),ghFetch=gh.fetch;
 
   try {
     await apply({
@@ -174,7 +165,7 @@ test('phase3-3: 3 read-only assistant tools register cleanly, leak zero secrets,
       domainStatus: {providers: 'complete', agents: 'excluded', roles: 'excluded', settings: 'excluded', skills: 'excluded', extensions: 'excluded', sessions: 'excluded'},
       providers: [{id: 'openai', models: ['gpt-5', 'o3'], baseUrl: 'https://api.openai.example', api: 'openai', apiKey: 'sk-super-secret-remote-key'}],
     };
-    remoteContent = Buffer.from(await seal(remoteSnap, PW)).toString('base64');
+    await gh.seed(remoteSnap,PW,'sha-1');
 
     for (const tool of registeredTools) {
       const out = await tool.execute({});
@@ -215,17 +206,8 @@ test('phase3-4: legacy fixes (first push filters non-complete, snapshotFingerpri
   await mkdir(hostHome, {recursive: true});
   await mkdir(dataDir, {recursive: true});
   await writeFile(join(hostHome, 'config.json'), '{broken json');
-  let uploadedBase64 = '';
-  const ghFetch = async (url, opt) => {
-    if (!url.includes('/contents/')) {
-      return Response.json({private: true, default_branch: 'main'});
-    }
-    if (opt.method === 'PUT') {
-      uploadedBase64 = JSON.parse(opt.body).content;
-      return Response.json({content: {sha: 'sha-first'}});
-    }
-    return new Response(null, {status: 404});
-  };
+  const gh=mockIndexedGithub(),ghFetch=gh.fetch;
+
   try {
     const routes = {};
     await apply({
@@ -240,7 +222,7 @@ test('phase3-4: legacy fixes (first push filters non-complete, snapshotFingerpri
     assert.equal(pushRes.ok, true);
     assert.deepEqual(pushRes.appliedDomains, ['providers']);
     assert(pushRes.blockedDomains.some((b) => b.domain === 'settings'));
-    const pushedSnap = await openSnapshot(Buffer.from(uploadedBase64, 'base64').toString('utf8'), PW);
+    const pushedSnap = await gh.snapshot(PW);
     assert.equal(pushedSnap.domainStatus.settings, 'excluded');
 
     // 4. verifyModelLoad explicitly marks scope as model-load-only
