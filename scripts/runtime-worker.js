@@ -18,7 +18,7 @@ import {
 } from '../lib/host/adapter.js';
 
 import {collectExtensionInventory,extensionInstallPlan} from '../lib/extension-inventory.js';
-import {parseMcpStore,portableMcpRows,restoreMcpStore,collectMcpCredentialRows,MCP_CONFIG,MCP_KEYS,MCP_KEY_SELECTION} from '../lib/portable-mcp.js';
+import {parseMcpStore,portableMcpRows,restoreMcpStore,collectMcpCredentialRows,MCP_CONFIG,MCP_KEYS,MCP_KEY_SELECTION,portableMcpOptions,portableMcpCoverage,initialMcpStore} from '../lib/portable-mcp.js';
 import {collectLocalPackages} from '../lib/install-packages.js';
 import {createIndexedFileReader} from '../lib/indexed-file-cache.js';
 import {sameInstallation,portableInstallation,configStorePath,isPortableConfigPath,declaredConfigKeys,parseConfigStore,collectPortableConfig,restorePortableConfig} from '../lib/portable-extension-config.js';
@@ -634,15 +634,15 @@ async function handleCollect(req,reader=null) {
       const mcpPath=await assertNoSymlinkOrEscape(hostHome,MCP_REL);
       if(await pathExists(mcpPath)){
         const withKeys=includeKeySet.has(MCP_KEY_SELECTION);
-        const {hash,value}=await readProjected(mcpPath,MAX_TEXT_BYTES,reader,{policy:'mcp-projection-v1',cache:!withKeys,portable:safeProjection,transform:buf=>{
+        const {hash,value}=await readProjected(mcpPath,MAX_TEXT_BYTES,reader,{policy:'mcp-projection-v2',cache:!withKeys,portable:safeProjection,transform:buf=>{
           const parsed=parseMcpStore(buf.toString('utf8')),rows=portableMcpRows(parsed.rows),keys=collectMcpCredentialRows(parsed.rows);
-          return {rows,keyCount:keys.length,total:parsed.rows.length,...(withKeys?{keys}:{})};
+          return {rows,keyCount:keys.length,coverage:portableMcpCoverage(parsed.rows,rows),options:portableMcpOptions(parsed.conf),...(withKeys?{keys}:{})};
         }});
-        mcpKeyCount=value.keyCount;mcpStatus=value.rows.length===value.total?'complete':'partial';
-        result.settings[MCP_CONFIG]={format:'json',coverage:mcpStatus,data:{connectors:value.rows}};
+        mcpKeyCount=value.keyCount;mcpStatus=value.coverage.status;
+        result.settings[MCP_CONFIG]={format:'json',coverage:mcpStatus,data:{connectors:value.rows,options:value.options}};
         if(withKeys&&value.keys?.length)result.settings[MCP_KEYS]={format:'json',coverage:'partial',data:{connectors:value.keys}};
         fileHashes[MCP_REL]=hash;
-        if(value.rows.length!==value.total)warnings.push('部分 MCP 连接器不可移植');
+        if(value.coverage.reasons.length)warnings.push(...value.coverage.reasons.map(x=>'MCP '+x.id+'：'+x.reason));
       }else absentPaths.push(MCP_REL);
     }catch{mcpStatus='unsupported';warnings.push('MCP 配置封存、不可读或结构未验证，未采集');}
     domainStatus.settings ||= 'complete';
@@ -993,19 +993,21 @@ async function handleApply(req) {
       const mcpConfig=snapshot.settings?.[MCP_CONFIG],mcpKeys=snapshot.settings?.[MCP_KEYS];
       if(mcpConfig||mcpKeys){
         const full=await assertNoSymlinkOrEscape(hostHome,MCP_REL);
-        if(!await pathExists(full))skipped.push({domain:'settings',id:MCP_CONFIG,reason:'目标机尚无 MCP 配置，请先在宿主初始化 MCP'});
-        else{
-          const old=await readFile(full);
-          if(old.length>MAX_TEXT_BYTES)throw Error('目标 MCP 配置过大');
+        {
+          const old=await pathExists(full)?await readFile(full):null;
+          if(old&&old.length>MAX_TEXT_BYTES)throw Error('目标 MCP 配置过大');
           let restored;
-          try{restored=restoreMcpStore(old.toString('utf8'),mcpConfig?.data?.connectors??[],{credentialRows:mcpKeys?.data?.connectors??[],includeKeys:req.includeKeys!==false&&!!mcpKeys});}
+          try{
+            if(!old&&!mcpConfig)throw Error('不能仅凭凭据创建连接器');
+            restored=restoreMcpStore(old?old.toString('utf8'):initialMcpStore(),mcpConfig?.data?.connectors??[],{credentialRows:mcpKeys?.data?.connectors??[],includeKeys:req.includeKeys!==false&&!!mcpKeys,options:mcpConfig?.data?.options});
+          }
           catch{skipped.push({domain:'settings',id:MCP_CONFIG,reason:'MCP 配置封存或格式不合法，未写入'});}
           if(restored){
             skipped.push(...restored.skipped.map(x=>({...x,domain:'settings'})));
             if(restored.changed){
               const buf=Buffer.from(JSON.stringify(restored.data,null,2)+'\n');
               if(buf.length>MAX_TEXT_BYTES)throw Error('MCP 配置过大');
-              operations.push({relPath:MCP_REL,buf,binary:false,observedHash:sha256(old),effectMode:'RESTART_REQUIRED'});
+              operations.push({relPath:MCP_REL,buf,binary:false,observedHash:old?sha256(old):null,effectMode:'RESTART_REQUIRED'});
             }
           }
         }

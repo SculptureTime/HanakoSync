@@ -73,3 +73,7 @@ CI：[49953427090](https://github.com/nanaiocom/HanakoSync/actions/runs/49953427
 - 索引 JSON 下载改为增量 UTF-8 与 JSON 解析，不再把全部序列化文本拼接后 JSON.parse。已解析的资源对象、SDK 整体响应与跨域原子事务选择仍须物化；没有官方可信 revision/分页写回契约的部分不承诺恒定内存。真实宿主操作及官方市场打包继续待验收。
 
 - CI #114：161 项测试全部通过（0 失败）；新增历史读取、旧版与明确模型验证范围、增量解密 JSON 测试均通过。修复包版本更新为 v0.2.19，与此前 v0.2.18 本地安装预览区分；仍需针对该新版本实机安装验收。
+
+## 第二阶段 P0：MCP 恢复首批
+
+依据宿主 v1.6.60-beta `core/mcp/manager.ts` 的默认配置、normalizeConnector、normalizeMcpConfig 与 saveConfig：支持新电脑无 MCP 配置文件时创建已验证格式；全局及新增连接器保持关闭，需用户在宿主启用。恢复 deferEnabled / deferThreshold，保留源启用意图，不导入授权、OAuth 或设备路径。修正真实宿主空 auth 占位导致普通 Key 被排除的问题；明确标记不完整连接器，连接器与普通密钥记录独立资源分片。封存配置仍不尝试解密。缺少扩展/角色安装与启用 SDK 能力，不伪造安装登记。

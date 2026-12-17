@@ -866,3 +866,31 @@ test('registered Studio role resources restore and roll back without serializing
     assert.equal(await readFile(path,'utf8'),'old');
   }finally{await rm(root,{recursive:true,force:true});}
 });
+
+test('MCP normalized host placeholders permit ordinary key backup and fresh machine restoration stays disabled',async()=>{
+  const root=await mkdtemp(join(tmpdir(),'hana-mcp-fresh-'));
+  try{
+    const hostHome=join(root,'host'),dataDir=join(root,'sync'),path=join(hostHome,'plugin-data','mcp','config.json');
+    await mkdir(join(hostHome,'plugin-data','mcp'),{recursive:true});await mkdir(dataDir);
+    await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify({catalogVersion:2,providers:{}}));
+    const ctx=createRealWorkerCtx(dataDir);
+    const normalized={mcp:{enabled:true,deferEnabled:false,deferThreshold:24,connectors:[
+      {id:'remote',transport:'remote',url:'https://example.test/mcp',authType:'none',authorizationToken:'',oauthClientId:'',oauthClientSecret:'',oauth:{accessToken:'',refreshToken:'',tokenType:'',expiresAt:0},headers:{'X-API-Key':'test-normalized-ordinary-key','X-Client':'portable'},enabled:true},
+      {id:'stdio',transport:'stdio',command:'npx',args:['-y','example-server'],env:{SERVICE_API_KEY:'test-stdio-ordinary',LOG_LEVEL:'debug'},authType:'none',oauth:{},authorizationToken:'',enabled:true},
+      {id:'oauth',transport:'remote',url:'https://oauth.test/mcp',authType:'oauth',oauth:{accessToken:'test-local-oauth-only'},enabled:false}
+    ]}};
+    await writeFile(path,JSON.stringify(normalized));
+    const backup=await runRuntimeCollect(ctx,{hostHome,domains:['settings'],includeKeys:['@mcp-api-keys']});
+    assert.equal(backup.settings['mcp-credentials.json'].data.connectors.length,2);
+    assert.equal(backup.settings['mcp-connectors.json'].coverage,'partial');
+    assert.deepEqual(backup.settings['mcp-connectors.json'].data.options,{enabled:true,deferEnabled:false,deferThreshold:24});
+    assert(!JSON.stringify(backup.settings).includes('test-local-oauth-only'));
+    await rm(path);
+    const res=await runRuntimeApply(ctx,{hostHome,domains:['settings'],snapshot:{settings:backup.settings},reason:'restore-remote',includeKeys:true,expectedAbsent:[ 'plugin-data/mcp/config.json' ]});
+    const next=JSON.parse(await readFile(path,'utf8')).mcp;
+    assert.equal(next.enabled,false);assert.equal(next.deferEnabled,false);assert.equal(next.deferThreshold,24);
+    assert.ok(next.connectors.every(x=>x.enabled===false));assert.equal(next.connectors[0].headers['X-API-Key'],'test-normalized-ordinary-key');assert.equal(next.connectors[1].env.SERVICE_API_KEY,'test-stdio-ordinary');
+    assert.equal(next.connectors[2].oauth,undefined);assert(res.restartRequired);
+    await runRuntimeRollback(ctx,{hostHome,backupId:res.backupId});await assert.rejects(readFile(path),{code:'ENOENT'});
+  }finally{await rm(root,{recursive:true,force:true});}
+});
