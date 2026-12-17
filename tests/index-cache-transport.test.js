@@ -77,3 +77,14 @@ test('old repository is rejected by indexed entry, without modifying data',async
   await assert.rejects(api.readIndexRoot(),/旧版备份/);
   assert.ok(requests.every(x=>x.method==='GET'));
 });
+
+test('project object transport isolates scoped paths and rejects traversal',async()=>{
+  const {api,files,requests}=mockGit(),id='a'.repeat(64),scope='extensions/'+'b'.repeat(64)+'/indexes';
+  assert.equal(await api.putIndexObject(id,'ciphertext',scope),true);
+  assert.equal(await api.readIndexObject(id,scope),'ciphertext');
+  assert.ok(files.has(scope+'/'+id.slice(0,2)+'/'+id+'.enc'));
+  assert.equal(await api.putIndexObject(id,'ciphertext',scope),false);
+  const before=requests.length;
+  await assert.rejects(api.putIndexObject(id,'ciphertext','extensions/../objects'),/路径无效/);
+  assert.equal(requests.length,before);
+});
