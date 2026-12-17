@@ -21,9 +21,11 @@ test('framed stream rejects missing terminal, reordered, modified, wrong directi
     await writeFramedJson(path,{value:'secret-marker'.repeat(100000)},key,'job:response');
     const raw=await readFile(path);assert.equal(raw.includes('secret-marker'),false);
     await assert.rejects(readFramedJson(path,key,'job:request'));
-    const header=Buffer.from('HANAKO-FRAMED-JSON-2\n').length,len=32+raw.readUInt32BE(header),second=header+len,len2=32+raw.readUInt32BE(second);
+    const header=Buffer.from('HANAKO-FRAMED-JSON-3\n').length+16,len=32+raw.readUInt32BE(header),second=header+len,len2=32+raw.readUInt32BE(second);
     const variants=[raw.subarray(0,-32),Buffer.concat([raw,Buffer.from([0])]),Buffer.concat([raw.subarray(0,header),raw.subarray(second,second+len2),raw.subarray(header,second),raw.subarray(second+len2)])];
     const corrupt=Buffer.from(raw);corrupt[header+40]^=1;variants.push(corrupt);
+    await writeFramedJson(path,{value:'other--marker'.repeat(100000)},key,'job:response');const other=await readFile(path),otherLen=32+other.readUInt32BE(header);
+    variants.push(Buffer.concat([raw.subarray(0,header),other.subarray(header,header+otherLen),raw.subarray(header+len)]),Buffer.concat([raw.subarray(0,-32),other.subarray(-32)]));
     for(const v of variants){await writeFile(path,v);await assert.rejects(readFramedJson(path,key,'job:response'));}
     const cyclic={};cyclic.x=cyclic;await assert.rejects(writeFramedJson(path,cyclic,key,'job:response'));assert.deepEqual(await readdir(dir),['data.enc']);
   }finally{key.fill(0);await rm(dir,{recursive:true,force:true});}
