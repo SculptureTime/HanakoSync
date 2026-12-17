@@ -595,7 +595,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.19'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.20'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -1356,7 +1356,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.19',
+            version: '0.2.20',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,
