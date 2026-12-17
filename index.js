@@ -755,6 +755,7 @@ export async function apply(ctx) {
       return {cleared: true};
     });
 
+    route('index.audit',async b=>indexed.audit(b));
     route('journal.status', async () => await journal.checkRecovery());
     route('journal.resolve', async (b) => {
       const cur = await journal.read();
@@ -880,7 +881,7 @@ export async function apply(ctx) {
       const catalog=comparison.catalog,envelope=await indexed.remember(r);
       const credentialProviders=catalog.summary.providers.filter(p=>p.hasKey&&!p.isOAuth).map(p=>({id:p.id}));
       const view=b.compact===true?{...rememberOnline(envelope,catalog.snapshot),credentialProviders}:{envelope,credentialProviders};
-      return {exists:true,sha:r.sha,...view,snapshot:selectedCatalogSummary(catalog,b.selection,domains),diff:comparison.diff,domainDiff:comparison.domainDiff,
+      return {exists:true,sha:r.sha,...view,snapshot:selectedCatalogSummary(catalog,b.selection,domains),diff:comparison.diff,domainDiff:comparison.domainDiff,indexMetrics:comparison.metrics,
         extensionPlan:domains.includes('extensions')?extensionInstallPlan(projectSelection(local,b.selection).extensions,projectSelection(catalog.snapshot,b.selection).extensions):[]};
     });
 
