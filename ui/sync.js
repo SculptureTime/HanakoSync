@@ -148,7 +148,8 @@ for (const id of ['repo', 'token', 'password']) {
     connectionEdited = true;
     updateConnectionBanner();
     invalidate();
-    if ($('restore-source').value === 'cloud') resetSource();
+    if ($('restore-source').value === 'cloud') {historySource=null;resetSource();}
+    setSelectOptions($('cloud-history-list'),[],'请重新读取历史');cloudHistoryPage=1;cloudHistoryMore=false;updateButtons();
   });
 }
 updateConnectionBanner();
@@ -1120,6 +1121,11 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+bind('verify-model-load',async()=>{
+  const r=await req('sync.verifyModelLoad',{repo:inputs().repo});
+  const label=r.message||(r.modelLoadVerified?'所检查模型已出现在宿主可用列表':r.modelLoadStatus==='user_acknowledged'?'已人工确认，未证明全部模型已加载':'暂无待验证的模型');
+  $('model-verify-result').textContent=[label,r.note,...(r.missingModels||[])].filter(Boolean).join('\n');
+});
 bind('index-audit',async()=>{
   if(!(await feedback.ask({title:'检查 GitHub 备份完整性',message:'将重新读取当前备份引用的加密索引、资源及安装包分片，可能产生较多网络请求；不会修改或删除备份和宿主配置。',acceptLabel:'开始检查'})))return;
   const r=await req('index.audit',inputs());
@@ -1174,14 +1180,7 @@ const bootstrap = ready.then(async () => {
       }
       maskPassword();
       updateConnectionBanner();
-      try {
-        const vr = await bridge.invoke('sync.verifyRestart', {repo: r.connection.repo});
-        if (vr.pending && !vr.verified && !unloading) {
-          toast(vr.message || '上次写入的配置尚未在宿主生效，建议重启宿主', 'info');
-        }
-      } catch {
-        // 忽略启动期重启验证异常
-      }
+      // Model availability is a manual read-only check, not a startup alert.
     }
   } catch (e) {
     if (!unloading) {

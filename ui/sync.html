@@ -421,6 +421,7 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
           <div class="sub-details-body">
             <div class="btn-row">
               <button id="diagnostics" type="button">运行只读自检</button>
+              <button id="verify-model-load" type="button">验证模型加载</button>
               <button id="index-audit" type="button">检查 GitHub 备份完整性</button>
               <button id="probe-runtime" type="button" class="primary">运行受管脚本探测（P0）</button>
               <button id="probe-resources" type="button">运行 ResourceIO 最小化验证</button>
@@ -428,7 +429,8 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
             <label style="margin:0">独立空白测试目录（可选，不填仅测 dataDir）
               <input id="probe-dir" placeholder="例如 D:/tmp/hanako-probe（禁止填 .hanako）" autocomplete="off" style="margin-top:5px">
             </label>
-            <pre id="diagnostic-result" class="output-box" data-empty="只读自检不读取 API Key、不联网、不修改宿主配置"></pre>
+            <pre id="model-verify-result" class="output-box" data-empty="按需检查模型是否出现在宿主可用列表"></pre>
+             <pre id="diagnostic-result" class="output-box" data-empty="只读自检不读取 API Key、不联网、不修改宿主配置"></pre>
           </div>
         </details>
       </div>

@@ -117,3 +117,5 @@ test('audit reports damaged objects through the UI bridge without marking RPC fa
 });
 
 test('history distinguishes offline backups, cloud history, and local rollback points',()=>{const html=read('ui/sync.html'),js=read('ui/sync.js');for(const id of ['offline-history-list','cloud-history-list','backup-list','open-offline-history','open-cloud-history'])assert(html.includes('id="'+id+'"'));assert(js.includes("req('restore.history'"));assert(js.includes("req('backups.cloud.list'"));assert(js.includes("btn.dataset.tab==='history'"));});
+
+test('model availability is checked explicitly, never on page entry',()=>{const js=read('ui/sync.js');assert(!js.includes("bridge.invoke('sync.verifyRestart'"));assert(js.includes("bind('verify-model-load'"));assert(read('ui/sync.html').includes('id="model-verify-result"'));});

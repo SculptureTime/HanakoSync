@@ -570,7 +570,7 @@ test('v0.1.10-4: sync.verifyRestart detects unloaded models and clears pendingRe
     await baseStore.save(CONN.repo, 'sha-1', {
       version: 2,
       createdAt: '2026-12-14T00:00:00Z',
-      providers: [{id: 'openai', models: ['gpt-5', 'o3'], baseUrl: 'https://api.openai.example/v1', api: 'openai'}],
+      providers: [{id: 'openai', models: ['gpt-5', 'o3','disabled'],modelSpecs:{disabled:{enabled:false}}, baseUrl: 'https://api.openai.example/v1', api: 'openai'},{id:'off',models:['m'],extra:{enabled:false}},{id:'codex',models:['m'],extra:{authType:'oauth'}}],
     }, {pendingRestartVerification: true});
 
     let liveModels = [{provider: 'openai', id: 'gpt-5'}];
@@ -579,7 +579,7 @@ test('v0.1.10-4: sync.verifyRestart detects unloaded models and clears pendingRe
     const v1 = await rpc('sync.verifyRestart', {repo: CONN.repo});
     assert.equal(v1.ok, true);
     assert.equal(v1.verified, false);
-    assert.deepEqual(v1.missingModels, ['openai/o3']);
+    assert.deepEqual(v1.missingModels, ['openai/o3']);assert.equal(v1.legacyScope,true);
 
     // Simulate host restart loading the new model
     liveModels = [{provider: 'openai', id: 'gpt-5'}, {provider: 'openai', id: 'o3'}];
@@ -669,5 +669,16 @@ test('compact pull returns all backed-up credential IDs, not the full envelope o
     const second=await rpc('pull',req);assert.equal(second.ok,true);
     const expired=await rpc('reveal',{snapshotId:pulled.snapshotId,password:PW,id:'two',confirm:true});assert.equal(expired.ok,false);
     const wrong=await rpc('pull',{...req,password:'incorrect-password-1234'});assert.equal(wrong.ok,false);assert.match(wrong.error,/解密快照/);
+  }finally{await rm(dev.root,{recursive:true,force:true});}
+});
+
+test('model verification uses explicit written model identities, not the whole base snapshot',async()=>{
+  const dev=await setupFakeHost('hanako-written-model-');
+  try{
+    const store=createSyncStateStore(dev.dataDir);
+    await store.save(CONN.repo,'sha-1',{providers:[{id:'p',models:['new','not-available','unrelated']}]},{modelLoadStatus:'unverified',expectedModels:[{provider:'p',id:'new'}]});
+    const rpc=await mountApp(dev,{modelsList:async()=>({models:[{provider:'p',id:'new'}]})});
+    const r=await rpc('sync.verifyModelLoad',{repo:CONN.repo});assert.equal(r.modelLoadVerified,true);assert.equal(r.expectedCount,1);assert.deepEqual(r.missingModels,[]);
+    assert.equal((await store.load(CONN.repo)).modelLoadStatus,'verified');
   }finally{await rm(dev.root,{recursive:true,force:true});}
 });

@@ -235,6 +235,18 @@ export async function apply(ctx) {
     };
   }
 
+  function runnableModelPairs(snapshot){
+    const result=[];
+    for(const p of snapshot?.providers||[]){
+      if(p.enabled===false||p.extra?.enabled===false||p.isOAuth||/oauth|codex/i.test(p.id)||p.extra?.authType==='oauth')continue;
+      for(const id of p.models||[])if(p.modelSpecs?.[id]?.enabled!==false)result.push({provider:p.id,id});
+    }
+    return result;
+  }
+  function newlyExpectedModels(local,target){
+    const before=new Set(runnableModelPairs(local).map(x=>JSON.stringify([x.provider,x.id])));
+    return runnableModelPairs(target).filter(x=>!before.has(JSON.stringify([x.provider,x.id])));
+  }
   async function executeSyncCore(b, {expectedShaOverride = undefined, expectedLocalFp = null, decisions = {}, preparedPackages = null} = {}) {
     await assertNoPendingRecovery();
     const strategy = ['manual', 'local', 'remote'].includes(b.strategy) ? b.strategy : 'manual';
@@ -265,7 +277,7 @@ export async function apply(ctx) {
     if(mergeResult.remoteWriteNeeded)validateSnapshot(mergeResult.remoteTarget);
     // Upload/verify immutable package objects before any host write or root CAS.
     if(mergeResult.remoteWriteNeeded)await publishPackages(mergeResult.remoteTarget,remoteSnapshot,b,gh);
-    let restoreReport = null;
+    let restoreReport = null,expectedModels=[];
     if (mergeResult.localWriteNeeded) {
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
       const writableCheck = domainsWritableOnHost(compatibility, mergeResult.localWritableDomains);
@@ -273,6 +285,7 @@ export async function apply(ctx) {
         throw new SyncError(writableCheck.reason);
       }
       const target=selectedWriteTarget(mergeResult.localTarget,localSnapshot,b.selection);
+      if(mergeResult.localWritableDomains.includes('providers'))expectedModels=newlyExpectedModels(localSnapshot,target);
       const nativePlan=planNativeAgentSync(projectSelection(localSnapshot,b.selection),projectSelection(mergeResult.localTarget,b.selection),compatibility.domainCapabilities?.agents,mergeResult.localWritableDomains);
       if(nativePlan?.blocked||(nativePlan?.mixed&&!(nativePlan.mixedEligible&&mixedAgentRestoreAvailable(compatibility,mergeResult.localWritableDomains))))throw new SyncError(nativePlan.reason+'，未执行任何写入');
       if(nativePlan)target.agents=nativePlan.mixed?nativePlan.fileTarget:[];
@@ -349,10 +362,19 @@ export async function apply(ctx) {
 
     // 仅当本地与远端均验证通过后才更新分域基准；区分四态 modelLoadStatus
     if (remoteVerified && (!restoreReport || restoreReport.sdkVerified !== false)) {
-      const nextModelLoadStatus = restoreReport?.restartRecommended ? 'unverified' : 'not_required';
+      // Other domains may need a restart, but cannot make model loading pending.
+      // Preserve an outstanding model check if this transaction only uploads.
+      const didWriteProviders=restoreReport?.restartRecommended&&mergeResult.localWritableDomains.includes('providers')&&
+        (Array.isArray(restoreReport.runtimeApplied)?restoreReport.runtimeApplied.includes('providers'):Number(restoreReport.applied?.providers)>0);
+      let pendingModels=didWriteProviders?expectedModels:[];
+      if(baseState?.modelLoadStatus==='unverified'&&Array.isArray(baseState.expectedModels)){
+        const eligible=new Set(runnableModelPairs(mergeResult.localTarget).map(x=>JSON.stringify([x.provider,x.id])));
+        pendingModels=[...new Map([...pendingModels,...baseState.expectedModels.filter(x=>eligible.has(JSON.stringify([x.provider,x.id])))].map(x=>[JSON.stringify([x.provider,x.id]),x])).values()];
+      }
+      const nextModelLoadStatus=pendingModels.length?'unverified':'not_required';
       await syncState.save(b.repo, nextSha, mergeResult.baseTarget, {
         pendingRestartVerification: nextModelLoadStatus === 'unverified',
-        modelLoadStatus: nextModelLoadStatus,
+        modelLoadStatus: nextModelLoadStatus,expectedModels:pendingModels,
         indexSalt:nextSource?.root.salt||null,
       });
       await journal.write({
@@ -831,7 +853,7 @@ export async function apply(ctx) {
       return {envelope:source.envelope,...await describeRestoreSource(source.catalog.snapshot,b,false,source.catalog)};
     });
     route('restore.cloud',async b=>{
-      const remote=await indexed.cloud(b);
+      const remote=b.historyCommit?await indexed.cloudAt(b):await indexed.cloud(b);
       if(!remote)throw new SyncError('GitHub 仓库暂无备份');
       const catalog=await indexed.catalog(remote,b.password);
       return {envelope:await indexed.remember(remote),sha:remote.sha,...await describeRestoreSource(catalog.snapshot,b,true,catalog,remote.transport)};
@@ -1048,7 +1070,7 @@ export async function apply(ctx) {
       }
       const storedStatus = state.modelLoadStatus || (state.pendingRestartVerification ? 'unverified' : 'not_required');
       if (b.acknowledge === true) {
-        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false, modelLoadStatus: 'user_acknowledged',indexSalt:state.indexSalt});
+        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false, modelLoadStatus: 'user_acknowledged',indexSalt:state.indexSalt,expectedModels:state.expectedModels});
         return {
           ...baseMeta,
           pending: false,
@@ -1068,29 +1090,26 @@ export async function apply(ctx) {
       if (storedStatus === 'verified') {
         return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, modelLoadStatus: 'verified', missingModels: []};
       }
-      const live = await listModels(ctx);
-      const liveSet = new Set((live?.models || []).map((m) => String(m?.provider || '') + '/' + String(m?.id || '')));
-      const missingModels = [];
-      for (const p of state.snapshot?.providers || []) {
-        for (const mid of p.models || []) {
-          const key = p.id + '/' + mid;
-          if (!liveSet.has(key)) {
-            missingModels.push(key);
-          }
-        }
-      }
+      const live=await listModels(ctx);
+      if(!Array.isArray(live?.models))throw new SyncError('宿主模型目录返回格式不兼容，无法确认加载状态');
+      const liveSet=new Set(live.models.filter(m=>typeof m?.provider==='string'&&typeof m?.id==='string').map(m=>JSON.stringify([m.provider,m.id])));
+      const legacyScope=!Array.isArray(state.expectedModels);
+      const expected=legacyScope?runnableModelPairs(state.snapshot):state.expectedModels;
+      const missingModels=expected.filter(x=>!liveSet.has(JSON.stringify([x.provider,x.id]))).map(x=>x.provider+'/'+x.id);
+      const scopeMeta={legacyScope,expectedCount:expected.length};
+      if(!expected.length)return {...baseMeta,...scopeMeta,pending:false,verified:false,modelLoadVerified:false,modelLoadStatus:'not_required',missingModels:[],message:'没有需验证的启用模型；其他配置是否生效需在宿主确认'};
       if (missingModels.length === 0) {
-        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false, modelLoadStatus: 'verified',indexSalt:state.indexSalt});
-        return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, modelLoadStatus: 'verified', missingModels: []};
+        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false, modelLoadStatus: 'verified',indexSalt:state.indexSalt,expectedModels:state.expectedModels});
+        return {...baseMeta,...scopeMeta, pending: false, verified: true, modelLoadVerified: true, modelLoadStatus: 'verified', missingModels: []};
       }
       return {
-        ...baseMeta,
+        ...baseMeta,...scopeMeta,
         pending: true,
         verified: false,
         modelLoadVerified: false,
         modelLoadStatus: 'unverified',
         missingModels,
-        message: '模型加载验证未通过：宿主尚未加载全部模型（缺失 ' + missingModels.length + ' 项），请重启宿主后再验证',
+        message: (legacyScope?'旧同步基准中有':'本次写入后仍有')+missingModels.length+' 项启用模型未出现在宿主可用列表；不代表配置文件丢失。请检查供应商凭据、启用状态及宿主重启情况。',
       };
     }
 
