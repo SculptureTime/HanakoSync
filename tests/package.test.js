@@ -115,3 +115,5 @@ test('audit reports damaged objects through the UI bridge without marking RPC fa
   const response={ok:true,...await handler({})};assert.equal(response.ok,true);assert.equal(response.integrityOk,false);assert.equal(response.issues[0].id,'damaged');
   assert(read('ui/sync.js').includes('r.integrityOk&&r.issues?.length===0'));
 });
+
+test('history distinguishes offline backups, cloud history, and local rollback points',()=>{const html=read('ui/sync.html'),js=read('ui/sync.js');for(const id of ['offline-history-list','cloud-history-list','backup-list','open-offline-history','open-cloud-history'])assert(html.includes('id="'+id+'"'));assert(js.includes("req('restore.history'"));assert(js.includes("req('backups.cloud.list'"));assert(js.includes("btn.dataset.tab==='history'"));});

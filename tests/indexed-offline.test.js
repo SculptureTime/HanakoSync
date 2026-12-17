@@ -12,7 +12,7 @@ test('offline V4 copy is portable, rejects legacy/tampered files, no network',as
   const a=await mkdtemp(join(tmpdir(),'hs-off-a-')),b=await mkdtemp(join(tmpdir(),'hs-off-b-'));let imported;
   try{
     const snap=emptyIndexedSnapshot();snap.scope=['agents'];snap.domainStatus.agents='complete';snap.agents=[{id:'a',files:{'AGENTS.md':'private-content'}}];
-    const backup=await exportIndexedOffline(a,snap,pw);assert.ok(backup.envelope.startsWith(OFFLINE_INDEX_MAGIC));assert.equal(backup.offlineFile,null);assert.ok(!backup.envelope.includes('private-content'));
+    const backup=await exportIndexedOffline(a,snap,pw);assert.ok(backup.envelope.startsWith(OFFLINE_INDEX_MAGIC));assert.ok(backup.offlineFile);assert.equal(await readFile(backup.offlineFile,'utf8'),backup.envelope);assert.ok(!backup.envelope.includes('private-content'));
     imported=await importIndexedEnvelope(b,backup.envelope,pw);
     assert.deepEqual((await withIndexedRepository(imported.transport,pw,r=>readIndexedSnapshot(r))).agents,snap.agents);
     await assert.rejects(importIndexedEnvelope(b,backup.envelope,'incorrect-password-123456'));

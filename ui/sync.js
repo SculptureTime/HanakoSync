@@ -20,6 +20,7 @@ let visibilityEpoch = 0;
 let connectionEdited = false;
 let unloading = false;
 let recoveryBlocked = false;
+let historySource=null,cloudHistoryPage=1,cloudHistoryMore=false;
 
 const toast = (m, t = 'info') => feedback.toast(m, t);
 
@@ -60,6 +61,10 @@ function updateButtons() {
   $('export').disabled = busy || !sourceState || !hasSelectedSource || $('restore-source').value !== 'backup';
   $('source-all').disabled = $('source-none').disabled = busy || !sourceState;
   $('restore-backup').disabled = busy || !$('backup-list').value;
+  if($('open-offline-history'))$('open-offline-history').disabled=busy||!$('offline-history-list').value;
+  if($('open-cloud-history'))$('open-cloud-history').disabled=busy||!$('cloud-history-list').value;
+  if($('cloud-history-prev'))$('cloud-history-prev').disabled=busy||cloudHistoryPage<=1;
+  if($('cloud-history-next'))$('cloud-history-next').disabled=busy||!cloudHistoryMore;
 }
 
 function invalidate() {
@@ -126,7 +131,7 @@ function switchSettingsSubtab(subId) {
 }
 
 for (const btn of document.querySelectorAll('.nav-tab')) {
-  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  btn.addEventListener('click', () => {switchTab(btn.dataset.tab);if(btn.dataset.tab==='history')refreshBackupsList().catch(e=>toast(e.message,'danger'));});
 }
 for (const btn of document.querySelectorAll('.sub-tab')) {
   btn.addEventListener('click', () => switchSettingsSubtab(btn.dataset.subtab));
@@ -149,9 +154,9 @@ for (const id of ['repo', 'token', 'password']) {
 updateConnectionBanner();
 
 $('envelope').addEventListener('input', () => {
-  if ($('restore-source').value === 'offline') resetSource();
+  if ($('restore-source').value === 'offline') {historySource=null;resetSource();}
 });
-$('offline-package-file').addEventListener('change',()=>{if($('restore-source').value==='offline')resetSource();});
+$('offline-package-file').addEventListener('change',()=>{if($('restore-source').value==='offline'){historySource=null;resetSource();}});
 $('offline-password').addEventListener('input', () => {
   if ($('restore-source').value !== 'cloud') resetSource();
 });
@@ -175,7 +180,7 @@ function updateSourceUi() {
   $('source-note').textContent=mode==='cloud'?'使用 GitHub 连接单向恢复，不修改云端快照。':mode==='offline'?'仅使用填写的密文和离线密码，不访问 GitHub。':'只读取本地并生成密文，不访问 GitHub。';
   resetSource();
 }
-$('restore-source').addEventListener('change',updateSourceUi);
+$('restore-source').addEventListener('change',()=>{historySource=null;updateSourceUi();});
 function renderPackageRecovery(r){
   document.getElementById('package-recovery')?.remove();
   if(!r.packages?.length)return;
@@ -707,8 +712,21 @@ function askPlanConfirmation({title, subtitle, counts, items, acceptLabel = '确
 
 async function refreshBackupsList() {
   const r = await req('backups.list');
-  setSelectOptions($('backup-list'), (r.backups || []).map((b) => new Option(b.createdAt + ' · ' + b.reason + '（' + (b.nativeAgentCount ? b.nativeAgentCount + ' 助手原生配置' : b.fileCount + ' 文件') + '）', b.id)), '暂无历史备份');
+  setSelectOptions($('backup-list'), (r.backups || []).map((b) => new Option(b.createdAt + ' · ' + b.reason + '（' + (b.nativeAgentCount ? b.nativeAgentCount + ' 助手原生配置' : b.fileCount + ' 文件') + '）', b.id)), '暂无回滚点');
+  setSelectOptions($('offline-history-list'),(r.offlineBackups||[]).map(b=>new Option(b.createdAt+' · '+(b.size/1024/1024).toFixed(2)+' MiB · '+b.id,b.id)),'暂无本地离线备份');
   updateButtons();
+}
+async function refreshCloudHistory(page=1){
+  const r=await req('backups.cloud.list',{...inputs(),page});
+  cloudHistoryPage=r.page;cloudHistoryMore=r.hasMore;
+  setSelectOptions($('cloud-history-list'),(r.items||[]).map(b=>new Option((b.createdAt||'未知时间')+' · '+b.id.slice(0,10),b.id)),'暂无此页 GitHub 备份');
+  $('cloud-history-page').textContent='第 '+r.page+' 页';updateButtons();
+}
+function openHistory(mode,id){
+  if(!id)throw Error('请先选择备份');
+  historySource={mode,id};$('restore-source').value=mode;updateSourceUi();switchTab('restore');
+  $('source-note').textContent=mode==='offline'?'已选择本地加密备份：'+id+'，请输入离线密码后读取。':'已选择 GitHub 历史提交：'+id.slice(0,12)+'，点击读取备份。';
+  $('source-load').textContent='读取所选历史备份';
 }
 
 const operationLabels = {
@@ -781,13 +799,15 @@ bind('source-load',async()=>{
   resetSource();
   let r;
   if(mode==='backup')r=await req('list',{domains:domainIds});
+  else if(mode==='offline'&&historySource?.mode==='offline')r=await req('restore.history',{backupId:historySource.id,password:$('offline-password').value});
   else if(mode==='offline'){
     const password=$('offline-password').value,file=$('offline-package-file').files?.[0];
     const envelope=file?await importOfflineFile(file,password):$('envelope').value.trim();
     if(!envelope)throw Error('请先选择离线备份文件或粘贴密文');
     r=await req('restore.inventory',{envelope,password});
     r.envelope ||= envelope;
-  }else r=await req('restore.cloud',inputs());
+  }else if(historySource?.mode==='cloud')r=await req('restore.cloud',{...inputs(),historyCommit:historySource.id});
+  else r=await req('restore.cloud',inputs());
   sourceState={...r,mode};
   renderSourceInventory(r);
   renderPackageRecovery(r);
@@ -802,7 +822,8 @@ bind('export',async()=>{
   const r=await req('export',{...selected,password:$('offline-password').value});
   $('envelope').value=r.envelope||'';
   $('restore-result').textContent=formatDomains(r.snapshot.domains)+(r.packages?.length?'\n安装包：'+r.packages.map(x=>x.id+' / '+x.package.mode).join('、'):'')+packageVolumeNote(r.packageVolume)+(r.offlineFile?'\n完整离线备份文件（请复制到安全位置）：'+r.offlineFile:'');
-  toast(r.offlineFile?'完整加密备份文件已保存':'离线加密备份已生成，请复制保存密文','success');
+  await refreshBackupsList().catch(()=>{});
+  toast('离线加密备份已保存至历史记录','success');
 });
 
 bind('auto-restore',async()=>{
@@ -988,6 +1009,12 @@ bind('refresh-backups', async () => {
   toast('已刷新历史加密备份列表', 'success');
 });
 
+bind('refresh-cloud-history',()=>refreshCloudHistory(1));
+bind('cloud-history-prev',()=>refreshCloudHistory(cloudHistoryPage-1));
+bind('cloud-history-next',()=>refreshCloudHistory(cloudHistoryPage+1));
+bind('open-offline-history',async()=>openHistory('offline',$('offline-history-list').value));
+bind('open-cloud-history',async()=>openHistory('cloud',$('cloud-history-list').value));
+for(const id of ['backup-list','offline-history-list','cloud-history-list'])$(id).addEventListener('change',updateButtons);
 bind('restore-backup', async () => {
   const backupId = $('backup-list').value;
   if (!backupId) {

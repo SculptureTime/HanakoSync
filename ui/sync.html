@@ -340,16 +340,27 @@ textarea{height:84px;resize:vertical;min-height:56px;max-height:220px}
     <div class="single-col">
       <section class="setting-group">
         <div class="card-head">
-          <h2>历史加密备份</h2>
+          <h2>本地事务回滚点</h2>
           <div class="btn-row">
-            <button id="refresh-backups" type="button">刷新历史备份</button>
-            <button id="restore-backup" type="button" class="primary" disabled>恢复到指定备份</button>
+            <button id="refresh-backups" type="button">刷新本地记录</button>
+            <button id="restore-backup" type="button" class="primary" disabled>回滚到指定状态</button>
           </div>
         </div>
-        <p class="history-tip">每次执行写回或恢复前，系统会在本机私有目录自动保留最近 5 份加密回滚点，异常时可一键回退。</p>
-        <label style="margin:0">选择历史备份
-          <select id="backup-list" style="margin-top:5px" disabled><option value="">暂无历史备份</option></select>
+        <p class="history-tip">仅在修改宿主配置前创建，最近 5 份。用于撤销写入，不是主动备份。</p>
+        <label style="margin:0">选择回滚点
+          <select id="backup-list" style="margin-top:5px" disabled><option value="">暂无回滚点</option></select>
         </label>
+      </section>
+      <section class="setting-group">
+        <div class="card-head"><h2>本地离线备份</h2><button id="open-offline-history" type="button" disabled>选择并恢复</button></div>
+        <p class="history-tip">主动生成的 .hspkg 加密文件保存在扩展私有目录，不占用 5 个回滚点。卸载扩展前请另行复制保存。</p>
+        <select id="offline-history-list" disabled><option value="">暂无本地离线备份</option></select>
+      </section>
+      <section class="setting-group">
+        <div class="card-head"><h2>GitHub 备份历史</h2><div class="btn-row"><button id="refresh-cloud-history" type="button">读取历史</button><button id="open-cloud-history" type="button" disabled>选择并恢复</button></div></div>
+        <p class="history-tip">按 manifest.json 的提交历史读取；仅下载，不修改远端。每页 30 条。</p>
+        <select id="cloud-history-list" disabled><option value="">点击读取历史</option></select>
+        <div class="btn-row"><button id="cloud-history-prev" type="button" disabled>上一页</button><small id="cloud-history-page">第 1 页</small><button id="cloud-history-next" type="button" disabled>下一页</button></div>
       </section>
     </div>
   </div>

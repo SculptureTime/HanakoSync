@@ -775,7 +775,8 @@ export async function apply(ctx) {
       return {resolved: true};
     });
 
-    route('backups.list', async () => ({backups: await backupStore.list()}));
+    route('backups.list', async () => ({backups: await backupStore.list(),offlineBackups:await indexed.localHistory()}));
+    route('backups.cloud.list',b=>indexed.cloudHistory(b));
     route('backups.restore', async (b) => {
       if (b.confirm !== true) {
         throw new SyncError('需明确确认后才能从历史备份恢复');
@@ -811,13 +812,13 @@ export async function apply(ctx) {
       return {snapshot: summary(r), diff: diff(l, r), domainDiff: diffDomains(l, r)};
     });
 
-    async function describeRestoreSource(s,b,cloud=false,catalog=null) {
+    async function describeRestoreSource(s,b,cloud=false,catalog=null,remoteTransport=null) {
       const {compatibility}=await getHostAdapter(ctx,{hostHome:b.hostHome,dataDir:ctx.dataDir});
       let packageSourceId=null,packages=[];
       if(s.extensions?.length){
         const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions'],hostHome:b.hostHome});
         packages=packagePlan(local,s);
-        packageSources.clear();packageSourceId=randomUUID();packageSources.set(packageSourceId,{snapshot:{extensions:s.extensions},password:b.password,remote:cloud?github(b):null,expires:Date.now()+30*60*1000});
+        packageSources.clear();packageSourceId=randomUUID();packageSources.set(packageSourceId,{snapshot:{extensions:s.extensions},password:b.password,remote:cloud?(remoteTransport||github(b)):null,expires:Date.now()+30*60*1000});
       }
       return {snapshot:catalog?.summary||summary(s),inventory:catalog?.inventory||localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities},packages,packageSourceId};
     }
@@ -825,11 +826,15 @@ export async function apply(ctx) {
       const source=await indexed.inventory(b.envelope,b.password);
       return {envelope:source.envelope,...await describeRestoreSource(source.catalog.snapshot,b,false,source.catalog)};
     });
+    route('restore.history',async b=>{
+      const source=await indexed.historyInventory(b.backupId,b.password);
+      return {envelope:source.envelope,...await describeRestoreSource(source.catalog.snapshot,b,false,source.catalog)};
+    });
     route('restore.cloud',async b=>{
       const remote=await indexed.cloud(b);
       if(!remote)throw new SyncError('GitHub 仓库暂无备份');
       const catalog=await indexed.catalog(remote,b.password);
-      return {envelope:await indexed.remember(remote),sha:remote.sha,...await describeRestoreSource(catalog.snapshot,b,true,catalog)};
+      return {envelope:await indexed.remember(remote),sha:remote.sha,...await describeRestoreSource(catalog.snapshot,b,true,catalog,remote.transport)};
     });
     route('packages.export',async b=>{
       const source=packageSources.get(b.packageSourceId);
