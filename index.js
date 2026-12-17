@@ -185,7 +185,12 @@ export async function apply(ctx) {
   async function publishPackages(target,previous,b,gh){
     if(!target.extensions?.some(x=>streamMeta(x.packageBackup?.stream)))return {uploaded:0,reused:0,bytes:0};
     await gh.check();
-    return uploadPackageObjects(target.extensions,b.password,packageStore,(id,text)=>gh.putPackageObject(id,text),{previous:previous?.extensions||[]});
+    const current=await gh.readIndexRoot(),batch=await gh.beginIndexBatch?.(current?.sha||null);
+    try{
+      const result=await uploadPackageObjects(target.extensions,b.password,packageStore,(id,text)=>(batch||gh).putPackageObject(id,text),{previous:previous?.extensions||[]});
+      if(batch)result.batch=await batch.finish();
+      return result;
+    }finally{await batch?.abort();}
   }
 
   // 存在未完成的异常事务时，阻断一切新的修改操作，防止覆盖上次事务日志

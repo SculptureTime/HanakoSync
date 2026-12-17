@@ -158,7 +158,7 @@ test('v0.2.1-2: runtime IPC and pre-write backups contain ZERO plaintext secrets
           // 请求文件已加密，绝不含明文密钥
           const reqRaw = await readFile(spec.args[0], 'utf8');
           assert(!reqRaw.includes(secretKey));
-          assert(reqRaw.includes('"alg":"aes-256-gcm"'));
+          assert(reqRaw.startsWith('HANAKO-FRAMED-JSON-2\n'));
           checkedReqOnDisk = true;
         },
       }),
