@@ -17,6 +17,14 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - name: Verify formal-release gate remains blocked
+        run: |
+          if npm run check:release > release-gate.log 2>&1; then
+            cat release-gate.log
+            exit 1
+          fi
+          cat release-gate.log
+          grep -F 'MARKET RELEASE BLOCKED:' release-gate.log
       - run: npm run build:hanako
       - name: Verify ZIP and SHA256
         working-directory: release

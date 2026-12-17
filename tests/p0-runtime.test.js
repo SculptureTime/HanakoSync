@@ -5,7 +5,7 @@ import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {detectRuntimeCapability,runRuntimeProbe} from '../lib/runtime-runner.js';
+import {detectRuntimeCapability,runRuntimeProbe,runRuntimeCollect} from '../lib/runtime-runner.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -176,4 +176,22 @@ test('P0-2: runtime probe blocks probeDir inside real hostHome and handles non-z
   } finally {
     await rm(work, {recursive: true, force: true});
   }
+});
+
+test('V4 managed file collection reuses encrypted resource bytes across worker processes',async()=>{
+  const work=await mkdtemp(join(tmpdir(),'hanako-index-runtime-'));
+  const dataDir=join(work,'app-data'),hostHome=join(work,'host'),skill=join(hostHome,'skills','demo');
+  try{
+    await mkdir(dataDir,{recursive:true});await mkdir(skill,{recursive:true});
+    await writeFile(join(skill,'SKILL.md'),'portable-skill');
+    const ctx={dataDir,runtime:createMockManagedRuntime().runtime};
+    const one=await runRuntimeCollect(ctx,{hostHome,domains:['skills']});
+    assert.equal(one.fileCache.bodyReads,1);
+    const two=await runRuntimeCollect(ctx,{hostHome,domains:['skills']});
+    assert.equal(two.fileCache.bodyReads,0);assert.equal(two.fileCache.cacheHits,1);
+    assert.deepEqual(two.skills,one.skills);assert.deepEqual(two.fileHashes,one.fileHashes);
+    await writeFile(join(skill,'SKILL.md'),'modified-skill');
+    const three=await runRuntimeCollect(ctx,{hostHome,domains:['skills']});
+    assert.equal(three.fileCache.bodyReads,1);assert.notDeepEqual(three.fileHashes,one.fileHashes);
+  }finally{await rm(work,{recursive:true,force:true});}
 });
