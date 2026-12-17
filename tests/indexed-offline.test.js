@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readFile,writeFile} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,writeFile,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,basename} from 'node:path';
 import {randomBytes} from 'node:crypto';
@@ -61,4 +61,35 @@ test('offline history retains small and large archives across restarts; opens on
     const raw=await readFile(second.offlineFile,'utf8');await writeFile(second.offlineFile,raw.slice(0,-80));
     await assert.rejects(importIndexedHistory(dir,basename(second.offlineFile),pw));
   }finally{await source?.close();await rm(dir,{recursive:true,force:true});}
+});
+
+test('role-only archive contains its original package and restores in an independent local directory',async()=>{
+  const {collectLocalPackages,prepareInstallPackages,packagePlan,packageRecords,zipInstalledFiles}=await import('../lib/install-packages.js');
+  const {packageObjectStore,packageSalt,packageKey,packagePlaintext}=await import('../lib/package-stream.js');
+  const {createHash}=await import('node:crypto');
+  const a=await mkdtemp(join(tmpdir(),'hs-role-a-')),b=await mkdtemp(join(tmpdir(),'hs-role-b-'));let source;
+  try{
+    const zip=zipInstalledFiles([['role-a/manifest.json',Buffer.from('{"id":"role-a","version":"1","kind":"role"}')],['role-a/prompt.md',Buffer.from('original role')]]);
+    await mkdir(join(a,'extensions','snapshots'),{recursive:true});
+    await writeFile(join(a,'extensions','snapshots','role.zip'),zip);
+    const item={id:'role-a',kind:'role',version:'1',installScope:'studio-local',ref:'role:role-a',source:{repo:'owner/role'},packageHint:{repo:'owner/role',sha256:createHash('sha256').update(zip).digest('hex')}};
+    const snap=emptyIndexedSnapshot();snap.scope=['roles'];snap.domainStatus.roles='complete';snap.roles=[{id:item.id,installation:item,files:{'prompt.md':'custom role'},images:{}}];
+    const salt=packageSalt(null);
+    await prepareInstallPackages(snap,structuredClone(snap),null,{online:false,localReader:rows=>collectLocalPackages(a,[item],rows,{dataDir:a,password:pw,salt})});
+    assert.equal(snap.roles[0].packageBackup.mode,'archive');assert.equal(snap.extensions.length,0);
+    const backup=await exportIndexedOffline(a,snap,pw,packageObjectStore(a));
+    assert.equal(backup.envelope,null);
+    const dest=join(b,'indexed-offline-v4');await mkdir(dest,{recursive:true});
+    await writeFile(join(dest,basename(backup.offlineFile)),await readFile(backup.offlineFile));
+    source=await importIndexedHistory(b,basename(backup.offlineFile),pw,packageObjectStore(b));
+    const plan=packagePlan(emptyIndexedSnapshot(),source.catalog.snapshot);
+    assert.equal(plan.length,1);assert.equal(plan[0].domain,'roles');assert.equal(plan[0].installed,false);
+    const actual=await withIndexedRepository(source.transport,pw,r=>readIndexedSnapshot(r,{domains:['roles']}));
+    assert.deepEqual(actual.roles,snap.roles);
+    const record=packageRecords(actual)[0],key=await packageKey(pw,record.packageBackup.stream.salt);
+    try{
+      const parts=[];for await(const chunk of packagePlaintext(record,key,id=>packageObjectStore(b).get(id)))parts.push(Buffer.from(chunk));
+      assert.deepEqual(Buffer.concat(parts),zip);
+    }finally{key.fill(0);}
+  }finally{await source?.close();await rm(a,{recursive:true,force:true});await rm(b,{recursive:true,force:true});}
 });
