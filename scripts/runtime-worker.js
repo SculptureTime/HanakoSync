@@ -514,7 +514,7 @@ async function handleCollect(req,reader=null) {
             continue;
           }
           await assertNoSymlinkOrEscape(hostHome,'agents/'+entry.name+'/'+fileName);
-          const buf = reader?await reader.read(full,MAX_TEXT_BYTES,{cache:fileName!=='config.yaml',portable:b=>!b.includes(0)&&!hasAgentLocalCredential(b.toString('utf8'))}):await readFile(full);
+          const buf = reader?await reader.read(full,MAX_TEXT_BYTES,{portable:b=>{const text=b.toString('utf8');return !b.includes(0)&&!hasAgentLocalCredential(text)&&!(fileName==='config.yaml'&&/visibility:\s*["']?plugin_private["']?/i.test(text));}}):await readFile(full);
           const text = buf.toString('utf8');
           if(!Buffer.from(text,'utf8').equals(buf)||buf.includes(0)){complete=false;continue;}
           if (fileName === 'config.yaml' && /visibility:\s*["']?plugin_private["']?/i.test(text)) {
