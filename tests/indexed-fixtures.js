@@ -24,6 +24,7 @@ export function mockIndexedGithub(){
   Object.defineProperty(state,'sha',{get:()=>files.get('manifest.json')?.sha||null,set:value=>{assert.ok(files.has('manifest.json'));files.get('manifest.json').sha=value;}});
   let seq=0;
   async function fetch(url,opt){
+    if(url.includes('/git/'))return new Response(null,{status:404}); // Explicit Contents-only test transport.
     if(!url.includes('/contents/'))return Response.json({private:true,default_branch:'main'});
     const path=new URL(url).pathname.split('/contents/')[1],prior=files.get(path);
     requests.push({path,method:opt.method});

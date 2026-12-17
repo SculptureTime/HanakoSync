@@ -41,12 +41,12 @@ test('GitHub publishes immutable shards before root; unchanged shards not upload
   const root=JSON.parse(Buffer.from(files.get('hanako-sync.v1.enc').content,'base64').toString());
   files.delete('hanako-sync-shards/'+root.refs[0]+'.enc');await assert.rejects(gh.read(),/缺失/);
 });
-test('incremental collection reuses only unchanged session metadata, refreshes changed and unversioned sessions',async()=>{
-  let calls=0,stamp='2026-12-15T00:00:00Z';const cache=new Map();
-  const ctx={sessions:{list:async()=>({sessions:[{id:'a',updatedAt:stamp},{id:'b'}]}),entries:async()=>{calls++;return {entries:[],leafId:null};}}};
+test('session collection never treats list timestamps as a trusted content revision',async()=>{
+  let calls=0,stamp='2026-12-15T00:00:00Z',message='first';const cache=new Map();
+  const ctx={sessions:{list:async()=>({sessions:[{id:'a',updatedAt:stamp},{id:'b'}]}),entries:async()=>{calls++;return {entries:[{id:'m',type:'message',content:message}],leafId:'m'};}}};
   await collectHostDomains(ctx,null,['sessions'],{sessionCache:cache});assert.equal(calls,2);
-  const second=await collectHostDomains(ctx,null,['sessions'],{sessionCache:cache});assert.equal(calls,3);assert.equal(second.domainDiagnostics.sessions.reused,1);
-  stamp='2026-12-15T01:00:00Z';await collectHostDomains(ctx,null,['sessions'],{sessionCache:cache});assert.equal(calls,5);
+  message='edited without updatedAt';const second=await collectHostDomains(ctx,null,['sessions'],{sessionCache:cache});assert.equal(calls,4);assert.equal(second.domainDiagnostics.sessions.reused,0);assert.equal(second.sessions[0].messages[0].content,message);
+  stamp='2026-12-15T01:00:00Z';await collectHostDomains(ctx,null,['sessions'],{sessionCache:cache});assert.equal(calls,6);
 });
 
 test('orphan shards after interrupted upload cannot block a fresh retry',async()=>{

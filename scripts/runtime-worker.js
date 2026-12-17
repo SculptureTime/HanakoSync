@@ -213,7 +213,7 @@ function localProviderStorageId(id) {
   if (typeof id !== 'string' || !id.trim() || id !== id.trim() || id === '.' || id === '..' || /[\\/\0]/.test(id) || ['__proto__','constructor','prototype'].includes(id)) throw new Error('非法本地供应商 ID');
   return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) && !id.includes('..') ? id : 'provider-' + sha256(Buffer.from(id)).slice(0,16);
 }
-async function readProviderPlugins(hostHome, fileHashes = {}, absentPaths = []) {
+async function readProviderPlugins(hostHome, fileHashes = {}, absentPaths = [],reader=null) {
   const result = new Map();
   const root = await assertNoSymlinkOrEscape(hostHome, 'provider-plugins');
   if (!(await pathExists(root))) return result;
@@ -226,16 +226,17 @@ async function readProviderPlugins(hostHome, fileHashes = {}, absentPaths = []) 
     const hasManifest = await pathExists(mp), hasDefinition = await pathExists(dp);
     if (!hasManifest && !hasDefinition) continue; // empty directory after rollback
     if (!hasManifest || !hasDefinition) throw new Error('本地供应商定义不完整：' + dir.name);
-    const mb = await readFile(mp), db = await readFile(dp);
+    const safe=b=>!hasAgentLocalCredential(b.toString('utf8'));
+    const mb=reader?await reader.read(mp,MAX_TEXT_BYTES,{portable:safe}):await readFile(mp),db=reader?await reader.read(dp,MAX_TEXT_BYTES,{portable:safe}):await readFile(dp);
     if (mb.length > MAX_TEXT_BYTES || db.length > MAX_TEXT_BYTES) throw new Error('本地供应商定义过大');
     const manifest = JSON.parse(mb.toString('utf8')), definition = JSON.parse(db.toString('utf8'));
     const id = manifest.provider;
     if (manifest.type !== 'provider-plugin' || manifest.schemaVersion !== 1 || manifest.id !== dir.name ||
         localProviderStorageId(id) !== dir.name || definition.id !== id || result.has(id)) throw new Error('本地供应商定义格式不兼容：' + dir.name);
     if (definition.models !== undefined && !Array.isArray(definition.models)) throw new Error('本地供应商模型列表格式不兼容：' + dir.name);
-    fileHashes[manifestRel] = sha256(mb);
-    fileHashes[definitionRel] = sha256(db);
-    result.set(id, {manifest, definition, manifestRel, definitionRel, manifestHash:sha256(mb), definitionHash:sha256(db)});
+    const manifestHash=reader?reader.hash(mb):sha256(mb),definitionHash=reader?reader.hash(db):sha256(db);
+    fileHashes[manifestRel]=manifestHash;fileHashes[definitionRel]=definitionHash;
+    result.set(id,{manifest,definition,manifestRel,definitionRel,manifestHash,definitionHash});
   }
   return result;
 }
@@ -360,7 +361,7 @@ async function isPortableAgentScope(hostHome,id){
   const text=await readFile(path,'utf8');
   return !/visibility:\s*["']?plugin_private|ownerPluginId|owner_plugin_id/i.test(text);
 }
-async function collectAppConfig(hostHome,record,fileHashes,absentPaths){
+async function collectAppConfig(hostHome,record,fileHashes,absentPaths,reader=null){
   const stores=[];let partial=false;
   try{
     const allowed=await appConfigManifest(hostHome,record);
@@ -379,10 +380,11 @@ async function collectAppConfig(hostHome,record,fileHashes,absentPaths){
       try{
         const full=await assertNoSymlinkOrEscape(hostHome,rel),st=await lstat(full);
         if(st.size>MAX_EXTENSION_CONFIG)throw Error('扩展配置过大');
-        const raw=await readFile(full);if(raw.length>MAX_EXTENSION_CONFIG)throw Error('扩展配置过大');
-        const projection=collectPortableConfig(parseConfigStore(raw.toString('utf8')),allowed);
+        const transform=raw=>collectPortableConfig(parseConfigStore(raw.toString('utf8')),allowed);
+        const policy='extension-config-v1:'+JSON.stringify([...allowed].sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))));
+        const {hash,value:projection}=await readProjected(full,MAX_EXTENSION_CONFIG,reader,{policy,transform,portable:safeProjection});
         if(projection.partial)partial=true;
-        fileHashes[rel]=sha256(raw);
+        fileHashes[rel]=hash;
         if(Object.keys(projection.values).length)stores.push({scope,...(agentId?{agentId}:{}),values:projection.values});
       }catch{partial=true;}
     }
@@ -391,6 +393,11 @@ async function collectAppConfig(hostHome,record,fileHashes,absentPaths){
   }catch{return {version:1,status:'unsupported',stores};}
 }
 
+const safeProjection=value=>!hasAgentLocalCredential(JSON.stringify(value));
+async function readProjected(path,max,reader,options){
+  if(reader)return reader.project(path,max,options);
+  const raw=await readFile(path);try{if(raw.length>max)throw Error('源文件过大');return {hash:sha256(raw),value:await options.transform(raw)};}finally{raw.fill(0);}
+}
 async function handleCollect(req,reader=null) {
   const hostHome = await validateHostHomeArg(req.hostHome);
   const domainSet = new Set(Array.isArray(req.domains) ? req.domains : ['providers', 'agents', 'settings', 'extensions']);
@@ -422,30 +429,29 @@ async function handleCollect(req,reader=null) {
       domainStatus.providers = 'complete';
       domainMeta.providers = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', sealed: false, catalogVersion: null, configuredCount: 0, enabledCount: 0, modelCount: 0};
     } else {
-      const rawBuf = await readFile(catalogPath);
-      const rawText = rawBuf.toString('utf8');
-      fileHashes['provider-catalog.json'] = sha256(rawBuf);
-      if (rawText.trimStart().startsWith(SEALED_PREFIX)) {
-        domainStatus.providers = 'sealed';
-        domainMeta.providers = {sourceMode: 'sealed-blocked', effectMode: 'RESTART_REQUIRED', sealed: true, catalogVersion: null, configuredCount: 0, enabledCount: 0, modelCount: 0};
+      const localPlugins=await readProviderPlugins(hostHome,fileHashes,absentPaths,reader);
+      const policy='provider-catalog-v1:'+JSON.stringify([...localPlugins].map(([id,x])=>[id,x.manifestHash,x.definitionHash]).sort());
+      const transform=rawBuf=>{
+        const rawText=rawBuf.toString('utf8');
+        if(rawText.trimStart().startsWith(SEALED_PREFIX))return {sealed:true};
+        const parsed=JSON.parse(rawText),cv=parsed?.catalogVersion;
+        if(!SUPPORTED_CATALOG_VERSIONS.has(cv))throw Error('不支持的 provider-catalog.json catalogVersion：'+String(cv));
+        const rawProviders=parsed.providers&&typeof parsed.providers==='object'&&!Array.isArray(parsed.providers)?parsed.providers:{};
+        const deleted=new Set(Array.isArray(parsed.meta?.deletedProviders)?parsed.meta.deletedProviders:[]),list=[];
+        for(const id of new Set([...Object.keys(rawProviders),...localPlugins.keys()])){
+          if(deleted.has(id))continue;const plugin=localPlugins.get(id),p=normalizeCatalogProvider(id,combinedProvider(rawProviders[id],plugin),includeKeySet);
+          if(plugin&&!p.isOAuth)p.extra.localProviderPlugin=true;list.push(p);
+        }
+        return {sealed:false,cv,list};
+      };
+      const {hash,value}=await readProjected(catalogPath,Number.MAX_SAFE_INTEGER,reader,{policy,transform,cache:includeKeySet.size===0,portable:v=>!v.sealed&&safeProjection(v)&&v.list.every(p=>!Object.hasOwn(p,'apiKey')&&!Object.keys(p.extra?.headers||{}).length&&!p.extra?.media)});
+      fileHashes['provider-catalog.json']=hash;
+      if(value.sealed){
+        domainStatus.providers='sealed';
+        domainMeta.providers={sourceMode:'sealed-blocked',effectMode:'RESTART_REQUIRED',sealed:true,catalogVersion:null,configuredCount:0,enabledCount:0,modelCount:0};
         warnings.push('provider-catalog.json 已启用 HANA-SECRET 封存，已拒绝离线解码，将回退使用官方 SDK 只读投影');
-      } else {
-        const parsed = JSON.parse(rawText);
-        const cv = parsed?.catalogVersion;
-        if (!SUPPORTED_CATALOG_VERSIONS.has(cv)) {
-          throw new Error('不支持的 provider-catalog.json catalogVersion：' + String(cv));
-        }
-        const rawProviders = parsed.providers && typeof parsed.providers === 'object' && !Array.isArray(parsed.providers) ? parsed.providers : {};
-        const list = [];
-        const localPlugins = await readProviderPlugins(hostHome, fileHashes, absentPaths);
-        const deleted = new Set(Array.isArray(parsed.meta?.deletedProviders) ? parsed.meta.deletedProviders : []);
-        for (const id of new Set([...Object.keys(rawProviders), ...localPlugins.keys()])) {
-          if (deleted.has(id)) continue;
-          const plugin = localPlugins.get(id);
-          const p = normalizeCatalogProvider(id, combinedProvider(rawProviders[id], plugin), includeKeySet);
-          if (plugin && !p.isOAuth) p.extra.localProviderPlugin = true;
-          list.push(p);
-        }
+      }else{
+        const {cv,list}=value;
         list.sort((a, b) => a.id.localeCompare(b.id));
         result.providers = list;
         domainStatus.providers = 'complete';
@@ -590,19 +596,19 @@ async function handleCollect(req,reader=null) {
   if (domainSet.has('settings')) {
     const prefPath = await assertNoSymlinkOrEscape(hostHome, 'user/preferences.json');
     if (await pathExists(prefPath)) {
-      const buf = await readFile(prefPath);
-      fileHashes['user/preferences.json'] = sha256(buf);
-      const parsed = JSON.parse(buf.toString('utf8'));
-      result.settings['preferences.json'] = {format: 'json', data: sanitizePortablePreferences(parsed)};
+      const {hash,value}=await readProjected(prefPath,Number.MAX_SAFE_INTEGER,reader,{policy:'portable-preferences-v1',transform:buf=>sanitizePortablePreferences(JSON.parse(buf.toString('utf8'))),portable:safeProjection});
+      fileHashes['user/preferences.json']=hash;
+      result.settings['preferences.json']={format:'json',data:value};
     }
     else absentPaths.push('user/preferences.json');
     const userMdPath = await assertNoSymlinkOrEscape(hostHome, 'user/user.md');
     if (await pathExists(userMdPath)) {
-      const buf = await readFile(userMdPath);
-      if (buf.length <= MAX_TEXT_BYTES) {
-        fileHashes['user/user.md'] = sha256(buf);
+      const st=await lstat(userMdPath);
+      if(st.size<=MAX_TEXT_BYTES){
+        const buf=reader?await reader.read(userMdPath,MAX_TEXT_BYTES,{portable:b=>!hasAgentLocalCredential(b.toString('utf8'))}):await readFile(userMdPath);
+        fileHashes['user/user.md']=reader?reader.hash(buf):sha256(buf);
         result.settings['user.md'] = {format: 'text', content: buf.toString('utf8')};
-      }
+      }else{domainStatus.settings='partial';warnings.push('user.md 超过安全读取边界，未采集');}
     }
     else absentPaths.push('user/user.md');
     // MCP ordinary API keys are separately selected, and never included in list/diagnostics.
@@ -610,26 +616,26 @@ async function handleCollect(req,reader=null) {
     try{
       const mcpPath=await assertNoSymlinkOrEscape(hostHome,MCP_REL);
       if(await pathExists(mcpPath)){
-        const buf=await readFile(mcpPath);
-        if(buf.length>MAX_TEXT_BYTES)throw Error('MCP 配置过大');
-        const parsed=parseMcpStore(buf.toString('utf8'));
-        const rows=portableMcpRows(parsed.rows),keys=collectMcpCredentialRows(parsed.rows);
-        mcpKeyCount=keys.length;
-        mcpStatus=rows.length===parsed.rows.length?'complete':'partial';
-        result.settings[MCP_CONFIG]={format:'json',coverage:mcpStatus,data:{connectors:rows}};
-        if(includeKeySet.has(MCP_KEY_SELECTION)&&keys.length)result.settings[MCP_KEYS]={format:'json',coverage:'partial',data:{connectors:keys}};
-        fileHashes[MCP_REL]=sha256(buf);
-        if(rows.length!==parsed.rows.length)warnings.push('部分 MCP 连接器不可移植');
+        const withKeys=includeKeySet.has(MCP_KEY_SELECTION);
+        const {hash,value}=await readProjected(mcpPath,MAX_TEXT_BYTES,reader,{policy:'mcp-projection-v1',cache:!withKeys,portable:safeProjection,transform:buf=>{
+          const parsed=parseMcpStore(buf.toString('utf8')),rows=portableMcpRows(parsed.rows),keys=collectMcpCredentialRows(parsed.rows);
+          return {rows,keyCount:keys.length,total:parsed.rows.length,...(withKeys?{keys}:{})};
+        }});
+        mcpKeyCount=value.keyCount;mcpStatus=value.rows.length===value.total?'complete':'partial';
+        result.settings[MCP_CONFIG]={format:'json',coverage:mcpStatus,data:{connectors:value.rows}};
+        if(withKeys&&value.keys?.length)result.settings[MCP_KEYS]={format:'json',coverage:'partial',data:{connectors:value.keys}};
+        fileHashes[MCP_REL]=hash;
+        if(value.rows.length!==value.total)warnings.push('部分 MCP 连接器不可移植');
       }else absentPaths.push(MCP_REL);
     }catch{mcpStatus='unsupported';warnings.push('MCP 配置封存、不可读或结构未验证，未采集');}
-    domainStatus.settings = 'complete';
+    domainStatus.settings ||= 'complete';
     domainMeta.settings = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', count: Object.keys(result.settings).length,mcpStatus,mcpKeyCount};
   }
 
   if (domainSet.has('extensions')) {
     const inventory=await collectExtensionInventory(hostHome);
     result.extensions=inventory.items;
-    for(const item of result.extensions)if(item.kind==='app')item.userConfig=await collectAppConfig(hostHome,item,fileHashes,absentPaths);
+    for(const item of result.extensions)if(item.kind==='app')item.userConfig=await collectAppConfig(hostHome,item,fileHashes,absentPaths,reader);
     domainStatus.extensions=inventory.status;
     domainMeta.extensions={sourceMode:'runtime-inventory',effectMode:'RESTART_REQUIRED',count:inventory.items.length,sources:inventory.sources,warnings:inventory.warnings,configComplete:result.extensions.filter(x=>x.userConfig?.status==='complete').length,configPartial:result.extensions.filter(x=>['partial','unsupported'].includes(x.userConfig?.status)).length};
   }
