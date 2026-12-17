@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readFile} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join,basename} from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {emptyIndexedSnapshot,readIndexedSnapshot,withIndexedRepository} from '../lib/indexed-snapshot.js';
-import {exportIndexedOffline,importIndexedEnvelope,OFFLINE_INDEX_MAGIC,startIndexedOfflineImport} from '../lib/indexed-offline.js';
+import {exportIndexedOffline,importIndexedEnvelope,OFFLINE_INDEX_MAGIC,startIndexedOfflineImport,listIndexedOfflineHistory,importIndexedHistory} from '../lib/indexed-offline.js';
 
 const pw='test-only-offline-password-123';
 test('offline V4 copy is portable, rejects legacy/tampered files, no network',async()=>{
@@ -43,4 +43,22 @@ test('offline import cannot claim verified when a referenced content object is a
     const at=lines.findIndex((line,i)=>i>1&&JSON.parse(line).scope===undefined&&JSON.parse(JSON.parse(line).text).t==='chunk');
     assert.ok(at>1);lines.splice(at,1);await assert.rejects(importIndexedEnvelope(dir,lines.join('\n')+'\n',pw));
   }finally{await rm(dir,{recursive:true,force:true});}
+});
+
+test('offline history retains small and large archives across restarts; opens only validated local IDs',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'hs-local-history-'));let source;
+  try{
+    const snap=emptyIndexedSnapshot();snap.scope=['agents'];snap.domainStatus.agents='complete';snap.agents=[{id:'a',files:{'AGENTS.md':'historical first'}}];
+    const first=await exportIndexedOffline(dir,snap,pw);
+    snap.agents[0].files['AGENTS.md']='historical second';
+    const second=await exportIndexedOffline(dir,snap,pw);
+    const rows=await listIndexedOfflineHistory(dir);assert.equal(rows.length,2);assert.ok(rows.some(x=>x.id===basename(first.offlineFile)));assert.ok(rows.some(x=>x.id===basename(second.offlineFile)));
+    await assert.rejects(importIndexedHistory(dir,'../outside.hspkg',pw));
+    await assert.rejects(importIndexedHistory(dir,basename(first.offlineFile),'wrong-password-for-history'));
+    source=await importIndexedHistory(dir,basename(first.offlineFile),pw);
+    const restored=await withIndexedRepository(source.transport,pw,r=>readIndexedSnapshot(r));assert.equal(restored.agents[0].files['AGENTS.md'],'historical first');
+    await source.close();source=null;
+    const raw=await readFile(second.offlineFile,'utf8');await writeFile(second.offlineFile,raw.slice(0,-80));
+    await assert.rejects(importIndexedHistory(dir,basename(second.offlineFile),pw));
+  }finally{await source?.close();await rm(dir,{recursive:true,force:true});}
 });

@@ -99,7 +99,7 @@ test('credential dropdown re-enables after generic busy-state restoration and ha
   const {runInNewContext}=await import('node:vm');
   const js=read('ui/sync.js'),begin=js.indexOf('function updateButtons() {'),end=js.indexOf('function invalidate()',begin);
   const fields=new Map(),$=id=>{if(!fields.has(id))fields.set(id,{disabled:true,value:id==='restore'?'one':'',querySelectorAll:()=>[]});return fields.get(id);};
-  const context={$,busy:true,recoveryBlocked:false,loaded:true,pulled:true,sourceRows:[],sourceState:null,onlineEnvelope:null,onlineSnapshotId:'id',onlineCredentialIds:['one','two']};
+  const context={$,busy:true,recoveryBlocked:false,loaded:true,pulled:true,cloudHistoryPage:1,cloudHistoryMore:false,sourceRows:[],sourceState:null,onlineEnvelope:null,onlineSnapshotId:'id',onlineCredentialIds:['one','two']};
   runInNewContext(js.slice(begin,end),context);context.updateButtons();assert.equal($('restore').disabled,true);
   context.busy=false;context.updateButtons();assert.equal($('restore').disabled,false);assert.equal($('reveal').disabled,false);
   context.onlineCredentialIds=[];context.updateButtons();assert.equal($('restore').disabled,true);assert.equal($('reveal').disabled,true);
