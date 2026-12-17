@@ -1,4 +1,5 @@
-import {createCipheriv,createDecipheriv,createHash,createHmac,randomBytes} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
+import {writeFramedJson,readFramedJson} from '../lib/framed-json.js';
 import {lstat,mkdir,readdir,readFile,rename,rm,stat,writeFile} from 'node:fs/promises';
 import {basename,dirname,isAbsolute,join,relative,resolve} from 'node:path';
 import {
@@ -95,42 +96,6 @@ async function assertNoSymlinkOrEscape(rootDir, relPath) {
     }
   }
   return absTarget;
-}
-
-// 加密 IPC 工具（与 lib/runtime-runner.js 共享同一 AES-256-GCM + 每任务派生密钥协议）
-function deriveJobKey(masterKey, jobId) {
-  return createHmac('sha256', masterKey).update('hanako-sync:runtime-ipc:v1:' + jobId).digest();
-}
-
-function decryptIpcEnvelope(rawText, masterKey, jobId) {
-  const env = JSON.parse(rawText);
-  if (!env || env.v !== 1 || env.alg !== 'aes-256-gcm' || env.jobId !== jobId) {
-    throw new Error('无效的受管运行时加密请求信封');
-  }
-  const key = deriveJobKey(masterKey, jobId);
-  try {
-    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'base64'));
-    decipher.setAAD(Buffer.from('hanako-sync:runtime-ipc:v1:' + jobId));
-    decipher.setAuthTag(Buffer.from(env.tag, 'base64'));
-    const plain = Buffer.concat([decipher.update(Buffer.from(env.ct, 'base64')), decipher.final()]);
-    return JSON.parse(plain.toString('utf8'));
-  } finally {
-    key.fill(0);
-  }
-}
-
-function encryptIpcEnvelope(obj, masterKey, jobId) {
-  const key = deriveJobKey(masterKey, jobId);
-  try {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', key, iv);
-    cipher.setAAD(Buffer.from('hanako-sync:runtime-ipc:v1:' + jobId));
-    const ct = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(obj), 'utf8')), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return JSON.stringify({v: 1, alg: 'aes-256-gcm', jobId, iv: iv.toString('base64'), tag: tag.toString('base64'), ct: ct.toString('base64')});
-  } finally {
-    key.fill(0);
-  }
 }
 
 // 原子写入文件：先写同目录临时文件再重命名，避免半写损坏
@@ -1525,9 +1490,9 @@ async function main() {
   try {
     let req;
     try {
-      req = decryptIpcEnvelope(await readFile(reqEncPath, 'utf8'), masterKey, jobId);
+      req = await readFramedJson(reqEncPath,masterKey,jobId+':request');
     } catch (error) {
-      await atomicWriteBuffer(resEncPath, Buffer.from(encryptIpcEnvelope({ok: false, error: '加密请求解密失败：' + (error?.message || 'unknown')}, masterKey, jobId), 'utf8'));
+      await writeFramedJson(resEncPath,{ok:false,error:'加密请求解密失败：'+(error?.message||'unknown')},masterKey,jobId+':response');
       process.exit(1);
     }
     try {
@@ -1546,10 +1511,10 @@ async function main() {
       } else {
         throw new Error('不支持的运行时动作：' + String(req.action || 'empty'));
       }
-      await atomicWriteBuffer(resEncPath, Buffer.from(encryptIpcEnvelope({ok: true, data: result}, masterKey, jobId), 'utf8'));
+      await writeFramedJson(resEncPath,{ok:true,data:result},masterKey,jobId+':response');
       process.exit(0);
     } catch (error) {
-      await atomicWriteBuffer(resEncPath, Buffer.from(encryptIpcEnvelope({ok: false, error: error?.message || String(error), errorCode: error?.code || null, txState: error?.txState || null}, masterKey, jobId), 'utf8'));
+      await writeFramedJson(resEncPath,{ok:false,error:error?.message||String(error),errorCode:error?.code||null,txState:error?.txState||null},masterKey,jobId+':response');
       process.exit(1);
     }
   } finally {
