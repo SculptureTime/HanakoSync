@@ -19,6 +19,7 @@ import {
 import {collectExtensionInventory,extensionInstallPlan} from '../lib/extension-inventory.js';
 import {parseMcpStore,portableMcpRows,restoreMcpStore,collectMcpCredentialRows,MCP_CONFIG,MCP_KEYS,MCP_KEY_SELECTION} from '../lib/portable-mcp.js';
 import {collectLocalPackages} from '../lib/install-packages.js';
+import {createIndexedFileReader} from '../lib/indexed-file-cache.js';
 import {sameInstallation,portableInstallation,configStorePath,isPortableConfigPath,declaredConfigKeys,parseConfigStore,collectPortableConfig,restorePortableConfig} from '../lib/portable-extension-config.js';
 
 const SEALED_PREFIX = 'HANA-SECRET-';
@@ -342,7 +343,7 @@ function normalizeCatalogProvider(id, rawEntry, includeKeySet) {
   return provider;
 }
 
-async function collectSkillFiles(dir, relPrefix = '', depth = 0, out = {}, observation = null) {
+async function collectSkillFiles(dir, relPrefix = '', depth = 0, out = {}, observation = null, reader = null, hostHome = null) {
   if (depth > 4) {
     if(observation)observation.complete=false;
     return out;
@@ -358,11 +359,12 @@ async function collectSkillFiles(dir, relPrefix = '', depth = 0, out = {}, obser
     const full = join(dir, entry.name);
     const rel = relPrefix ? relPrefix + '/' + entry.name : entry.name;
     if (entry.isDirectory()) {
-      await collectSkillFiles(full, rel, depth + 1, out, observation);
+      await collectSkillFiles(full, rel, depth + 1, out, observation,reader,hostHome);
     } else if (entry.isFile()) {
       const st = await stat(full);
       if (st.size <= MAX_TEXT_BYTES) {
-        const buf = await readFile(full);
+        if(hostHome)await assertNoSymlinkOrEscape(hostHome,observation.prefix+rel);
+        const buf = reader?await reader.read(full,MAX_TEXT_BYTES,{portable:b=>!b.includes(0)&&!hasAgentLocalCredential(b.toString('utf8'))}):await readFile(full);
         if (!buf.includes(0) && Buffer.from(buf.toString('utf8'),'utf8').equals(buf)) {
           out[rel] = buf.toString('utf8');
           if(observation)observation.hashes[observation.prefix+rel]=sha256(buf);
@@ -424,7 +426,7 @@ async function collectAppConfig(hostHome,record,fileHashes,absentPaths){
   }catch{return {version:1,status:'unsupported',stores};}
 }
 
-async function handleCollect(req) {
+async function handleCollect(req,reader=null) {
   const hostHome = await validateHostHomeArg(req.hostHome);
   const domainSet = new Set(Array.isArray(req.domains) ? req.domains : ['providers', 'agents', 'settings', 'extensions']);
   const includeKeySet = new Set(Array.isArray(req.includeKeys) ? req.includeKeys : []);
@@ -523,7 +525,8 @@ async function handleCollect(req) {
             complete=false;
             continue;
           }
-          const buf = await readFile(full);
+          await assertNoSymlinkOrEscape(hostHome,'agents/'+entry.name+'/'+fileName);
+          const buf = reader?await reader.read(full,MAX_TEXT_BYTES,{cache:fileName!=='config.yaml',portable:b=>!b.includes(0)&&!hasAgentLocalCredential(b.toString('utf8'))}):await readFile(full);
           const text = buf.toString('utf8');
           if(!Buffer.from(text,'utf8').equals(buf)||buf.includes(0)){complete=false;continue;}
           if (fileName === 'config.yaml' && /visibility:\s*["']?plugin_private["']?/i.test(text)) {
@@ -554,7 +557,8 @@ async function handleCollect(req) {
             const avPath = join(avatarsDir, av.name);
             const avStat=await lstat(avPath);
             if(avStat.isSymbolicLink()||avStat.size>MAX_AVATAR_BYTES){complete=false;continue;}
-            const buf = await readFile(avPath);
+            await assertNoSymlinkOrEscape(hostHome,'agents/'+entry.name+'/avatars/'+av.name);
+            const buf = reader?await reader.read(avPath,MAX_AVATAR_BYTES):await readFile(avPath);
             if (buf.length <= MAX_AVATAR_BYTES) {
               avatars[av.name] = buf.toString('base64');
               fileHashes['agents/' + entry.name + '/avatars/' + av.name] = sha256(buf);
@@ -590,7 +594,7 @@ async function handleCollect(req) {
         const st=await lstat(path),binary=/\.(png|jpg|jpeg|webp)$/i.test(rel);
         if(!st.isFile()||st.isSymbolicLink()||st.size>(binary?MAX_AVATAR_BYTES:MAX_TEXT_BYTES)){role.resourceStatus='partial';continue;}
         await assertNoSymlinkOrEscape(hostHome,base+'/'+rel);
-        const buf=await readFile(path);
+        const buf=reader?await reader.read(path,binary?MAX_AVATAR_BYTES:MAX_TEXT_BYTES,{portable:b=>binary||(!b.includes(0)&&!hasAgentLocalCredential(b.toString('utf8')))}):await readFile(path);
         if(binary){
           if(buf.length>MAX_AVATAR_BYTES){role.resourceStatus='partial';continue;}
           role.images[rel]=buf.toString('base64');
@@ -675,7 +679,7 @@ async function handleCollect(req) {
           continue;
         }
         const observation={complete:true,hashes:fileHashes,prefix:'skills/'+entry.name+'/'};
-        const files = await collectSkillFiles(join(skillsDir, entry.name),'',0,{},observation);
+        const files = await collectSkillFiles(join(skillsDir, entry.name),'',0,{},observation,reader,hostHome);
         if (Object.keys(files).length > 0) {
           items.push({id: entry.name, files, ...(observation.complete?{portableFileScope:'runtime-v1'}:{})});
         }
@@ -1531,7 +1535,8 @@ async function main() {
       if (req.action === 'probe') {
         result = await handleProbe(req, dirname(resolve(keyPath)));
       } else if (req.action === 'collect') {
-        result = await handleCollect(req);
+        const reader=createIndexedFileReader(dirname(resolve(keyPath)),masterKey);
+        try{result=await handleCollect(req,reader);result.fileCache={...reader.metrics};}finally{reader.close();}
       } else if (req.action === 'collect-packages') {
         const home=await validateHostHomeArg(req.hostHome);
         const inv=await collectExtensionInventory(home);
