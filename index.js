@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {defineApp} from './vendor/hana-sdk/dist/app-contract/server-client.js';
-import {collect,seal,openSnapshot,summary,localInventory,diff,diffDomains,SyncError,listModels,hostFailure,errorMetadata,normalizeDomains} from './lib/core.js';
+import {collect,validateSnapshot,summary,localInventory,diff,diffDomains,SyncError,listModels,hostFailure,errorMetadata,normalizeDomains} from './lib/core.js';
 import {client,normalizeRepository} from './lib/github.js';
 import {createConnectionStore} from './lib/connection-store.js';
 import {
@@ -38,6 +38,8 @@ import {extensionInstallPlan} from './lib/extension-inventory.js';
 import {prepareInstallPackages,packagePlan,packageBytes,packageIdentity,packageMeta} from './lib/install-packages.js';
 import {packageSalt,packageKey,packageObjectStore,packageVolume,uploadPackageObjects,exportPackageFile,exportOfflinePackageBundle,decryptPackageObject,packagePlaintext,streamMeta} from './lib/package-stream.js';
 import {runRuntimeCollectPackages} from './lib/runtime-runner.js';
+import {createIndexedAppService,selectedCatalogSummary} from './lib/indexed-app.js';
+import {persistHostObservation,clearHostObservation} from './lib/index-cache.js';
 
 const DOMAIN_EFFECT_MODES = Object.freeze({
   providers: 'RESTART_REQUIRED',
@@ -133,7 +135,7 @@ export async function apply(ctx) {
   const pendingPlans = new Map();
   const assistantPreviewPlans = new Map();
   let busy = false;
-  const packageSources=new Map(),offlineImports=new Map();
+  const packageSources=new Map();
   // The UI uses an opaque reference instead of passing large encrypted
   // snapshots across the host RPC boundary. No plaintext key is cached.
   let onlineSource=null;
@@ -144,6 +146,9 @@ export async function apply(ctx) {
   async function pullStage(label,fn){try{return await fn();}catch(e){throw new SyncError('拉取并比较 · '+label+'：'+(e instanceof SyncError?e.message:hostFailure(e)));}}
 
   const packageStore=packageObjectStore(ctx.dataDir);
+  const indexed=createIndexedAppService({dataDir:ctx.dataDir,github,packageStore});
+  async function indexedBase(repo,source){const state=await syncState.load(repo);return source&&state?.indexSalt===source.root.salt?state:null;}
+  async function observeHost(s,b){try{return await persistHostObservation(ctx.dataDir,b.hostHome||s._runtimeMeta?.dataHome?.path||'default',s);}catch{return {persisted:false};}}
   async function preparePackages(target,local,previous,b,online=true){
     if(!target.extensions?.length)return target;
     const salt=packageSalt(online?normalizeRepository(b.repo):null);
@@ -181,11 +186,6 @@ export async function apply(ctx) {
     if(!target.extensions?.some(x=>streamMeta(x.packageBackup?.stream)))return {uploaded:0,reused:0,bytes:0};
     await gh.check();
     return uploadPackageObjects(target.extensions,b.password,packageStore,(id,text)=>gh.putPackageObject(id,text),{previous:previous?.extensions||[]});
-  }
-  function pruneOfflineImports(){
-    for(const [id,x] of offlineImports)if(x.expires<Date.now()){
-      for(const key of x.keys.values())key.fill(0);offlineImports.delete(id);
-    }
   }
 
   // 存在未完成的异常事务时，阻断一切新的修改操作，防止覆盖上次事务日志
@@ -235,28 +235,29 @@ export async function apply(ctx) {
     const strategy = ['manual', 'local', 'remote'].includes(b.strategy) ? b.strategy : 'manual';
     const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
     const gh = github(b);
-    const remoteRead = await gh.read();
+    const remoteRead = await indexed.cloud(b);
     const currentSha = remoteRead?.sha || null;
     if (expectedShaOverride !== undefined && currentSha !== expectedShaOverride) {
       throw new SyncError('远端快照 SHA 已发生变化，已停止旧同步计划，请重新预览');
     }
-    const remoteSnapshot = remoteRead ? await openSnapshot(remoteRead.envelope, b.password) : null;
     const localSnapshot = await collect(ctx, b.includeKeys || [], {
-      allowEmpty: Boolean(remoteSnapshot),
+      allowEmpty: Boolean(remoteRead),
       full: true,
       domains,
       hostHome: b.hostHome,
       sessionCache: expectedLocalFp ? null : sessionCache,
     });
+    await observeHost(localSnapshot,b);
+    const remoteSnapshot=await indexed.read(remoteRead,b.password,{domains,selection:b.selection,local:localSnapshot});
     if (expectedLocalFp && snapshotFingerprint(localSnapshot) !== expectedLocalFp) {
       throw new SyncError('本地配置在确认期间已发生变化，请重新预览');
     }
 
-    const baseState = await syncState.load(b.repo);
+    const baseState = await indexedBase(b.repo,remoteRead);
     const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, decisions, selection:b.selection});
 
     if(domains.includes('extensions'))attachSyncPackages(mergeResult,localSnapshot,remoteSnapshot,preparedPackages??await stageSelectedPackages(localSnapshot,remoteSnapshot,b));
-    const plannedEnvelope=mergeResult.remoteWriteNeeded?await seal(mergeResult.remoteTarget,b.password,{shardSessions:true,previousEnvelope:remoteRead?.envelope}):null;
+    if(mergeResult.remoteWriteNeeded)validateSnapshot(mergeResult.remoteTarget);
     // Upload/verify immutable package objects before any host write or root CAS.
     if(mergeResult.remoteWriteNeeded)await publishPackages(mergeResult.remoteTarget,remoteSnapshot,b,gh);
     let restoreReport = null;
@@ -287,13 +288,12 @@ export async function apply(ctx) {
     }
 
     const txId = restoreReport?.txId || randomUUID();
-    const expectedRemoteFp = snapshotFingerprint(mergeResult.remoteTarget);
     let nextSha = currentSha;
-    let nextEnvelope = remoteRead?.envelope || '';
+    let nextSource=remoteRead;
+    let nextEnvelope = '';
     let remoteVerified = !mergeResult.remoteWriteNeeded;
 
     if (mergeResult.remoteWriteNeeded) {
-      nextEnvelope = plannedEnvelope;
       await journal.write({
         txId,
         type: 'sync',
@@ -306,18 +306,18 @@ export async function apply(ctx) {
         modifiedFiles: restoreReport?.filesWritten || [],
       });
       try {
-        const written = await gh.write(nextEnvelope, currentSha);
+        const written = await indexed.write(b,mergeResult.remoteTarget,mergeResult.remoteWritableDomains,b.selection,currentSha);
         nextSha = written.sha;
+        nextSource=written.source;
         remoteVerified = true;
       } catch (uploadErr) {
         let recovered = false;
         try {
-          const checkRead = await gh.read();
+          const checkRead = await indexed.cloud(b);
           if (checkRead && checkRead.sha !== currentSha) {
-            const checkSnap = await openSnapshot(checkRead.envelope, b.password);
-            if (snapshotFingerprint(checkSnap) === expectedRemoteFp) {
+            if (await indexed.matches(checkRead,b.password,mergeResult.remoteTarget,mergeResult.remoteWritableDomains,b.selection)) {
               nextSha = checkRead.sha;
-              nextEnvelope = checkRead.envelope;
+              nextSource=checkRead;
               remoteVerified = true;
               recovered = true;
             }
@@ -348,6 +348,7 @@ export async function apply(ctx) {
       await syncState.save(b.repo, nextSha, mergeResult.baseTarget, {
         pendingRestartVerification: nextModelLoadStatus === 'unverified',
         modelLoadStatus: nextModelLoadStatus,
+        indexSalt:nextSource?.root.salt||null,
       });
       await journal.write({
         txId,
@@ -363,9 +364,11 @@ export async function apply(ctx) {
       });
     }
 
+    let credentials=[];
+    if(nextSource){nextEnvelope=await indexed.remember(nextSource);credentials=(await indexed.catalog(nextSource,b.password,['providers'])).summary.providers.filter(p=>p.hasKey&&!p.isOAuth).map(p=>({id:p.id}));}
     return {
       sha: nextSha,
-      ...(b.compact===true?rememberOnline(nextEnvelope,mergeResult.remoteTarget):{envelope:nextEnvelope}),
+      ...(b.compact===true?{...rememberOnline(nextEnvelope,mergeResult.remoteTarget),credentialProviders:credentials}:{envelope:nextEnvelope,credentialProviders:credentials}),
       snapshot: summary(mergeResult.remoteTarget),
       diff: remoteSnapshot ? diff(localSnapshot, remoteSnapshot) : [],
       domainDiff: remoteSnapshot ? diffDomains(localSnapshot, remoteSnapshot) : null,
@@ -417,7 +420,7 @@ export async function apply(ctx) {
     const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : null;
     if (mode === 'merge' && !mergePriority) throw new SyncError('合并恢复必须明确选择本地优先、备份优先或手动选择');
     const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
-    const cloudSnapshot = await openSnapshot(b.envelope, b.password);
+    const cloudSnapshot = await indexed.readEnvelope(b.envelope,b.password,{domains,selection:b.selection});
     const localSnapshot = await collectForRestore(b,cloudSnapshot,domains);
 
     if (expectedLocalFp && restoreFingerprint(localSnapshot) !== expectedLocalFp) {
@@ -748,7 +751,7 @@ export async function apply(ctx) {
     });
     route('connection.clear', async () => {
       await connection.clear();
-      await syncState.clear();
+      await syncState.clear();await indexed.clear();await clearHostObservation(ctx.dataDir);
       return {cleared: true};
     });
 
@@ -781,7 +784,8 @@ export async function apply(ctx) {
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
       const s = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome, sessionListOnly: true});
       const host = await inspectHostStatus(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
-      return {snapshot: summary(s), inventory: localInventory(s), host};
+      const index=await observeHost(s,b);
+      return {snapshot: summary(s), inventory: localInventory(s), host,index};
     });
 
     route('export', async (b) => {
@@ -789,20 +793,19 @@ export async function apply(ctx) {
       const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome});
       const selected = projectSelection(s,b.selection);
       await preparePackages(selected,s,null,b,false);
-      const envelope=await seal(selected,b.password,{shardSessions:true});
-      const offlineFile=selected.extensions?.some(x=>streamMeta(x.packageBackup?.stream))?await exportOfflinePackageBundle(ctx.dataDir,envelope,selected.extensions,b.password,packageStore):null;
-      return {envelope:offlineFile?null:envelope,offlineFile,snapshot:summary(selected),packages:packagePlan(s,selected),packageVolume:packageVolume(selected.extensions)};
+      const backup=await indexed.exportOffline(selected,b.password);
+      return {...backup,snapshot:summary(selected),packages:packagePlan(s,selected),packageVolume:packageVolume(selected.extensions)};
     });
 
     route('inspect', async (b) => {
-      const s = await openSnapshot(b.envelope, b.password);
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
+      const s = await indexed.readEnvelope(b.envelope,b.password,{domains,selection:b.selection});
       const local = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
       const l=projectSelection(local,b.selection), r=projectSelection(s,b.selection);
       return {snapshot: summary(r), diff: diff(l, r), domainDiff: diffDomains(l, r)};
     });
 
-    async function describeRestoreSource(s,b,cloud=false) {
+    async function describeRestoreSource(s,b,cloud=false,catalog=null) {
       const {compatibility}=await getHostAdapter(ctx,{hostHome:b.hostHome,dataDir:ctx.dataDir});
       let packageSourceId=null,packages=[];
       if(s.extensions?.length){
@@ -810,14 +813,17 @@ export async function apply(ctx) {
         packages=packagePlan(local,s);
         packageSources.clear();packageSourceId=randomUUID();packageSources.set(packageSourceId,{snapshot:{extensions:s.extensions},password:b.password,remote:cloud?github(b):null,expires:Date.now()+30*60*1000});
       }
-      return {snapshot:summary(s),inventory:localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities},packages,packageSourceId};
+      return {snapshot:catalog?.summary||summary(s),inventory:catalog?.inventory||localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities},packages,packageSourceId};
     }
-    route('restore.inventory',async b=>describeRestoreSource(await openSnapshot(b.envelope,b.password),b));
+    route('restore.inventory',async b=>{
+      const source=await indexed.inventory(b.envelope,b.password);
+      return {envelope:source.envelope,...await describeRestoreSource(source.catalog.snapshot,b,false,source.catalog)};
+    });
     route('restore.cloud',async b=>{
-      const remote=await github(b).read();
+      const remote=await indexed.cloud(b);
       if(!remote)throw new SyncError('GitHub 仓库暂无备份');
-      const s=await openSnapshot(remote.envelope,b.password);
-      return {envelope:remote.envelope,sha:remote.sha,...await describeRestoreSource(s,b,true)};
+      const catalog=await indexed.catalog(remote,b.password);
+      return {envelope:await indexed.remember(remote),sha:remote.sha,...await describeRestoreSource(catalog.snapshot,b,true,catalog)};
     });
     route('packages.export',async b=>{
       const source=packageSources.get(b.packageSourceId);
@@ -836,38 +842,10 @@ export async function apply(ctx) {
         return await exportPackageFile(ctx.dataDir,record,key,get);
       }finally{key.fill(0);}
     });
-    route('packages.offline.start',async b=>{
-      pruneOfflineImports();
-      const snapshot=await openSnapshot(b.envelope,b.password),records=(snapshot.extensions||[]).filter(x=>streamMeta(x.packageBackup?.stream));
-      if(!records.length)throw new SyncError('离线文件不含流式安装包索引');
-      for(const x of offlineImports.values())for(const key of x.keys.values())key.fill(0);
-      offlineImports.clear();
-      const keys=new Map();
-      try{for(const x of records){const salt=x.packageBackup.stream.salt;if(!keys.has(salt))keys.set(salt,await packageKey(b.password,salt));}}
-      catch(e){for(const key of keys.values())key.fill(0);throw e;}
-      const importId=randomUUID();offlineImports.set(importId,{keys,records,expires:Date.now()+30*60*1000});
-      return {importId};
-    });
-    route('packages.offline.put',async b=>{
-      pruneOfflineImports();const session=offlineImports.get(b.importId);
-      if(!session)throw new SyncError('离线文件导入已过期，请重新选择文件');
-      let valid=false;
-      for(const key of session.keys.values())try{const {raw}=decryptPackageObject(key,b.id,b.text);raw.fill(0);valid=true;break;}catch{}
-      if(!valid)throw new SyncError('离线安装包分片认证失败');
-      await packageStore.put(b.id,b.text);session.expires=Date.now()+30*60*1000;return {stored:true};
-    });
-    route('packages.offline.abort',async b=>{
-      const x=offlineImports.get(b.importId);if(x){for(const key of x.keys.values())key.fill(0);offlineImports.delete(b.importId);}
-      return {closed:true};
-    });
-    route('packages.offline.finish',async b=>{
-      pruneOfflineImports();const session=offlineImports.get(b.importId);
-      if(!session)throw new SyncError('离线文件导入已过期，请重新选择文件');
-      try{
-        for(const record of session.records)for await(const chunk of packagePlaintext(record,session.keys.get(record.packageBackup.stream.salt),id=>packageStore.get(id))){/* verify full hash, no accumulation */}
-        return {verified:true};
-      }finally{for(const key of session.keys.values())key.fill(0);offlineImports.delete(b.importId);}
-    });
+    route('packages.offline.start',b=>indexed.start(b.root,b.password));
+    route('packages.offline.put',b=>indexed.put(b.importId,b.record));
+    route('packages.offline.abort',b=>indexed.abort(b.importId));
+    route('packages.offline.finish',b=>indexed.finish(b.importId));
     route('packages.chunk',async b=>{
       const source=packageSources.get(b.packageSourceId);
       if(!source||source.expires<Date.now())throw new SyncError('安装包读取已过期，请重新读取备份');
@@ -884,8 +862,8 @@ export async function apply(ctx) {
       return {packages:packagePlan(local,source.snapshot)};
     });
     route('extensions.plan',async b=>{
-      const remote=await github(b).read();if(!remote)throw new SyncError('GitHub 仓库暂无备份');
-      const backup=await openSnapshot(remote.envelope,b.password);
+      const remote=await indexed.cloud(b);if(!remote)throw new SyncError('GitHub 仓库暂无备份');
+      const backup=(await indexed.catalog(remote,b.password,['extensions'])).snapshot;
       const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions'],hostHome:b.hostHome});
       const localStatus=local.domainStatus?.extensions,remoteStatus=backup.domainStatus?.extensions??'excluded';
       const complete=localStatus==='complete'&&remoteStatus==='complete';
@@ -893,18 +871,17 @@ export async function apply(ctx) {
     });
     route('pull', async (b) => {
       onlineSource=null;
-      const r=await pullStage('读取 GitHub 快照',()=>github(b).read());
+      const r=await pullStage('读取 GitHub 索引',()=>indexed.cloud(b));
       if(!r)return {exists:false,sha:null,credentialProviders:[]};
-      const s=await pullStage('解密快照',()=>openSnapshot(r.envelope,b.password));
       const domains=Array.isArray(b.domains)?b.domains:SYNC_DOMAINS;
       const local=await pullStage('读取本地数据',()=>collect(ctx,[],{allowEmpty:true,full:true,domains,hostHome:b.hostHome}));
-      return pullStage('生成差异摘要',()=>{
-        const left=projectSelection(local,b.selection),right=projectSelection(s,b.selection);
-        // The credential selector is based on the actual complete backup,
-        // independent of filters applied to the comparison.
-        const view=b.compact===true?rememberOnline(r.envelope,s):{envelope:r.envelope,credentialProviders:summary(s).providers.filter(p=>p.hasKey&&!p.isOAuth).map(p=>({id:p.id}))};
-        return {exists:true,sha:r.sha,...view,snapshot:summary(right),diff:diff(left,right),domainDiff:diffDomains(left,right),extensionPlan:domains.includes('extensions')?extensionInstallPlan(left.extensions,right.extensions):[]};
-      });
+      await observeHost(local,b);
+      const comparison=await pullStage('解密快照目录',()=>indexed.compare(r,b.password,local,domains,b.selection));
+      const catalog=comparison.catalog,envelope=await indexed.remember(r);
+      const credentialProviders=catalog.summary.providers.filter(p=>p.hasKey&&!p.isOAuth).map(p=>({id:p.id}));
+      const view=b.compact===true?{...rememberOnline(envelope,catalog.snapshot),credentialProviders}:{envelope,credentialProviders};
+      return {exists:true,sha:r.sha,...view,snapshot:selectedCatalogSummary(catalog,b.selection,domains),diff:comparison.diff,domainDiff:comparison.domainDiff,
+        extensionPlan:domains.includes('extensions')?extensionInstallPlan(projectSelection(local,b.selection).extensions,projectSelection(catalog.snapshot,b.selection).extensions):[]};
     });
 
     // 强制覆盖上传：仅允许 complete 状态的数据域覆盖远端，partial/failed/excluded/unsupported 保留远端
@@ -923,15 +900,16 @@ export async function apply(ctx) {
         throw new SyncError('本地配置在确认期间已发生变化，请重新预览上传计划');
       }
       const gh = github(b);
-      const current = await gh.read();
+      const current = await indexed.cloud(b);
       if ((current?.sha || null) !== expectedSha) {
         throw new SyncError('远端已变化，请重新拉取');
       }
       let toWrite = projectSelection(s,b.selection);
       let blockedDomains = [];
       let appliedDomains = domains;
+      const previous=await indexed.read(current,b.password,{domains,selection:b.selection,local:s});
       if (current) {
-        const old = await openSnapshot(current.envelope, b.password);
+        const old = previous;
         const replaced = replaceSelectedDomains(s, old, domains,b.selection);
         toWrite = replaced.snapshot;
         blockedDomains = replaced.blockedDomains;
@@ -957,19 +935,17 @@ export async function apply(ctx) {
           throw new SyncError('所选数据域均未完整读取，已阻止首次上传');
         }
       }
-      const previous=current?await openSnapshot(current.envelope,b.password):null;
       if(appliedDomains.includes('extensions')){
         let prepared=preparedPackages??await stageSelectedPackages(s,previous,b);
         if(s.domainStatus?.extensions==='partial'){const oldIds=new Set((previous?.extensions||[]).map(x=>x.id));prepared=prepared.filter(x=>!oldIds.has(x.id));}
         attachPreparedPackages(toWrite,prepared);
       }
-      const envelope=await seal(toWrite,b.password,{shardSessions:true,previousEnvelope:current?.envelope});
       const packageUpload=await publishPackages(toWrite,previous,b,gh);
-      const written = await gh.write(envelope, expectedSha);
-      const prevBase = await syncState.load(b.repo);
+      const written = await indexed.write(b,toWrite,appliedDomains,b.selection,expectedSha);
+      const prevBase = await indexedBase(b.repo,current);
       const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, appliedDomains,b.selection).snapshot : toWrite;
-      await syncState.save(b.repo, written.sha, nextBase);
-      return {...written, blockedDomains, appliedDomains,packages:appliedDomains.includes('extensions')?packagePlan(s,toWrite):[],packageUpload};
+      await syncState.save(b.repo, written.sha, nextBase,{indexSalt:written.root.salt});
+      return {sha:written.sha,metrics:written.metrics, blockedDomains, appliedDomains,packages:appliedDomains.includes('extensions')?packagePlan(s,toWrite):[],packageUpload};
     }
 
     route('push.preview', async (b) => {
@@ -983,11 +959,11 @@ export async function apply(ctx) {
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
       const s = await collect(ctx, b.includeKeys || [], {full: true, domains, hostHome: b.hostHome, sessionCache});
       const gh = github(b);
-      const current = await gh.read();
+      const current = await indexed.cloud(b);
       if ((current?.sha || null) !== b.expectedSha) {
         throw new SyncError('远端已变化，请重新拉取');
       }
-      const old = current ? await openSnapshot(current.envelope, b.password) : null;
+      const old = await indexed.read(current,b.password,{domains,selection:b.selection,local:s});
       let items = [];
       let blockedDomains = [];
       let appliedDomains = domains;
@@ -1061,7 +1037,7 @@ export async function apply(ctx) {
       }
       const storedStatus = state.modelLoadStatus || (state.pendingRestartVerification ? 'unverified' : 'not_required');
       if (b.acknowledge === true) {
-        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false, modelLoadStatus: 'user_acknowledged'});
+        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false, modelLoadStatus: 'user_acknowledged',indexSalt:state.indexSalt});
         return {
           ...baseMeta,
           pending: false,
@@ -1093,7 +1069,7 @@ export async function apply(ctx) {
         }
       }
       if (missingModels.length === 0) {
-        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false, modelLoadStatus: 'verified'});
+        await syncState.save(b.repo, state.sha, state.snapshot, {pendingRestartVerification: false, modelLoadStatus: 'verified',indexSalt:state.indexSalt});
         return {...baseMeta, pending: false, verified: true, modelLoadVerified: true, modelLoadStatus: 'verified', missingModels: []};
       }
       return {
@@ -1115,16 +1091,17 @@ export async function apply(ctx) {
       const strategy = ['manual', 'local', 'remote'].includes(b.strategy) ? b.strategy : 'manual';
       const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
       const gh = github(b);
-      const remoteRead = await gh.read();
-      const remoteSnapshot = remoteRead ? await openSnapshot(remoteRead.envelope, b.password) : null;
+      const remoteRead = await indexed.cloud(b);
       const localSnapshot = await collect(ctx, b.includeKeys || [], {
-        allowEmpty: Boolean(remoteSnapshot),
+        allowEmpty: Boolean(remoteRead),
         full: true,
         domains,
         hostHome: b.hostHome,
         sessionCache,
       });
-      const baseState = await syncState.load(b.repo);
+      await observeHost(localSnapshot,b);
+      const remoteSnapshot=await indexed.read(remoteRead,b.password,{domains,selection:b.selection,local:localSnapshot});
+      const baseState = await indexedBase(b.repo,remoteRead);
       const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, selection:b.selection});
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
       const nativePlan=planNativeAgentSync(projectSelection(localSnapshot,b.selection),projectSelection(mergeResult.localTarget,b.selection),compatibility.domainCapabilities?.agents,mergeResult.localWritableDomains);
@@ -1183,7 +1160,7 @@ export async function apply(ctx) {
       const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : null;
     if (mode === 'merge' && !mergePriority) throw new SyncError('合并恢复必须明确选择本地优先、备份优先或手动选择');
       const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
-      const cloudSnapshot = await openSnapshot(b.envelope, b.password);
+      const cloudSnapshot = await indexed.readEnvelope(b.envelope,b.password,{domains,selection:b.selection});
       const localSnapshot = await collectForRestore(b,cloudSnapshot,domains);
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
       const baseState = !b.source && b.repo ? await syncState.load(b.repo) : null;
@@ -1278,7 +1255,7 @@ export async function apply(ctx) {
         if(!onlineSource||onlineSource.id!==b.snapshotId||onlineSource.expires<Date.now())throw new SyncError('凭据查看会话已过期，请重新拉取');
         envelope=onlineSource.envelope;
       }
-      const s = await openSnapshot(envelope, b.password);
+      const s = await indexed.readEnvelope(envelope,b.password,{domains:['providers'],providerId:b.id});
       const p = s.providers.find((x) => x.id === b.id);
       if (!p?.apiKey) {
         throw new SyncError('该供应商未备份 API Key');
@@ -1376,13 +1353,14 @@ export async function apply(ctx) {
             return asText({ok: false, error: '尚未保存同步仓库连接配置'});
           }
           const {domains, excludedSensitive} = resolveAssistantDomains(args);
-          const remoteRead = await github(saved).read();
+          const remoteRead = await indexed.cloud(saved);
           if (!remoteRead) {
             return asText({ok: true, remoteExists: false, queriedDomains: domains, excludedSensitiveDomains: excludedSensitive, message: '远端仓库尚未上传快照'});
           }
-          const remoteSnap = await openSnapshot(remoteRead.envelope, saved.password);
           const localSnap = await collect(ctx, [], {allowEmpty: true, full: true, domains});
-          const providerDiff = diff(localSnap, remoteSnap).map(({id, state, localModels, remoteModels, remoteHasKey}) => ({
+          const comparison=await indexed.compare(remoteRead,saved.password,localSnap,domains,null);
+          const remoteSnap=comparison.catalog.snapshot;
+          const providerDiff = comparison.diff.map(({id, state, localModels, remoteModels, remoteHasKey}) => ({
             id,
             state,
             localModelCount: localModels.length,
@@ -1398,7 +1376,7 @@ export async function apply(ctx) {
             localDomains: summary(localSnap).domains,
             remoteDomains: summary(remoteSnap).domains,
             providerDiff,
-            domainDiff: diffDomains(localSnap, remoteSnap),
+            domainDiff: comparison.domainDiff,
           });
         } catch (e) {
           return asText({ok: false, error: e instanceof SyncError ? e.message : hostFailure(e)});
@@ -1419,10 +1397,10 @@ export async function apply(ctx) {
           }
           const {domains, excludedSensitive} = resolveAssistantDomains(args);
           const strategy = ['manual', 'local', 'remote'].includes(args?.strategy) ? args.strategy : 'manual';
-          const remoteRead = await github(saved).read();
-          const remoteSnap = remoteRead ? await openSnapshot(remoteRead.envelope, saved.password) : null;
-          const localSnap = await collect(ctx, [], {allowEmpty: Boolean(remoteSnap), full: true, domains});
-          const baseState = await syncState.load(saved.repo);
+          const remoteRead = await indexed.cloud(saved);
+          const localSnap = await collect(ctx, [], {allowEmpty: Boolean(remoteRead), full: true, domains});
+          const remoteSnap=await indexed.read(remoteRead,saved.password,{domains,local:localSnap});
+          const baseState = await indexedBase(saved.repo,remoteRead);
           const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnap, remoteSnap, {strategy});
           while (assistantPreviewPlans.size >= 5) {
             assistantPreviewPlans.delete(assistantPreviewPlans.keys().next().value);

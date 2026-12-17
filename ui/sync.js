@@ -233,26 +233,25 @@ async function importOfflineFile(file,password){
   let pending='',lineNo=0,envelope='',importId=null;
   async function consume(line){
     lineNo++;
-    if(lineNo===1){if(line!=='HANAKOSYNC-PACKAGES-1')throw Error('离线文件格式错误');return;}
+    if(lineNo===1){if(line!=='HANAKOSYNC-INDEXED-4')throw Error('不支持旧版离线文件，请重新备份');return;}
     if(lineNo===2){
-      envelope=JSON.parse(line).envelope;
-      if(typeof envelope!=='string')throw Error('离线文件索引缺失');
-      importId=(await req('packages.offline.start',{envelope,password})).importId;return;
+      const root=JSON.parse(line);
+      importId=(await req('packages.offline.start',{root,password})).importId;return;
     }
     if(!line)return;
-    const tab=line.indexOf('\t');if(tab!==64||!importId)throw Error('离线文件分片格式错误');
-    await req('packages.offline.put',{importId,id:line.slice(0,tab),text:line.slice(tab+1)});
+    if(!importId||line.length>800000)throw Error('离线文件分片格式错误');
+    await req('packages.offline.put',{importId,record:JSON.parse(line)});
   }
   try{
     for(;;){
       const {value,done}=await reader.read();pending+=decoder.decode(value||new Uint8Array(),{stream:!done});
       for(let n;(n=pending.indexOf('\n'))>=0;){const line=pending.slice(0,n);pending=pending.slice(n+1);await consume(line);}
       if(done)break;
-      if(lineNo>=2&&pending.length>800000)throw Error('离线文件分片过大或损坏');
+      if(pending.length>800000)throw Error('离线文件分片过大或损坏');
     }
     if(pending)await consume(pending);
     if(!importId)throw Error('离线文件不完整');
-    await req('packages.offline.finish',{importId});return envelope;
+    envelope=(await req('packages.offline.finish',{importId})).envelope;return envelope;
   }catch(e){if(importId)await req('packages.offline.abort',{importId}).catch(()=>{});await reader.cancel().catch(()=>{});throw e;}finally{reader.releaseLock();}
 }
 function renderSourceInventory(r) {
@@ -787,7 +786,7 @@ bind('source-load',async()=>{
     const envelope=file?await importOfflineFile(file,password):$('envelope').value.trim();
     if(!envelope)throw Error('请先选择离线备份文件或粘贴密文');
     r=await req('restore.inventory',{envelope,password});
-    r.envelope=envelope;
+    r.envelope ||= envelope;
   }else r=await req('restore.cloud',inputs());
   sourceState={...r,mode};
   renderSourceInventory(r);
