@@ -67,7 +67,7 @@ test('project directories are opaque, immutable, isolated and metadata changes r
   const before=await repo.domain('extensions'),first=before.items.find(x=>x.id==='extension/name A'),other=before.items.find(x=>x.id==='extension B');
   assert.match(first.project.scope,/^extensions\/[a-f0-9]{64}\/indexes$/);
   assert.notEqual(first.project.scope,other.project.scope);
-  assert.ok([...r.objects.keys()].some(x=>x.startsWith(first.project.scope.replace('/indexes','/chunks')+'/')));
+  assert.ok([...r.objects.keys()].some(x=>x.startsWith(first.project.scope.replace('/indexes','/resources')+'/')));
   assert.ok([...r.objects.keys()].every(x=>!x.includes('extension/name A')));
   r.reads.length=0;
   const observation=observeNamed('Renamed');
