@@ -59,14 +59,15 @@ test('media models have independent catalog identities and excluded resources re
 });
 test('installation catalog retains sanitized source and exact package identity',async()=>{
   const {packagePlan}=await import('../lib/install-packages.js');
-  const t=remote(),repo=await openIndexedRepository(t,pw);
+  const t=remote();let repo=await openIndexedRepository(t,pw);
   try{
     const s=emptyIndexedSnapshot();s.scope=['extensions'];s.domainStatus.extensions='complete';
     s.extensions=[{id:'app-a',kind:'app',version:'1.0.0',installScope:'device',source:{repo:'owner/source',publisher:'Owner'},packageHint:{repo:'owner/source',sha256:'a'.repeat(64)}}];
-    await publishIndexedSnapshot(repo,s);
+    await publishIndexedSnapshot(repo,s);repo.close();repo=await openIndexedRepository(t,pw);
     const cat=await indexedCatalog(repo,['extensions']);assert.deepEqual(cat.snapshot.extensions[0].source,s.extensions[0].source);
     assert.equal(cat.snapshot.extensions[0].packageHint.sha256,'a'.repeat(64));
     assert.equal(packagePlan(s,cat.snapshot)[0].installed,true);
+    const reordered=structuredClone(s);reordered.extensions[0].source={publisher:'Owner',repo:'owner/source'};assert.equal(packagePlan(reordered,cat.snapshot)[0].installed,true);
     const other=structuredClone(s);other.extensions[0].source.repo='other/source';assert.equal(packagePlan(other,cat.snapshot)[0].installed,false);
   }finally{repo.close();}
 });

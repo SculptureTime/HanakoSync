@@ -36,7 +36,8 @@ test('portable record changes preserve source and install scope as one tuple',()
   assert.deepEqual(merged.remoteTarget.extensions,[b]);
   assert.deepEqual(merged.localTarget.extensions,[a]);
   assert.equal(merged.localWriteNeeded,false);
-  assert.equal(extensionInstallPlan([a],[b])[0].action,'version');
+  assert.equal(extensionInstallPlan([a],[b])[0].action,'version');assert.equal(extensionInstallPlan([a],[b])[0].sourceChanged,true);
+  assert.equal(extensionInstallPlan([a],[{...a,source:{repo:'owner/b'},hostEnabled:true}])[0].action,'source');
 });
 
 

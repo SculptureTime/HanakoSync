@@ -519,7 +519,7 @@ function renderDomain(d) {
         if(!r.complete){detail.append(node('p','','清单不完整或不可读取，无法确认缺失项目'));return;}
         const labels={install:'待安装',version:'版本不同',enabled:'启用状态不同',source:'市场来源不同',review:'安装类型/范围不同','local-only':'仅本地'};
         for(const x of r.items||[]){
-          detail.append(node('p','',(labels[x.action]||x.action)+'：'+x.id+'（'+(x.local||'无')+' → '+(x.remote||'无')+'）'));
+          detail.append(node('p','',(labels[x.action]||x.action)+(x.sourceChanged&&x.action!=='source'?'（来源同时变化）':'')+'：'+x.id+'（'+(x.local||'无')+' → '+(x.remote||'无')+'）'));
           if(x.source){const value=typeof x.source==='string'?x.source:Object.values(x.source).join(' · ');detail.append(node('p','','来源：'+value));}
         }
         if(!r.items?.length)detail.append(node('p','','没有发现安装清单差异'));
