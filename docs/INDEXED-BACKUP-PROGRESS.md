@@ -77,3 +77,5 @@ CI：[49953427090](https://github.com/nanaiocom/HanakoSync/actions/runs/49953427
 ## 第二阶段 P0：MCP 恢复首批
 
 依据宿主 v1.6.60-beta `core/mcp/manager.ts` 的默认配置、normalizeConnector、normalizeMcpConfig 与 saveConfig：支持新电脑无 MCP 配置文件时创建已验证格式；全局及新增连接器保持关闭，需用户在宿主启用。恢复 deferEnabled / deferThreshold，保留源启用意图，不导入授权、OAuth 或设备路径。修正真实宿主空 auth 占位导致普通 Key 被排除的问题；明确标记不完整连接器，连接器与普通密钥记录独立资源分片。封存配置仍不尝试解密。缺少扩展/角色安装与启用 SDK 能力，不伪造安装登记。
+
+- 媒体模型在同步和恢复选择中独立于普通模型，以供应商/能力类型/模型 ID 寻址；选中范围显示具体 ID，恢复跳过未选媒体分片，双向同步保留双方各自未选媒体模型。旧目录仅有数量时仍按供应商范围读取。目录摘要保留经清洗的扩展安装来源及包摘要，避免同名同版本但来源不同被当成已安装。尚不将 SDK 无安装接口的项目标记自动安装成功。

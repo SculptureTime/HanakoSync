@@ -37,3 +37,36 @@ test('restore skips unchecked model and API key encrypted resources, while full 
   assert.ok(new Set(t.reads.filter(x=>!selectedReads.has(x)&&(x.includes('/chunks/')||x.startsWith('objects/')))).size>=3);
   repo.close();
 });
+
+test('media models have independent catalog identities and excluded resources remain unread and preserved',async()=>{
+  const {projectSelection,preserveSelection}=await import('../lib/merge.js');
+  const t=remote();let repo=await openIndexedRepository(t,pw);
+  const s=emptyIndexedSnapshot();s.scope=['providers'];s.domainStatus.providers='complete';
+  s.providers=[{id:'p',models:['chat'],api:'openai',baseUrl:'https://example.test',extra:{media:{image_generation:{models:[{id:'same',displayName:'Image'},{id:'skip',displayName:'Excluded image'}]},video_generation:{models:[{id:'same',displayName:'Video'}]}}}}];
+  try{
+    await publishIndexedSnapshot(repo,s);repo.close();repo=await openIndexedRepository(t,pw);
+    const cat=await indexedCatalog(repo,['providers']);assert.deepEqual(cat.inventory.providers[0].mediaModels,[{kind:'image_generation',id:'same'},{kind:'image_generation',id:'skip'},{kind:'video_generation',id:'same'}]);
+    const selection={mediaModels:[['p','image_generation','skip'],['p','video_generation','same']]};
+    t.reads.length=0;const chosen=await readIndexedSnapshot(repo,{domains:['providers'],selection,projectResources:true});const reads=new Set(t.reads);
+    assert.deepEqual(chosen.providers[0].extra.media,{image_generation:{models:[{id:'same',displayName:'Image'}]}});
+    t.reads.length=0;assert.deepEqual((await readIndexedSnapshot(repo)).providers,s.providers);assert.ok(t.reads.some(x=>x.includes('/media-models/')&&!reads.has(x)));
+    const projected=projectSelection(s,selection);assert.deepEqual(projected.providers,chosen.providers);
+    projected.providers[0].extra.media.image_generation.models[0].displayName='Changed';
+    const preserved=preserveSelection(projected,s,selection);
+    assert.deepEqual(preserved.providers[0].extra.media.image_generation.models,[{id:'same',displayName:'Changed'},{id:'skip',displayName:'Excluded image'}]);
+    assert.deepEqual(preserved.providers[0].extra.media.video_generation.models,[{id:'same',displayName:'Video'}]);
+  }finally{repo.close();}
+});
+test('installation catalog retains sanitized source and exact package identity',async()=>{
+  const {packagePlan}=await import('../lib/install-packages.js');
+  const t=remote(),repo=await openIndexedRepository(t,pw);
+  try{
+    const s=emptyIndexedSnapshot();s.scope=['extensions'];s.domainStatus.extensions='complete';
+    s.extensions=[{id:'app-a',kind:'app',version:'1.0.0',installScope:'device',source:{repo:'owner/source',publisher:'Owner'},packageHint:{repo:'owner/source',sha256:'a'.repeat(64)}}];
+    await publishIndexedSnapshot(repo,s);
+    const cat=await indexedCatalog(repo,['extensions']);assert.deepEqual(cat.snapshot.extensions[0].source,s.extensions[0].source);
+    assert.equal(cat.snapshot.extensions[0].packageHint.sha256,'a'.repeat(64));
+    assert.equal(packagePlan(s,cat.snapshot)[0].installed,true);
+    const other=structuredClone(s);other.extensions[0].source.repo='other/source';assert.equal(packagePlan(other,cat.snapshot)[0].installed,false);
+  }finally{repo.close();}
+});

@@ -292,27 +292,29 @@ function renderSourceInventory(r) {
     for(const item of entries){
       const entity=check(item.label||item.id,disabled);
       list.append(entity.row);
-      const rec={id:item.id,input:entity.input,models:[],key:null};
+      const rec={id:item.id,input:entity.input,models:[],mediaModels:[],key:null};
       if(d==='providers'){
         const child=node('div','provider-models');
         if(item.hasKey&&!item.isOAuth){const k=check('同步 API Key',disabled);rec.key=k.input;child.append(k.row);}
         for(const id of item.models||[]){const m=check(id,disabled);rec.models.push({id,input:m.input});child.append(m.row);}
+        for(const row of item.mediaModels||[]){const m=check((mediaLabels[row.kind]||row.kind)+' · '+row.id,disabled);rec.mediaModels.push({...row,input:m.input});child.append(m.row);}
+        if(item.mediaModelCount>(item.mediaModels||[]).length)child.append(node('p','domain-note','旧目录未列出媒体模型名称，默认随供应商恢复。'));
         list.append(child);
       }
       entity.input.onchange=()=>{
-        for(const m of rec.models)m.input.checked=entity.input.checked;
+        for(const m of [...rec.models,...rec.mediaModels])m.input.checked=entity.input.checked;
         if(rec.key)rec.key.checked=entity.input.checked;
         group.input.checked=rows.some(x=>x.input.checked);
         updateButtons();
       };
-      for(const m of [...rec.models.map(x=>x.input),...(rec.key?[rec.key]:[])])m.onchange=()=>{
+      for(const m of [...rec.models.map(x=>x.input),...rec.mediaModels.map(x=>x.input),...(rec.key?[rec.key]:[])])m.onchange=()=>{
         if(m.checked){entity.input.checked=true;group.input.checked=true;}
         updateButtons();
       };
       rows.push(rec);
     }
     group.input.onchange=()=>{
-      for(const x of rows){x.input.checked=group.input.checked;for(const m of x.models)m.input.checked=group.input.checked;if(x.key)x.key.checked=group.input.checked;}
+      for(const x of rows){x.input.checked=group.input.checked;for(const m of [...x.models,...x.mediaModels])m.input.checked=group.input.checked;if(x.key)x.key.checked=group.input.checked;}
       updateButtons();
     };
     root.append(card);sourceRows.push({domain:d,input:group.input,rows,disabled});
@@ -322,7 +324,7 @@ function renderSourceInventory(r) {
   updateButtons();
 }
 function sourceSelection(){
-  const domains=[],items=Object.fromEntries(domainIds.map(d=>[d,[]])),models=[],keys=[],includeKeys=[];
+  const domains=[],items=Object.fromEntries(domainIds.map(d=>[d,[]])),models=[],mediaModels=[],keys=[],includeKeys=[];
   for(const g of sourceRows){
     if(g.disabled||!g.input.checked)continue;
     if(!g.rows.some(x=>x.input.checked))continue;
@@ -332,12 +334,13 @@ function sourceSelection(){
       if(g.domain==='settings'&&x.id==='mcp-credentials.json'&&x.input.checked)includeKeys.push('@mcp-api-keys');
       if(g.domain==='providers'){
         for(const m of x.models)if(!x.input.checked||!m.input.checked)models.push([x.id,m.id]);
+        for(const m of x.mediaModels)if(!x.input.checked||!m.input.checked)mediaModels.push([x.id,m.kind,m.id]);
         if(x.input.checked&&x.key?.checked)includeKeys.push(x.id);
         else keys.push(x.id);
       }
     }
   }
-  return {domains,includeKeys,selection:{items,models,keys}};
+  return {domains,includeKeys,selection:{items,models,mediaModels,keys}};
 }
 function sourceBulk(on){
   if(busy)return;
@@ -370,7 +373,9 @@ let inventoryStatus = {};
 let inventoryCaps = {};
 let inventoryDiagnostics = {};
 const excludedItems = Object.fromEntries(domainIds.map(d => [d,new Set()]));
-const excludedModels = new Set();
+const excludedModels = new Set(),excludedMediaModels=new Set();
+const mediaLabels={image_generation:'图片生成',video_generation:'视频生成',speech_generation:'语音生成',speech_recognition:'语音识别'};
+const mediaKey=(p,m)=>JSON.stringify([p,m.kind,m.id]);
 const excludedKeys = new Set();
 const expandedProviders = new Set();
 const modelKey = (p,m) => JSON.stringify([p,m]);
@@ -385,7 +390,7 @@ function keys() {
   return ids;
 }
 function selection() {
-  return {items:Object.fromEntries(domainIds.map(d=>[d,[...excludedItems[d]]])),models:[...excludedModels].map(s=>JSON.parse(s)),keys:[...excludedKeys]};
+  return {items:Object.fromEntries(domainIds.map(d=>[d,[...excludedItems[d]]])),models:[...excludedModels].map(s=>JSON.parse(s)),mediaModels:[...excludedMediaModels].map(s=>JSON.parse(s)),keys:[...excludedKeys]};
 }
 function node(tag,cls,text) {
   const e=document.createElement(tag); if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;
@@ -397,12 +402,12 @@ function checkItem(label,checked,change,disabled=false) {
 }
 function action(label,fn) {const b=node('button','',label);b.type='button';b.onclick=()=>{if(!busy)fn();};return b;}
 function setProvider(p,on){
-  if(on){excludedItems.providers.delete(p.id);excludedKeys.delete(p.id);for(const id of p.models||[])excludedModels.delete(modelKey(p.id,id));}
-  else{excludedItems.providers.add(p.id);if(!p.isOAuth)excludedKeys.add(p.id);for(const id of p.models||[])excludedModels.add(modelKey(p.id,id));}
+  if(on){excludedItems.providers.delete(p.id);excludedKeys.delete(p.id);for(const id of p.models||[])excludedModels.delete(modelKey(p.id,id));for(const m of p.mediaModels||[])excludedMediaModels.delete(mediaKey(p.id,m));}
+  else{excludedItems.providers.add(p.id);if(!p.isOAuth)excludedKeys.add(p.id);for(const id of p.models||[])excludedModels.add(modelKey(p.id,id));for(const m of p.mediaModels||[])excludedMediaModels.add(mediaKey(p.id,m));}
 }
 function setDomainItems(d,on) {
   excludedItems[d].clear();
-  if(d==='providers'){excludedModels.clear();excludedKeys.clear();}
+  if(d==='providers'){excludedModels.clear();excludedMediaModels.clear();excludedKeys.clear();}
   if(!on) for(const x of entries(d)) {if(d==='providers')setProvider(x,false);else excludedItems[d].add(x.id);}
   domainBox(d).checked=on;domainBox(d).indeterminate=false;
 }
@@ -412,7 +417,7 @@ function updateCounts() {
     if(inventory && all.length && all.every(x=>excludedItems[d].has(x.id)))box.checked=false;
     const on=box.checked;
     const selected=on?all.filter(x=>!excludedItems[d].has(x.id)):[];
-    const some=selected.length<all.length || (d==='providers' && selected.some(p=>(p.models||[]).some(id=>excludedModels.has(modelKey(p.id,id)))||(!p.isOAuth&&excludedKeys.has(p.id))));
+    const some=selected.length<all.length || (d==='providers' && selected.some(p=>(p.models||[]).some(id=>excludedModels.has(modelKey(p.id,id)))||(p.mediaModels||[]).some(m=>excludedMediaModels.has(mediaKey(p.id,m)))||(!p.isOAuth&&excludedKeys.has(p.id))));
     box.indeterminate=on&&some;
     const count=(n,total)=>n===total?String(total):n+'/'+total;
     let label='—';
@@ -420,7 +425,8 @@ function updateCounts() {
       if(d==='providers'){
         const total=all.reduce((n,p)=>n+(p.models||[]).length,0);
         const chosen=selected.reduce((n,p)=>n+(p.models||[]).filter(id=>!excludedModels.has(modelKey(p.id,id))).length,0);
-        label=count(selected.length,all.length)+' 家 · '+count(chosen,total)+' 模型';
+        const mediaTotal=all.reduce((n,p)=>n+(p.mediaModelCount||0),0),mediaChosen=selected.reduce((n,p)=>n+(p.mediaModelCount||0)-(p.mediaModels||[]).filter(m=>excludedMediaModels.has(mediaKey(p.id,m))).length,0);
+        label=count(selected.length,all.length)+' 家 · '+count(chosen,total)+' 模型'+(mediaTotal?' · '+count(mediaChosen,mediaTotal)+' 媒体':'');
       }else label=count(selected.length,all.length)+' 项';
       const st=inventoryStatus[d];
       if(d==='roles'&&st==='unsupported')label='角色库未验证';
@@ -485,6 +491,7 @@ function renderProviders(body) {
     for(const id of p.models||[]){
       models.append(checkItem(id,selected&&!excludedModels.has(modelKey(p.id,id)),on=>{if(on){domainBox('providers').checked=true;excludedItems.providers.delete(p.id);excludedModels.delete(modelKey(p.id,id));}else excludedModels.add(modelKey(p.id,id));updateCounts();renderProviders(body);}));
     }
+    for(const m of p.mediaModels||[]){const key=mediaKey(p.id,m);models.append(checkItem((mediaLabels[m.kind]||m.kind)+' · '+m.id,selected&&!excludedMediaModels.has(key),on=>{if(on){domainBox('providers').checked=true;excludedItems.providers.delete(p.id);excludedMediaModels.delete(key);}else excludedMediaModels.add(key);updateCounts();renderProviders(body);}));}
     wrap.append(models);list.append(wrap);
   }
   if(!entries('providers').length){list.append(node('p','domain-note','暂无可读取项目'));}
