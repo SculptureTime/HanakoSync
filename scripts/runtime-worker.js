@@ -1,6 +1,6 @@
 import {createHash,randomBytes} from 'node:crypto';
 import {writeFramedJson,readFramedJson} from '../lib/framed-json.js';
-import {lstat,mkdir,readdir,readFile,rename,rm,stat,writeFile} from 'node:fs/promises';
+import {lstat,mkdir,open,readdir,readFile,rename,rm,stat,writeFile} from 'node:fs/promises';
 import {basename,dirname,isAbsolute,join,relative,resolve} from 'node:path';
 import {
   TX_STATES,
@@ -46,6 +46,21 @@ function sha256(buf) {
   return createHash('sha256').update(buf).digest('hex');
 }
 
+async function hashFile(path){
+  const before=await lstat(path,{bigint:true});if(!before.isFile()||before.isSymbolicLink())throw Error('源文件不是常规文件');
+  const file=await open(path,'r'),buf=Buffer.alloc(256*1024),hash=createHash('sha256');
+  const rev=s=>[s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs,s.mode].map(String).join(':');
+  try{
+    const initial=await file.stat({bigint:true});if(!initial.isFile()||rev(initial)!==rev(before))throw Error('文件已变化');
+    let total=0;for(;;){const {bytesRead}=await file.read(buf,0,buf.length);if(!bytesRead)break;hash.update(buf.subarray(0,bytesRead));total+=bytesRead;}
+    const after=await file.stat({bigint:true}),named=await lstat(path,{bigint:true});
+    if(named.isSymbolicLink()||!named.isFile()||rev(after)!==rev(initial)||rev(named)!==rev(initial)||BigInt(total)!==initial.size)throw Error('校验期间文件已变化');
+    return hash.digest('hex');
+  }finally{buf.fill(0);await file.close();}
+}
+function textOperation(relPath,value,binary,options={}){
+  return {relPath,binary,...options,get buf(){return Buffer.from(value,binary?'base64':'utf8');}};
+}
 function isSafeRelSegment(name) {
   return typeof name === 'string' && name.length > 0 && name.length <= 200 && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\\');
 }
@@ -429,11 +444,13 @@ async function handleCollect(req,reader=null) {
       domainStatus.providers = 'complete';
       domainMeta.providers = {sourceMode: 'runtime-complete', effectMode: 'RESTART_REQUIRED', sealed: false, catalogVersion: null, configuredCount: 0, enabledCount: 0, modelCount: 0};
     } else {
-      const localPlugins=await readProviderPlugins(hostHome,fileHashes,absentPaths,reader);
+      let localPlugins=new Map(),pluginError=null;
+      try{localPlugins=await readProviderPlugins(hostHome,fileHashes,absentPaths,reader);}catch(e){pluginError=e;}
       const policy='provider-catalog-v1:'+JSON.stringify([...localPlugins].map(([id,x])=>[id,x.manifestHash,x.definitionHash]).sort());
       const transform=rawBuf=>{
         const rawText=rawBuf.toString('utf8');
         if(rawText.trimStart().startsWith(SEALED_PREFIX))return {sealed:true};
+        if(pluginError)throw pluginError;
         const parsed=JSON.parse(rawText),cv=parsed?.catalogVersion;
         if(!SUPPORTED_CATALOG_VERSIONS.has(cv))throw Error('不支持的 provider-catalog.json catalogVersion：'+String(cv));
         const rawProviders=parsed.providers&&typeof parsed.providers==='object'&&!Array.isArray(parsed.providers)?parsed.providers:{};
@@ -444,7 +461,7 @@ async function handleCollect(req,reader=null) {
         }
         return {sealed:false,cv,list};
       };
-      const {hash,value}=await readProjected(catalogPath,Number.MAX_SAFE_INTEGER,reader,{policy,transform,cache:includeKeySet.size===0,portable:v=>!v.sealed&&safeProjection(v)&&v.list.every(p=>!Object.hasOwn(p,'apiKey')&&!Object.keys(p.extra?.headers||{}).length&&!p.extra?.media)});
+      const {hash,value}=await readProjected(catalogPath,Number.MAX_SAFE_INTEGER,reader,{policy,transform,cache:includeKeySet.size===0&&!pluginError,portable:v=>!v.sealed&&safeProjection(v)&&v.list.every(p=>!Object.hasOwn(p,'apiKey')&&!Object.keys(p.extra?.headers||{}).length&&!p.extra?.media)});
       fileHashes['provider-catalog.json']=hash;
       if(value.sealed){
         domainStatus.providers='sealed';
@@ -548,7 +565,7 @@ async function handleCollect(req,reader=null) {
   }
 
   if(domainSet.has('roles')){
-    const inventory=await collectExtensionInventory(hostHome);
+    const inventory=await collectExtensionInventory(hostHome,{reader});
     let partial=inventory.roleStatus==='partial';
     async function walk(dir,prefix,role,base,depth=0){
       if(depth>4){role.resourceStatus='partial';return;}
@@ -633,7 +650,7 @@ async function handleCollect(req,reader=null) {
   }
 
   if (domainSet.has('extensions')) {
-    const inventory=await collectExtensionInventory(hostHome);
+    const inventory=await collectExtensionInventory(hostHome,{reader});
     result.extensions=inventory.items;
     for(const item of result.extensions)if(item.kind==='app')item.userConfig=await collectAppConfig(hostHome,item,fileHashes,absentPaths,reader);
     domainStatus.extensions=inventory.status;
@@ -852,7 +869,7 @@ async function handleApply(req) {
       // Never overwrite a directory belonging to another provider or an incomplete definition.
       for (const [rel,hash] of [[manifestRel,plugin?.manifestHash ?? null],[definitionRel,plugin?.definitionHash ?? null]]) {
         const full = await assertNoSymlinkOrEscape(hostHome,rel);
-        const liveHash = await pathExists(full) ? sha256(await readFile(full)) : null;
+        const liveHash = await pathExists(full) ? await hashFile(full) : null;
         if (liveHash !== hash || (expectedHashes[rel] && expectedHashes[rel] !== hash) || (expectedAbsentSet.has(rel) && hash !== null)) throw new Error('本地供应商定义在确认期间已变化：' + rel);
       }
       const previous = plugin?.definition || {};
@@ -928,11 +945,11 @@ async function handleApply(req) {
             if (!existsNow) {
               throw new Error('并发冲突：' + relPath + ' 在确认期间已被删除，已中止写入');
             }
-            if (sha256(await readFile(full)) !== expectedHashes[relPath]) {
+            if (await hashFile(full) !== expectedHashes[relPath]) {
               throw new Error(relPath + ' 在确认期间已被修改（哈希不一致），已中止写入');
             }
           }
-          operations.push({relPath, buf: Buffer.from(content, 'utf8'), binary: false, effectMode: 'RESTART_REQUIRED'});
+          operations.push(textOperation(relPath,content,false,{effectMode:'RESTART_REQUIRED'}));
         }
       }
       if (agent.avatars && typeof agent.avatars === 'object') {
@@ -946,7 +963,7 @@ async function handleApply(req) {
           if (buf.length > MAX_AVATAR_BYTES) {
             continue;
           }
-          operations.push({relPath, buf, binary: true, effectMode: 'LIVE'});
+          operations.push(textOperation(relPath,b64,true,{effectMode:'LIVE'}));
         }
       }
     }
@@ -1059,7 +1076,7 @@ async function handleApply(req) {
         if(old&&!binary&&hasAgentLocalCredential(old.toString('utf8')))throw Error('目标角色文件含本机凭据，禁止覆盖');
         if(old?.equals(buf))continue;
         if(operations.some(x=>x.relPath===relPath))throw Error('重复角色文件');
-        operations.push({relPath,buf,binary,observedHash:old?sha256(old):null,effectMode:'RESTART_REQUIRED'});
+        operations.push(textOperation(relPath,value,binary,{observedHash:old?sha256(old):null,effectMode:'RESTART_REQUIRED'}));
       }
     }
     if(operations.some(op=>rolePathParts(op.relPath))){appliedDomains.push('roles');restartRequired=true;}
@@ -1150,7 +1167,7 @@ async function handleApply(req) {
         }
         const relPath = 'skills/' + sk.id + '/' + cleanSub;
         await assertNoSymlinkOrEscape(hostHome, relPath);
-        operations.push({relPath, buf: Buffer.from(content, 'utf8'), binary: false, effectMode: 'LIVE'});
+        operations.push(textOperation(relPath,content,false,{effectMode:'LIVE'}));
       }
     }
     if (operations.some((op) => op.relPath.startsWith('skills/'))) {
@@ -1176,7 +1193,7 @@ async function handleApply(req) {
       }
       if(operations.some(op=>op.relPath===rel))throw new Error('恢复计划重复写入与删除：'+rel);
       const full=await assertNoSymlinkOrEscape(hostHome,rel);
-      if(!(await pathExists(full))||sha256(await readFile(full))!==expectedHashes[rel])throw new Error('恢复删除文件已发生变化：'+rel);
+      if(!(await pathExists(full))||await hashFile(full)!==expectedHashes[rel])throw new Error('恢复删除文件已发生变化：'+rel);
       operations.push({relPath:rel,buf:null,binary,remove:true,observedHash:expectedHashes[rel],effectMode:domain==='agents'?'RESTART_REQUIRED':'LIVE'});
       if(!appliedDomains.includes(domain))appliedDomains.push(domain);
       if(domain==='agents')restartRequired=true;
@@ -1219,21 +1236,21 @@ async function handleApply(req) {
   }
 
   // 事务阶段 1：复用现有加密备份库（零明文落盘）与统一 sync-journal.json
-  const backupFiles = {};
-  const absentBefore = [];
-  const origRawMap = new Map();
-  const origHashMap = new Map();
+  const absentBefore=[],origRawMap=new Map(),origHashMap=new Map(),byPath=new Map();
 
   for (const op of operations) {
-    const full = await assertNoSymlinkOrEscape(hostHome, op.relPath);
-    if (isAgentConfigPath(op.relPath) && !op.remove) assertAgentConfigPortable(op.buf.toString('utf8'));
-    if (await pathExists(full)) {
-      const oldBuf = await readFile(full);
-      if (isAgentConfigPath(op.relPath)) assertAgentConfigPortable(oldBuf.toString('utf8'));
-      origRawMap.set(op.relPath, oldBuf);
-      origHashMap.set(op.relPath, sha256(oldBuf));
-      if ((Object.hasOwn(op, 'observedHash') && op.observedHash !== sha256(oldBuf)) || (Object.hasOwn(expectedHashes,op.relPath)&&expectedHashes[op.relPath]!==sha256(oldBuf)) || expectedAbsentSet.has(op.relPath)) throw new Error('回滚前文件已变化：' + op.relPath);
-      backupFiles[op.relPath] = op.binary ? {encoding: 'base64', data: oldBuf.toString('base64')} : oldBuf.toString('utf8');
+    if(byPath.has(op.relPath))throw Error('事务文件路径重复：'+op.relPath);byPath.set(op.relPath,op);
+    const full=await assertNoSymlinkOrEscape(hostHome,op.relPath);
+    if(isAgentConfigPath(op.relPath)&&!op.remove)assertAgentConfigPortable(op.buf.toString('utf8'));
+    if(await pathExists(full)){
+      let oldHash;
+      if(originalMixedBackup||isAgentConfigPath(op.relPath)){
+        const oldBuf=await readFile(full);
+        if(isAgentConfigPath(op.relPath))assertAgentConfigPortable(oldBuf.toString('utf8'));
+        oldHash=sha256(oldBuf);if(originalMixedBackup)origRawMap.set(op.relPath,oldBuf);else oldBuf.fill(0);
+      }else oldHash=await hashFile(full);
+      origHashMap.set(op.relPath,oldHash);
+      if((Object.hasOwn(op,'observedHash')&&op.observedHash!==oldHash)||(Object.hasOwn(expectedHashes,op.relPath)&&expectedHashes[op.relPath]!==oldHash)||expectedAbsentSet.has(op.relPath))throw Error('回滚前文件已变化：'+op.relPath);
     } else {
       if ((Object.hasOwn(op, 'observedHash') && op.observedHash !== null)||Object.hasOwn(expectedHashes,op.relPath)) throw new Error('回滚前文件已被删除：' + op.relPath);
       absentBefore.push(op.relPath);
@@ -1244,7 +1261,19 @@ async function handleApply(req) {
   const backupMeta = originalMixedBackup || await backupStore.create({
     hostHome,
     reason: req.action === 'rollback' ? 'rollback:' + req.backupId : (req.reason || 'runtime-apply'),
-    files: backupFiles,
+    filePaths:[...origHashMap.keys()],
+    fileSource:async function*(){
+      for(const [rel,expected] of origHashMap){
+        const full=await assertNoSymlinkOrEscape(hostHome,rel),old=await readFile(full);
+        try{
+          if(sha256(old)!==expected)throw Error('备份期间原文件已变化：'+rel);
+          if(isAgentConfigPath(rel))assertAgentConfigPortable(old.toString('utf8'));
+          const binary=byPath.get(rel).binary,text=binary?null:old.toString('utf8');
+          if(!binary&&!Buffer.from(text,'utf8').equals(old))throw Error('原文本无法无损回滚，拒绝覆盖：'+rel);
+          yield [rel,binary?{encoding:'base64',data:old.toString('base64')}:text];
+        }finally{old.fill(0);}
+      }
+    },
     absentPaths: absentBefore,
     runtime: true,
     expectedAfter,
@@ -1275,34 +1304,38 @@ async function handleApply(req) {
         throw new Error('模拟第 ' + idx + ' 个文件写入失败');
       }
       const full = await assertNoSymlinkOrEscape(hostHome, op.relPath);
-      const expectHash = op.remove ? null : sha256(op.buf);
+      const expectHash=expectedAfter[op.relPath];
       const liveExists = await pathExists(full);
-      if (origHashMap.has(op.relPath) ? (!liveExists || sha256(await readFile(full)) !== origHashMap.get(op.relPath)) : liveExists) {
+      if (origHashMap.has(op.relPath) ? (!liveExists || await hashFile(full) !== origHashMap.get(op.relPath)) : liveExists) {
         throw new Error('并发冲突：写前文件已变化，已停止写入 ' + op.relPath);
       }
       if (op.remove) await rm(full, {force: true});
       else await atomicWriteBuffer(full, op.buf);
       written.push(op.relPath);
       writtenHashes[op.relPath] = expectHash;
-      const actualHash = await pathExists(full) ? sha256(await readFile(full)) : null;
+      const actualHash = await pathExists(full) ? await hashFile(full) : null;
       if (actualHash !== expectHash) {
         throw new Error('原子写入回读哈希不一致：' + op.relPath);
       }
     }
   } catch (writeErr) {
-    let rollbackVerified = true;
+    let rollbackVerified=true,rollbackFiles=null;
+    if(!originalMixedBackup&&written.some(rel=>origHashMap.has(rel))){try{rollbackFiles=(await backupStore.load(backupMeta.id)).files;}catch{rollbackVerified=false;}}
     for (const rel of [...written].reverse()) {
       try {
         const target = await assertNoSymlinkOrEscape(hostHome, rel);
         // 安全回滚检查：仅当目标文件当前内容仍等于本次写入的哈希时才回滚，防止覆盖第三方随后修改的文件
-        if ((await pathExists(target) ? sha256(await readFile(target)) : null) !== writtenHashes[rel]) {
+        if ((await pathExists(target) ? await hashFile(target) : null) !== writtenHashes[rel]) {
           rollbackVerified = false;
           continue;
         }
-        if (origRawMap.has(rel)) {
-          const oldBuf = origRawMap.get(rel);
-          await atomicWriteBuffer(target, oldBuf);
-          if (sha256(await readFile(target)) !== origHashMap.get(rel)) {
+        if (origHashMap.has(rel)) {
+          const stored=rollbackFiles?.[rel];
+          const oldBuf=originalMixedBackup?origRawMap.get(rel):typeof stored==='string'?Buffer.from(stored,'utf8'):stored?.encoding==='base64'?Buffer.from(stored.data,'base64'):null;
+          if(!oldBuf||sha256(oldBuf)!==origHashMap.get(rel))throw Error('事务前备份数据缺失或损坏');
+          await atomicWriteBuffer(target,oldBuf);
+          if(!originalMixedBackup)oldBuf.fill(0);
+          if (await hashFile(target) !== origHashMap.get(rel)) {
             rollbackVerified = false;
           }
         } else {
