@@ -21,3 +21,19 @@ test('snapshot bridge uses catalog only, skips excluded projects/domains and pre
   await publishIndexedSnapshot(repo,selected,{domains:['agents'],selection:{items:{agents:['b']}}});repo.close();
   repo=await openIndexedRepository(t,pw);const all=await readIndexedSnapshot(repo);assert.deepEqual(all.agents,[selected.agents[0],s.agents[1]]);assert.deepEqual(all.extensions,s.extensions);assert.deepEqual(all.providers,s.providers);repo.close();
 });
+
+test('restore skips unchecked model and API key encrypted resources, while full reads still verify',async()=>{
+  const t=remote();let repo=await openIndexedRepository(t,pw);
+  const s=emptyIndexedSnapshot();s.scope=['providers'];s.domainStatus.providers='complete';
+  s.providers=[{id:'p',models:['m1','m2'],modelSpecs:{m1:{contextWindow:1000},m2:{contextWindow:2000}},api:'openai',baseUrl:'https://example.test',apiKey:'test-secret'}];
+  await publishIndexedSnapshot(repo,s);repo.close();repo=await openIndexedRepository(t,pw);
+  t.reads.length=0;
+  const selected=await readIndexedSnapshot(repo,{domains:['providers'],selection:{models:[['p','m2']],keys:['p']},projectResources:true});
+  const selectedReads=new Set(t.reads);
+  assert.deepEqual(selected.providers[0].models,['m1']);assert.equal(selected.providers[0].modelSpecs.m2,undefined);assert.equal(selected.providers[0].apiKey,undefined);
+  t.reads.length=0;
+  const full=await readIndexedSnapshot(repo,{domains:['providers']});
+  assert.deepEqual(full.providers,s.providers);
+  assert.ok(new Set(t.reads.filter(x=>!selectedReads.has(x)&&x.includes('/chunks/'))).size>=3);
+  repo.close();
+});

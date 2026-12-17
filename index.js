@@ -420,7 +420,7 @@ export async function apply(ctx) {
     const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : null;
     if (mode === 'merge' && !mergePriority) throw new SyncError('合并恢复必须明确选择本地优先、备份优先或手动选择');
     const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
-    const cloudSnapshot = await indexed.readEnvelope(b.envelope,b.password,{domains,selection:b.selection});
+    const cloudSnapshot = await indexed.readEnvelope(b.envelope,b.password,{domains,selection:b.selection,projectResources:true});
     const localSnapshot = await collectForRestore(b,cloudSnapshot,domains);
 
     if (expectedLocalFp && restoreFingerprint(localSnapshot) !== expectedLocalFp) {
@@ -799,7 +799,7 @@ export async function apply(ctx) {
 
     route('inspect', async (b) => {
       const domains = Array.isArray(b.domains) ? b.domains : SYNC_DOMAINS;
-      const s = await indexed.readEnvelope(b.envelope,b.password,{domains,selection:b.selection});
+      const s = await indexed.readEnvelope(b.envelope,b.password,{domains,selection:b.selection,projectResources:true});
       const local = await collect(ctx, [], {allowEmpty: true, full: true, domains, hostHome: b.hostHome});
       const l=projectSelection(local,b.selection), r=projectSelection(s,b.selection);
       return {snapshot: summary(r), diff: diff(l, r), domainDiff: diffDomains(l, r)};
@@ -1160,7 +1160,7 @@ export async function apply(ctx) {
       const mergePriority = ['manual', 'local', 'remote'].includes(b.mergePriority) ? b.mergePriority : null;
     if (mode === 'merge' && !mergePriority) throw new SyncError('合并恢复必须明确选择本地优先、备份优先或手动选择');
       const domains = b.domains !== undefined ? normalizeDomains(b.domains) : SYNC_DOMAINS;
-      const cloudSnapshot = await indexed.readEnvelope(b.envelope,b.password,{domains,selection:b.selection});
+      const cloudSnapshot = await indexed.readEnvelope(b.envelope,b.password,{domains,selection:b.selection,projectResources:true});
       const localSnapshot = await collectForRestore(b,cloudSnapshot,domains);
       const {compatibility} = await getHostAdapter(ctx, {hostHome: b.hostHome, dataDir: ctx.dataDir});
       const baseState = !b.source && b.repo ? await syncState.load(b.repo) : null;
