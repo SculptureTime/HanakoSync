@@ -367,7 +367,7 @@ async function collectSkillFiles(dir, relPrefix = '', depth = 0, out = {}, obser
         const buf = reader?await reader.read(full,MAX_TEXT_BYTES,{portable:b=>!b.includes(0)&&!hasAgentLocalCredential(b.toString('utf8'))}):await readFile(full);
         if (!buf.includes(0) && Buffer.from(buf.toString('utf8'),'utf8').equals(buf)) {
           out[rel] = buf.toString('utf8');
-          if(observation)observation.hashes[observation.prefix+rel]=sha256(buf);
+          if(observation)observation.hashes[observation.prefix+rel]=(reader?reader.hash(buf):sha256(buf));
         } else if(observation)observation.complete=false;
       } else if(observation)observation.complete=false;
     }
@@ -540,7 +540,7 @@ async function handleCollect(req,reader=null) {
             continue;
           }
           files[fileName] = text;
-          fileHashes['agents/' + entry.name + '/' + fileName] = sha256(buf);
+          fileHashes['agents/' + entry.name + '/' + fileName] = (reader?reader.hash(buf):sha256(buf));
         }
         if (isPrivate) {
           continue;
@@ -561,7 +561,7 @@ async function handleCollect(req,reader=null) {
             const buf = reader?await reader.read(avPath,MAX_AVATAR_BYTES):await readFile(avPath);
             if (buf.length <= MAX_AVATAR_BYTES) {
               avatars[av.name] = buf.toString('base64');
-              fileHashes['agents/' + entry.name + '/avatars/' + av.name] = sha256(buf);
+              fileHashes['agents/' + entry.name + '/avatars/' + av.name] = (reader?reader.hash(buf):sha256(buf));
             }
           }
         }
@@ -603,7 +603,7 @@ async function handleCollect(req,reader=null) {
           if(buf.length>MAX_TEXT_BYTES||buf.includes(0)||!Buffer.from(text).equals(buf)||hasAgentLocalCredential(text)){role.resourceStatus='partial';continue;}
           role.files[rel]=text;
         }
-        fileHashes[base+'/'+rel]=sha256(buf);
+        fileHashes[base+'/'+rel]=(reader?reader.hash(buf):sha256(buf));
       }
     }
     for(const item of inventory.items.filter(x=>x.kind==='role'&&x.installScope==='studio-local')){
@@ -1540,7 +1540,7 @@ async function main() {
       } else if (req.action === 'collect-packages') {
         const home=await validateHostHomeArg(req.hostHome);
         const inv=await collectExtensionInventory(home);
-        result={items:await collectLocalPackages(home,inv.items,Array.isArray(req.items)?req.items.slice(0,300):[],{dataDir:dirname(dirname(resolve(reqEncPath))),password:req.password,salt:req.salt,placements:inv.placements})};
+        result={items:await collectLocalPackages(home,inv.items,Array.isArray(req.items)?req.items:[],{dataDir:dirname(dirname(resolve(reqEncPath))),password:req.password,salt:req.salt,placements:inv.placements})};
       } else if (req.action === 'apply' || req.action === 'rollback') {
         result = await handleApply(req);
       } else {
