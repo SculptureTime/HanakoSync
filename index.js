@@ -35,7 +35,7 @@ import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,re
 import {runResourceIoProbe} from './lib/resource-probe.js';
 import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
 import {extensionInstallPlan} from './lib/extension-inventory.js';
-import {prepareInstallPackages,packagePlan,packageBytes,packageIdentity,packageMeta} from './lib/install-packages.js';
+import {prepareInstallPackages,packagePlan,packageBytes,packageIdentity,packageMeta,packageRecords,packageRecordKey,attachPackageRecords} from './lib/install-packages.js';
 import {packageSalt,packageKey,packageObjectStore,packageVolume,uploadPackageObjects,exportPackageFile,exportOfflinePackageBundle,decryptPackageObject,packagePlaintext,streamMeta} from './lib/package-stream.js';
 import {runRuntimeCollectPackages} from './lib/runtime-runner.js';
 import {createIndexedAppService,selectedCatalogSummary} from './lib/indexed-app.js';
@@ -150,44 +150,39 @@ export async function apply(ctx) {
   async function indexedBase(repo,source){const state=await syncState.load(repo);return source&&state?.indexSalt===source.root.salt?state:null;}
   async function observeHost(s,b){try{return await persistHostObservation(ctx.dataDir,b.hostHome||s._runtimeMeta?.dataHome?.path||'default',s);}catch{return {persisted:false};}}
   async function preparePackages(target,local,previous,b,online=true){
-    if(!target.extensions?.length)return target;
+    if(!packageRecords(target).length)return target;
     const salt=packageSalt(online?normalizeRepository(b.repo):null);
     return prepareInstallPackages(target,projectSelection(local,b.selection),previous,{online,fetcher:ctx.network?.fetch?.bind(ctx.network),localReader:items=>runRuntimeCollectPackages(ctx,{hostHome:b.hostHome,items,password:b.password,salt})});
   }
   async function stageSelectedPackages(local,previous,b){
-    if(!['complete','partial'].includes(local.domainStatus?.extensions))return [];
     const selected=structuredClone(projectSelection(local,b.selection));
+    for(const d of ['extensions','roles'])if(!['complete','partial'].includes(local.domainStatus?.[d]))selected[d]=[];
     await preparePackages(selected,local,previous,b);
-    return selected.extensions||[];
+    return packageRecords(selected);
   }
-  function attachPreparedPackages(target,prepared){
-    const map=new Map((prepared||[]).map(x=>[x.id,x]));
-    for(const item of target.extensions||[]){
-      const ready=map.get(item.id);
-      if(ready&&packageIdentity(ready)===packageIdentity(item)&&packageMeta(ready))item.packageBackup=ready.packageBackup;
-    }
+  function attachPreparedPackages(target,prepared){attachPackageRecords(target,prepared||[]);}
+  function allowedPackages(prepared,local,remote,domains){
+    const old=new Set(packageRecords(remote).map(packageRecordKey));
+    return (prepared||[]).filter(x=>domains.includes(x.packageDomain)&&['complete','partial'].includes(local.domainStatus?.[x.packageDomain])&&
+      !(local.domainStatus?.[x.packageDomain]==='partial'&&old.has(packageRecordKey(x))));
   }
   function attachSyncPackages(result,local,remote,prepared){
-    if(!['complete','partial'].includes(local.domainStatus?.extensions)||!['complete','partial'].includes(result.remoteTarget.domainStatus?.extensions))return;
-    if(local.domainStatus?.extensions==='partial'){
-      const old=new Set((remote?.extensions||[]).map(x=>x.id));
-      prepared=prepared.filter(x=>!old.has(x.id));
-    }
-    const before=new Map((result.remoteTarget.extensions||[]).map(x=>[x.id,JSON.stringify(x.packageBackup??null)]));
-    attachPreparedPackages(result.remoteTarget,prepared);
-    const changed=(result.remoteTarget.extensions||[]).filter(x=>before.get(x.id)!==JSON.stringify(x.packageBackup??null));
-    if(changed.length){
-      result.remoteWriteNeeded=true;
-      if(!result.remoteWritableDomains.includes('extensions'))result.remoteWritableDomains.push('extensions');
-      for(const x of changed)if(!result.planItems.some(y=>y.id==='extensions.'+x.id+'.package'))result.planItems.push({id:'extensions.'+x.id+'.package',domain:'extensions',entityId:x.id,kind:'modify',title:x.id,detail:'更新安装包链接或加密分片索引',defaultChoice:'local'});
+    const eligible=['extensions','roles'].filter(d=>['complete','partial'].includes(result.remoteTarget.domainStatus?.[d]));
+    const before=new Map(packageRecords(result.remoteTarget).map(x=>[packageRecordKey(x),JSON.stringify(x.packageBackup??null)]));
+    attachPreparedPackages(result.remoteTarget,allowedPackages(prepared,local,remote,eligible));
+    for(const x of packageRecords(result.remoteTarget)){
+      if(before.get(packageRecordKey(x))===JSON.stringify(x.packageBackup??null))continue;
+      result.remoteWriteNeeded=true;const d=x.packageDomain;
+      if(!result.remoteWritableDomains.includes(d))result.remoteWritableDomains.push(d);
+      if(!result.planItems.some(y=>y.id===d+'.'+x.id+'.package'))result.planItems.push({id:d+'.'+x.id+'.package',domain:d,entityId:x.id,kind:'modify',title:x.id,detail:'更新安装包链接或加密分片索引',defaultChoice:'local'});
     }
   }
   async function publishPackages(target,previous,b,gh){
-    if(!target.extensions?.some(x=>streamMeta(x.packageBackup?.stream)))return {uploaded:0,reused:0,bytes:0};
+    if(!packageRecords(target).some(x=>streamMeta(x.packageBackup?.stream)))return {uploaded:0,reused:0,bytes:0};
     await gh.check();
     const current=await gh.readIndexRoot(),batch=await gh.beginIndexBatch?.(current?.sha||null);
     try{
-      const result=await uploadPackageObjects(target.extensions,b.password,packageStore,(id,text)=>(batch||gh).putPackageObject(id,text),{previous:previous?.extensions||[]});
+      const result=await uploadPackageObjects(packageRecords(target),b.password,packageStore,(id,text)=>(batch||gh).putPackageObject(id,text),{previous:packageRecords(previous)});
       if(batch)result.batch=await batch.finish();
       return result;
     }finally{await batch?.abort();}
@@ -273,7 +268,7 @@ export async function apply(ctx) {
     const baseState = await indexedBase(b.repo,remoteRead);
     const mergeResult = mergeSnapshots(baseState?.snapshot || null, localSnapshot, remoteSnapshot, {strategy, decisions, selection:b.selection});
 
-    if(domains.includes('extensions'))attachSyncPackages(mergeResult,localSnapshot,remoteSnapshot,preparedPackages??await stageSelectedPackages(localSnapshot,remoteSnapshot,b));
+    if((domains.includes('extensions')||domains.includes('roles')))attachSyncPackages(mergeResult,localSnapshot,remoteSnapshot,preparedPackages??await stageSelectedPackages(localSnapshot,remoteSnapshot,b));
     if(mergeResult.remoteWriteNeeded)validateSnapshot(mergeResult.remoteTarget);
     // Upload/verify immutable package objects before any host write or root CAS.
     if(mergeResult.remoteWriteNeeded)await publishPackages(mergeResult.remoteTarget,remoteSnapshot,b,gh);
@@ -823,7 +818,7 @@ export async function apply(ctx) {
       const selected = projectSelection(s,b.selection);
       await preparePackages(selected,s,null,b,false);
       const backup=await indexed.exportOffline(selected,b.password);
-      return {...backup,snapshot:summary(selected),packages:packagePlan(s,selected),packageVolume:packageVolume(selected.extensions)};
+      return {...backup,snapshot:summary(selected),packages:packagePlan(s,selected),packageVolume:packageVolume(packageRecords(selected))};
     });
 
     route('inspect', async (b) => {
@@ -837,10 +832,10 @@ export async function apply(ctx) {
     async function describeRestoreSource(s,b,cloud=false,catalog=null,remoteTransport=null) {
       const {compatibility}=await getHostAdapter(ctx,{hostHome:b.hostHome,dataDir:ctx.dataDir});
       let packageSourceId=null,packages=[];
-      if(s.extensions?.length){
-        const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions'],hostHome:b.hostHome});
+      if(packageRecords(s).length){
+        const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions','roles'],hostHome:b.hostHome});
         packages=packagePlan(local,s);
-        packageSources.clear();packageSourceId=randomUUID();packageSources.set(packageSourceId,{snapshot:{extensions:s.extensions},password:b.password,remote:cloud?(remoteTransport||github(b)):null,expires:Date.now()+30*60*1000});
+        packageSources.clear();packageSourceId=randomUUID();packageSources.set(packageSourceId,{snapshot:{extensions:s.extensions,roles:s.roles},password:b.password,remote:cloud?(remoteTransport||github(b)):null,expires:Date.now()+30*60*1000});
       }
       return {snapshot:catalog?.summary||summary(s),inventory:catalog?.inventory||localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities},packages,packageSourceId};
     }
@@ -861,7 +856,7 @@ export async function apply(ctx) {
     route('packages.export',async b=>{
       const source=packageSources.get(b.packageSourceId);
       if(!source||source.expires<Date.now())throw new SyncError('请重新读取备份');
-      const record=source.snapshot.extensions.find(x=>x.id===b.id),meta=streamMeta(record?.packageBackup?.stream);
+      const record=packageRecords(source.snapshot).find(x=>x.id===b.id&&x.packageDomain===(b.domain||'extensions')),meta=streamMeta(record?.packageBackup?.stream);
       if(!meta)throw new SyncError('此安装包不是流式备份格式');
       const key=await packageKey(source.password,meta.salt);
       try{
@@ -882,7 +877,7 @@ export async function apply(ctx) {
     route('packages.chunk',async b=>{
       const source=packageSources.get(b.packageSourceId);
       if(!source||source.expires<Date.now())throw new SyncError('安装包读取已过期，请重新读取备份');
-      const record=source.snapshot.extensions.find(x=>x.id===b.id);
+      const record=packageRecords(source.snapshot).find(x=>x.id===b.id&&x.packageDomain===(b.domain||'extensions'));
       const bytes=packageBytes(record);
       const offset=b.offset;
       if(!Number.isSafeInteger(offset)||offset<0||offset>=bytes.length||offset%(256*1024)!==0)throw new SyncError('安装包分片位置无效');
@@ -891,7 +886,7 @@ export async function apply(ctx) {
     route('packages.recheck',async b=>{
       const source=packageSources.get(b.packageSourceId);
       if(!source||source.expires<Date.now())throw new SyncError('请重新读取备份');
-      const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions'],hostHome:b.hostHome});
+      const local=await collect(ctx,[],{allowEmpty:true,full:true,domains:['extensions','roles'],hostHome:b.hostHome});
       return {packages:packagePlan(local,source.snapshot)};
     });
     route('extensions.plan',async b=>{
@@ -968,17 +963,16 @@ export async function apply(ctx) {
           throw new SyncError('所选数据域均未完整读取，已阻止首次上传');
         }
       }
-      if(appliedDomains.includes('extensions')){
-        let prepared=preparedPackages??await stageSelectedPackages(s,previous,b);
-        if(s.domainStatus?.extensions==='partial'){const oldIds=new Set((previous?.extensions||[]).map(x=>x.id));prepared=prepared.filter(x=>!oldIds.has(x.id));}
-        attachPreparedPackages(toWrite,prepared);
+      if(appliedDomains.some(d=>d==='extensions'||d==='roles')){
+        const prepared=preparedPackages??await stageSelectedPackages(s,previous,b);
+        attachPreparedPackages(toWrite,allowedPackages(prepared,s,previous,appliedDomains));
       }
       const packageUpload=await publishPackages(toWrite,previous,b,gh);
       const written = await indexed.write(b,toWrite,appliedDomains,b.selection,expectedSha);
       const prevBase = await indexedBase(b.repo,current);
       const nextBase = prevBase?.snapshot ? replaceSelectedDomains(s, prevBase.snapshot, appliedDomains,b.selection).snapshot : toWrite;
       await syncState.save(b.repo, written.sha, nextBase,{indexSalt:written.root.salt});
-      return {sha:written.sha,metrics:written.metrics, blockedDomains, appliedDomains,packages:appliedDomains.includes('extensions')?packagePlan(s,toWrite):[],packageUpload};
+      return {sha:written.sha,metrics:written.metrics, blockedDomains, appliedDomains,packages:appliedDomains.some(d=>d==='extensions'||d==='roles')?packagePlan(s,toWrite):[],packageUpload};
     }
 
     route('push.preview', async (b) => {
@@ -1027,8 +1021,8 @@ export async function apply(ctx) {
         const previewDiff = mergeSnapshots(null, filtered.snapshot, null, {strategy: 'local'});
         items = previewDiff.planItems;
       }
-      const preparedPackages=appliedDomains.includes('extensions')?await stageSelectedPackages(s,old,b):[];
-      const volume=packageVolume(preparedPackages,old?.extensions||[]);
+      const preparedPackages=appliedDomains.some(d=>d==='extensions'||d==='roles')?await stageSelectedPackages(s,old,b):[];
+      const volume=packageVolume(preparedPackages,packageRecords(old));
       const localFingerprint = snapshotFingerprint(s);
       const planId = storePlan({
         preparedPackages,
@@ -1140,9 +1134,9 @@ export async function apply(ctx) {
         : mergeResult.localWriteNeeded
         ? domainsWritableOnHost(compatibility, mergeResult.localWritableDomains)
         : {ok: true, unsupported: [], reason: compatibility.reason};
-      const preparedPackages=domains.includes('extensions')?await stageSelectedPackages(localSnapshot,remoteSnapshot,b):[];
+      const preparedPackages=domains.some(d=>d==='extensions'||d==='roles')?await stageSelectedPackages(localSnapshot,remoteSnapshot,b):[];
       attachSyncPackages(mergeResult,localSnapshot,remoteSnapshot,preparedPackages);
-      const volume=packageVolume(preparedPackages,remoteSnapshot?.extensions||[]);
+      const volume=packageVolume(preparedPackages,packageRecords(remoteSnapshot));
       const extensionPlan=domains.includes('extensions')?extensionInstallPlan(projectSelection(localSnapshot,b.selection).extensions,projectSelection(mergeResult.remoteTarget,b.selection).extensions):[];
       const localFingerprint = snapshotFingerprint(localSnapshot);
       const expectedSha = remoteRead?.sha || null;

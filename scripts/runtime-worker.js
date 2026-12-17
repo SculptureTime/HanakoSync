@@ -601,6 +601,7 @@ async function handleCollect(req,reader=null) {
       try{await walk(await assertNoSymlinkOrEscape(hostHome,base),'',role,base);}
       catch{role.resourceStatus='partial';}
       if(!role.installation){partial=true;continue;}
+      if(item.packageHint)role.installation.packageHint=item.packageHint;
       if(!Object.keys(role.files).length&&!Object.keys(role.images).length)role.resourceStatus='partial';
       result.roles.push(role);
     }

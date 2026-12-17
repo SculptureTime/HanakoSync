@@ -193,7 +193,7 @@ function renderPackageRecovery(r){
     list.replaceChildren();
     for(const x of items){
       const p=x.package,row=node('div','package-row');
-      const title=node('div','package-title');title.append(node('strong','',x.id),node('span','note',(x.version||'未知版本')+' · '+(x.installed?'已安装同版本':'待手动安装')));row.append(title);
+      const title=node('div','package-title');title.append(node('strong','',(x.domain==='roles'?'角色 · ':'')+x.id),node('span','note',(x.version||'未知版本')+' · '+(x.installed?'已安装同版本':'待手动安装')));row.append(title);
       if(p.stale)row.append(node('p','note','上次备份保留，本次未能重新验证'));
       if(p.mode==='link'){
         const a=document.createElement('a');a.href=p.url;a.target='_blank';a.rel='noopener noreferrer';a.textContent='下载安装包';a.title='SHA256: '+p.sha256;row.append(a);
@@ -202,13 +202,13 @@ function renderPackageRecovery(r){
           if(!r.packageSourceId)return toast('请先重新读取备份','warning');
           try{
             if(p.stream){
-              const exported=await req('packages.export',{packageSourceId:r.packageSourceId,id:x.id});
+              const exported=await req('packages.export',{packageSourceId:r.packageSourceId,id:x.id,domain:x.domain});
               row.append(node('p','note','安装包已校验并保存：'+exported.path));
               toast('安装包已保存，请在宿主手动安装','success');return;
             }
             const parts=[];let offset=0;
             while(offset<p.size){
-              const chunk=await req('packages.chunk',{packageSourceId:r.packageSourceId,id:x.id,offset});
+              const chunk=await req('packages.chunk',{packageSourceId:r.packageSourceId,id:x.id,domain:x.domain,offset});
               if(chunk.size!==p.size)throw Error('安装包大小不一致');
               const bytes=Uint8Array.from(atob(chunk.data),c=>c.charCodeAt(0));
               if(!bytes.length||bytes.length!==Math.min(256*1024,p.size-offset))throw Error('安装包分片异常');

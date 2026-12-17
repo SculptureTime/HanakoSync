@@ -78,3 +78,17 @@ test('MCP portable launch options preserve target credentials and never activate
   assert.equal(restored.data.mcp.connectors[1].enabled,false);
   assert.deepEqual(restored.data.mcp.connectors[1].args,input.args);
 });
+
+test('role-only package preparation and merge do not require extension selection',async()=>{
+  const {packageRecords}=await import('../lib/install-packages.js');
+  const roleInstall={id:'role-a',kind:'role',version:'1',installScope:'studio-local',source:{repo:'owner/roles'}};
+  const local={version:2,scope:['roles'],domainStatus:{roles:'complete'},providers:[],roles:[{id:'role-a',installation:roleInstall,files:{'prompt.md':'hi'}}],extensions:[]};
+  const target=structuredClone(local);
+  const artifact={mode:'archive',name:'role-role-a-1.zip',sha256:sha(zip),size:zip.length,data:zip.toString('base64')};
+  await prepareInstallPackages(target,local,null,{online:false,localReader:async rows=>{assert.equal(rows.length,1);assert.equal(rows[0].kind,'role');return [{id:'role-a',packageBackup:artifact}];}});
+  assert.deepEqual(target.roles[0].packageBackup,artifact);assert.equal(target.extensions.length,0);
+  assert.equal(packageRecords(target)[0].packageDomain,'roles');
+  const plan=packagePlan(local,target);assert.equal(plan[0].domain,'roles');assert.equal(plan[0].installed,true);
+  const merged=mergeSnapshots(target,local,target,{strategy:'local'});
+  assert.equal(merged.localWriteNeeded,false);assert.deepEqual(merged.remoteTarget.roles[0].packageBackup,artifact);
+});
