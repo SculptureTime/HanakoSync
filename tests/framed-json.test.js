@@ -4,7 +4,7 @@ import {randomBytes} from 'node:crypto';
 import {mkdtemp,readFile,writeFile,rm,readdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {writeFramedJson,readFramedJson,isFramedJson} from '../lib/framed-json.js';
+import {writeFramedJson,readFramedJson,isFramedJson,framedLazyObject} from '../lib/framed-json.js';
 test('framed IPC roundtrip over 32 MiB, bounded authenticated frames and no plaintext',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'hs-framed-'));const path=join(dir,'data.enc'),key=randomBytes(32);
   try{
@@ -26,5 +26,18 @@ test('framed stream rejects missing terminal, reordered, modified, wrong directi
     const corrupt=Buffer.from(raw);corrupt[header+40]^=1;variants.push(corrupt);
     for(const v of variants){await writeFile(path,v);await assert.rejects(readFramedJson(path,key,'job:response'));}
     const cyclic={};cyclic.x=cyclic;await assert.rejects(writeFramedJson(path,cyclic,key,'job:response'));assert.deepEqual(await readdir(dir),['data.enc']);
+  }finally{key.fill(0);await rm(dir,{recursive:true,force:true});}
+});
+
+test('lazy rollback source emits file preimages incrementally and rejects duplicate keys',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'hs-lazy-rollback-')),path=join(dir,'data.enc'),key=randomBytes(32);
+  try{
+    let count=0;
+    const files=framedLazyObject(async function*(){for(let i=0;i<40;i++){count++;yield ['file-'+i,'a'.repeat(900000)];}});
+    const metrics=await writeFramedJson(path,{files},key,'rollback:test');
+    assert.equal(count,40);assert.ok(metrics.plainBytes>32*1024*1024);
+    const result=await readFramedJson(path,key,'rollback:test');assert.equal(Object.keys(result.files).length,40);assert.equal(result.files['file-39'].length,900000);
+    const invalid=framedLazyObject(async function*(){yield ['same','first'];yield ['same','second'];});
+    await assert.rejects(writeFramedJson(path,invalid,key,'rollback:test'));assert.deepEqual(await readdir(dir),['data.enc']);
   }finally{key.fill(0);await rm(dir,{recursive:true,force:true});}
 });

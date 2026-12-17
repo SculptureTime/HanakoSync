@@ -195,3 +195,24 @@ test('V4 managed file collection reuses encrypted resource bytes across worker p
     assert.equal(three.fileCache.bodyReads,1);assert.notDeepEqual(three.fileHashes,one.fileHashes);
   }finally{await rm(work,{recursive:true,force:true});}
 });
+
+test('managed collector reuses provider and settings projections but rereads selected credential material',async()=>{
+  const work=await mkdtemp(join(tmpdir(),'hs-domain-projection-')),hostHome=join(work,'home'),dataDir=join(work,'app-data');
+  try{
+    await mkdir(join(hostHome,'user'),{recursive:true});await mkdir(dataDir,{recursive:true});
+    const catalog=key=>JSON.stringify({catalogVersion:2,providers:{p:{base_url:'https://example.test',api:'openai',api_key:key,models:['m']}}});
+    await writeFile(join(hostHome,'provider-catalog.json'),catalog('test-only-key-one'));
+    await writeFile(join(hostHome,'user','preferences.json'),JSON.stringify({theme:'dark',accessToken:'protected'}));
+    await writeFile(join(hostHome,'user','user.md'),'portable notes');
+    const ctx={dataDir,runtime:createMockManagedRuntime().runtime};
+    const a=await runRuntimeCollect(ctx,{hostHome,domains:['providers','settings']});
+    const b=await runRuntimeCollect(ctx,{hostHome,domains:['providers','settings']});
+    assert.equal(a.providers[0].hasApiKey,true);assert.equal(a.providers[0].apiKey,undefined);
+    assert.deepEqual(b.providers,a.providers);assert.deepEqual(b.settings,a.settings);assert.deepEqual(b.fileHashes,a.fileHashes);
+    assert.equal(b.fileCache.bodyReads,0);assert.equal(b.fileCache.projectionHits,2);
+    const c=await runRuntimeCollect(ctx,{hostHome,domains:['providers'],includeKeys:['p']});
+    assert.equal(c.providers[0].apiKey,'test-only-key-one');assert.equal(c.fileCache.bodyReads,1);
+    await writeFile(join(hostHome,'provider-catalog.json'),catalog('test-only-key-two'));
+    const d=await runRuntimeCollect(ctx,{hostHome,domains:['providers']});assert.equal(d.fileCache.bodyReads,1);assert.notEqual(d.fileHashes['provider-catalog.json'],a.fileHashes['provider-catalog.json']);
+  }finally{await rm(work,{recursive:true,force:true});}
+});
