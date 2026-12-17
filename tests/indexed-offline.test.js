@@ -1,0 +1,36 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm,readFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {randomBytes} from 'node:crypto';
+import {emptyIndexedSnapshot,readIndexedSnapshot,withIndexedRepository} from '../lib/indexed-snapshot.js';
+import {exportIndexedOffline,importIndexedEnvelope,OFFLINE_INDEX_MAGIC,startIndexedOfflineImport} from '../lib/indexed-offline.js';
+
+const pw='test-only-offline-password-123';
+test('offline V4 copy is portable, rejects legacy/tampered files, no network',async()=>{
+  const a=await mkdtemp(join(tmpdir(),'hs-off-a-')),b=await mkdtemp(join(tmpdir(),'hs-off-b-'));let imported;
+  try{
+    const snap=emptyIndexedSnapshot();snap.scope=['agents'];snap.domainStatus.agents='complete';snap.agents=[{id:'a',files:{'AGENTS.md':'private-content'}}];
+    const backup=await exportIndexedOffline(a,snap,pw);assert.ok(backup.envelope.startsWith(OFFLINE_INDEX_MAGIC));assert.equal(backup.offlineFile,null);assert.ok(!backup.envelope.includes('private-content'));
+    imported=await importIndexedEnvelope(b,backup.envelope,pw);
+    assert.deepEqual((await withIndexedRepository(imported.transport,pw,r=>readIndexedSnapshot(r))).agents,snap.agents);
+    await assert.rejects(importIndexedEnvelope(b,backup.envelope,'incorrect-password-123456'));
+    await assert.rejects(importIndexedEnvelope(b,'{"version":2}',pw),/不支持/);
+    const lines=backup.envelope.trimEnd().split('\n'),obj=JSON.parse(lines[2]);obj.text=obj.text.replace(/"a":"./,'"a":"!');lines[2]=JSON.stringify(obj);
+    await assert.rejects(importIndexedEnvelope(b,lines.join('\n')+'\n',pw));
+  }finally{await imported?.close();await rm(a,{recursive:true,force:true});await rm(b,{recursive:true,force:true});}
+});
+test('large offline data uses bounded file records and selected restore',async()=>{
+  const a=await mkdtemp(join(tmpdir(),'hs-off-large-'));let imported,session;
+  try{
+    const snap=emptyIndexedSnapshot();snap.scope=['agents'];snap.domainStatus.agents='complete';snap.agents=[{id:'a',files:{big:randomBytes(900000).toString('base64')}},{id:'b',files:{x:'small'}}];
+    const result=await exportIndexedOffline(a,snap,pw);assert.equal(result.envelope,null);assert.ok(result.offlineFile);
+    const lines=(await readFile(result.offlineFile,'utf8')).trimEnd().split('\n');assert.ok(lines.every(x=>Buffer.byteLength(x)<=800000));
+    session=await startIndexedOfflineImport(a,JSON.parse(lines[1]),pw);
+    for(const line of lines.slice(2))await session.put(JSON.parse(line));
+    imported=await session.finish();
+    const chosen=await withIndexedRepository(imported.transport,pw,r=>readIndexedSnapshot(r,{domains:['agents'],selection:{items:{agents:['a']}}}));
+    assert.deepEqual(chosen.agents,[snap.agents[1]]);
+  }finally{await session?.close();await rm(a,{recursive:true,force:true});}
+});
