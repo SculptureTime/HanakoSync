@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {indexKey,newIndexSalt} from '../lib/indexed-backup.js';
 import {partitionIndexedProject,stageProjectResources,readProjectResources} from '../lib/indexed-resources.js';
 const key=await indexKey('test-index-resource-password',newIndexSalt()),scope='extensions/'+'a'.repeat(64);
-function store(){const m=new Map(),reads=[],writes=[];return {m,reads,writes,put:async(id,text,s)=>{const k=s+'/'+id;writes.push(k);m.set(k,text);},get:async(id,s)=>{const k=s+'/'+id;reads.push(k);assert.ok(m.has(k));return m.get(k);}};}
+function store(){const m=new Map(),reads=[],writes=[];return {m,reads,writes,put:async(id,text,s)=>{const k=(s||'objects')+'/'+id;writes.push(k);m.set(k,text);},get:async(id,s)=>{const k=(s||'objects')+'/'+id;reads.push(k);assert.ok(m.has(k));return m.get(k);}};}
 test('resources roundtrip arbitrary JSON including dangerous names, model order and independent files',async()=>{
   const s=store(),value=JSON.parse('{"id":"a","files":{"__proto__":"safe","AGENTS.md":"规则","other":"unchanged"},"models":["m2","m1"],"modelSpecs":{"m1":{"context":123},"m2":{"context":456}},"extra":{"headers":{"Authorization":"secret"}},"userConfig":{"stores":[{"scope":"global","values":{"enabled":true,"large":"abc"}}]},"apiKey":"private"}');
   const one=await stageProjectResources(value,key,scope,s.put);

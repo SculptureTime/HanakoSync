@@ -34,6 +34,6 @@ test('restore skips unchecked model and API key encrypted resources, while full 
   t.reads.length=0;
   const full=await readIndexedSnapshot(repo,{domains:['providers']});
   assert.deepEqual(full.providers,s.providers);
-  assert.ok(new Set(t.reads.filter(x=>!selectedReads.has(x)&&x.includes('/chunks/'))).size>=3);
+  assert.ok(new Set(t.reads.filter(x=>!selectedReads.has(x)&&(x.includes('/chunks/')||x.startsWith('objects/')))).size>=3);
   repo.close();
 });
