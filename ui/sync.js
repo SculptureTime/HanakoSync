@@ -1097,7 +1097,7 @@ bind('index-audit',async()=>{
   if(!(await feedback.ask({title:'检查 GitHub 备份完整性',message:'将重新读取当前备份引用的加密索引、资源及安装包分片，可能产生较多网络请求；不会修改或删除备份和宿主配置。',acceptLabel:'开始检查'})))return;
   const r=await req('index.audit',inputs());
   $('diagnostic-result').textContent=JSON.stringify(r,null,2);
-  toast(r.ok&&r.issues?.length===0?'备份完整性检查通过':'发现缺失或损坏对象，请查看详情',r.ok&&r.issues?.length===0?'success':'danger');
+  toast(r.integrityOk&&r.issues?.length===0?'备份完整性检查通过':'发现缺失或损坏对象，请查看详情',r.integrityOk&&r.issues?.length===0?'success':'danger');
 });
 
 bind('diagnostics', async () => {

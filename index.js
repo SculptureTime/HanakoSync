@@ -755,7 +755,7 @@ export async function apply(ctx) {
       return {cleared: true};
     });
 
-    route('index.audit',async b=>indexed.audit(b));
+    route('index.audit',async b=>{const {ok:integrityOk,...report}=await indexed.audit(b);return {integrityOk,...report};});
     route('journal.status', async () => await journal.checkRecovery());
     route('journal.resolve', async (b) => {
       const cur = await journal.read();

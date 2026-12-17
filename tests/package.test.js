@@ -105,3 +105,13 @@ test('credential dropdown re-enables after generic busy-state restoration and ha
   context.onlineCredentialIds=[];context.updateButtons();assert.equal($('restore').disabled,true);assert.equal($('reveal').disabled,true);
   assert(js.includes('r.credentialProviders'));assert(js.includes("compact:true"));
 });
+
+// Integrity failure is a successful read-only RPC with a failed audit result,
+// not a transport error that the UI bridge would swallow.
+test('audit reports damaged objects through the UI bridge without marking RPC failed',async()=>{
+  const {runInNewContext}=await import('node:vm');
+  const main=read('index.js'),line=main.split('\n').find(x=>x.includes("route('index.audit',"));
+  let handler;runInNewContext(line,{route:(path,h)=>{assert.equal(path,'index.audit');handler=h;},indexed:{audit:async()=>({ok:false,issues:[{domain:'agents',id:'damaged'}]})}});
+  const response={ok:true,...await handler({})};assert.equal(response.ok,true);assert.equal(response.integrityOk,false);assert.equal(response.issues[0].id,'damaged');
+  assert(read('ui/sync.js').includes('r.integrityOk&&r.issues?.length===0'));
+});
