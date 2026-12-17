@@ -34,3 +34,13 @@ test('large offline data uses bounded file records and selected restore',async()
     assert.deepEqual(chosen.agents,[snap.agents[1]]);
   }finally{await session?.close();await rm(a,{recursive:true,force:true});}
 });
+
+test('offline import cannot claim verified when a referenced content object is absent',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'hs-off-missing-'));
+  try{
+    const snap=emptyIndexedSnapshot();snap.scope=['agents'];snap.domainStatus.agents='complete';snap.agents=[{id:'a',files:{'AGENTS.md':'missing-body-test'}}];
+    const out=await exportIndexedOffline(dir,snap,pw),lines=out.envelope.trimEnd().split('\n');
+    const at=lines.findIndex((line,i)=>i>1&&JSON.parse(line).scope===undefined&&JSON.parse(JSON.parse(line).text).t==='chunk');
+    assert.ok(at>1);lines.splice(at,1);await assert.rejects(importIndexedEnvelope(dir,lines.join('\n')+'\n',pw));
+  }finally{await rm(dir,{recursive:true,force:true});}
+});

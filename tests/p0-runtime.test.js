@@ -188,7 +188,7 @@ test('V4 managed file collection reuses encrypted resource bytes across worker p
     const one=await runRuntimeCollect(ctx,{hostHome,domains:['skills']});
     assert.equal(one.fileCache.bodyReads,1);
     const two=await runRuntimeCollect(ctx,{hostHome,domains:['skills']});
-    assert.equal(two.fileCache.bodyReads,0);assert.equal(two.fileCache.cacheHits,1);
+    assert.equal(two.fileCache.bodyReads,0);assert.equal(two.fileCache.cacheHits,1);assert.equal(two.fileCache.hashComputations,0);assert.equal(two.fileCache.hashReuses,1);
     assert.deepEqual(two.skills,one.skills);assert.deepEqual(two.fileHashes,one.fileHashes);
     await writeFile(join(skill,'SKILL.md'),'modified-skill');
     const three=await runRuntimeCollect(ctx,{hostHome,domains:['skills']});
