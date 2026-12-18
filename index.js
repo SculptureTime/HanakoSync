@@ -1,3 +1,4 @@
+import {loadWorkspaceMappings,saveWorkspaceMappings,planWorkspaceRestore,applyWorkspaceRestore} from './lib/portable-workspaces.js';
 import {randomUUID} from 'node:crypto';
 import {defineApp} from './vendor/hana-sdk/dist/app-contract/server-client.js';
 import {collect,validateSnapshot,summary,localInventory,diff,diffDomains,SyncError,listModels,hostFailure,errorMetadata,normalizeDomains} from './lib/core.js';
@@ -30,7 +31,7 @@ const MANIFEST_CAPABILITIES = [
   'app/runtime.local-machine',
   'app/runtime.network',
 ];
-const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills', 'schedules']);
+const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills', 'schedules','workspaces']);
 import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint,normalizeSelection,hasSelection,projectSelection,selectedWriteTarget,nativeRestorePlan,planFileRestore,planNativeAgentSync} from './lib/merge.js';
 import {runResourceIoProbe} from './lib/resource-probe.js';
 import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
@@ -437,7 +438,7 @@ export async function apply(ctx) {
   function fileRestorePlan(b,local,backup,compatibility,domains,decisions={}) {
     return planFileRestore(local,backup,{mode:b.mode||'remote',strategy:b.mergePriority||'local',decisions,selection:b.selection,domains,allowDeletes:compatibility.runtimeAvailable===true,nativeConfig:compatibility.domainCapabilities?.agents?.nativeConfigLive===true,nativeProfile:compatibility.domainCapabilities?.agents?.nativeProfileLive===true});
   }
-  function mixedAgentRestoreAvailable(compatibility,domains){return compatibility.runtimeAvailable===true&&domains.every(d=>['providers','agents','skills','settings','roles','extensions','schedules'].includes(d));}
+  function mixedAgentRestoreAvailable(compatibility,domains){return compatibility.runtimeAvailable===true&&domains.every(d=>['providers','agents','skills','settings','roles','extensions','schedules','sessions'].includes(d));}
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
@@ -592,7 +593,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.22'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.23'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -779,6 +780,23 @@ export async function apply(ctx) {
       return {cleared: true};
     });
 
+    route('workspace.mappings',async()=>({mappings:await loadWorkspaceMappings(ctx.dataDir)}));
+    route('workspace.saveMappings',async b=>({mappings:await saveWorkspaceMappings(ctx.dataDir,b.mappings)}));
+    route('workspace.restorePreview',async b=>{
+      await assertNoPendingRecovery();
+      const row=await indexed.workspaceDefinition(b.envelope,b.password,b.id);if(!row)throw new SyncError('工作区备份不存在');
+      const discovered=await runRuntimeCollect(ctx,{domains:['workspaces']}).catch(()=>null);
+      const plan=await planWorkspaceRestore(ctx,[row],discovered?.workspaceMounts);
+      const planId=storePlan({type:'workspace-restore',row,fingerprint:plan.fingerprint});
+      return {planId,files:plan.ops.map(x=>x.file),skipped:plan.skipped};
+    });
+    route('workspace.restoreCommit',async b=>{
+      await assertNoPendingRecovery();const plan=consumePlan(b.planId,'workspace-restore');
+      const discovered=await runRuntimeCollect(ctx,{domains:['workspaces']}).catch(()=>null);
+      return applyWorkspaceRestore(ctx,[plan.row],plan.fingerprint,discovered?.workspaceMounts);
+    });
+    route('index.maintenance',async b=>{await assertNoPendingRecovery();return indexed.maintenance(b);});
+    route('index.clearCache',async ()=>{await assertNoPendingRecovery();await clearHostObservation(ctx.dataDir);return {cleared:true};});
     route('index.audit',async b=>{const {ok:integrityOk,...report}=await indexed.audit(b);return {integrityOk,...report};});
     route('journal.status', async () => await journal.checkRecovery());
     route('journal.resolve', async (b) => {
@@ -1362,7 +1380,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.22',
+            version: '0.2.23',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,

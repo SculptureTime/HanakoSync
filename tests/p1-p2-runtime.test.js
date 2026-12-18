@@ -901,3 +901,21 @@ test('MCP normalized host placeholders permit ordinary key backup and fresh mach
     await runRuntimeRollback(ctx,{hostHome,backupId:res.backupId});await assert.rejects(readFile(path),{code:'ENOENT'});
   }finally{await rm(root,{recursive:true,force:true});}
 });
+
+test('session restore writes verified native JSONL tree, skips non-tail branch and rolls back new file',async()=>{
+  const work=await mkdtemp(join(tmpdir(),'hs-session-native-')),hostHome=join(work,'host'),dataDir=join(work,'app-data');
+  try{
+    await mkdir(join(hostHome,'agents','a'),{recursive:true});await mkdir(dataDir,{recursive:true});
+    const ctx={...createRealWorkerCtx(dataDir),agents:{list:async()=>({agents:[{id:'a',visibility:'user'}]})}};
+    const row={id:'session-1',meta:{agentId:'a',syncEntryFormat:'session:entries',leafId:'b'},messages:[
+      {id:'a',type:'message',parentId:null,timestamp:'2026-12-15T00:00:00Z',message:{role:'user',content:'hi'}},
+      {id:'b',type:'message',parentId:'a',timestamp:'2026-12-16T00:00:00Z',message:{role:'assistant',content:'reply'}}],files:{}};
+    const snapshot={sessions:[row,{...row,id:'session-2',meta:{...row.meta,leafId:'a'}}]};
+    const r=await runRuntimeApply(ctx,{hostHome,domains:['sessions'],snapshot,reason:'restore-remote'});
+    assert.deepEqual(r.restoredSessionIds,['session-1']);assert.equal(r.skipped.length,1);
+    const file=r.writtenFiles[0],entries=(await readFile(join(hostHome,file),'utf8')).trim().split('\n').map(JSON.parse);
+    assert.equal(entries[0].type,'session');assert.deepEqual(entries.slice(1),row.messages);
+    const again=await runRuntimeApply(ctx,{hostHome,domains:['sessions'],snapshot,reason:'restore-remote'});assert.equal(again.writtenFiles.length,0);
+    await runRuntimeRollback(ctx,{hostHome,backupId:r.backupId});await assert.rejects(readFile(join(hostHome,file)),{code:'ENOENT'});
+  }finally{await rm(work,{recursive:true,force:true});}
+});

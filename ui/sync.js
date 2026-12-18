@@ -261,7 +261,7 @@ async function importOfflineFile(file,password){
   }catch(e){if(importId)await req('packages.offline.abort',{importId}).catch(()=>{});await reader.cancel().catch(()=>{});throw e;}finally{reader.releaseLock();}
 }
 function renderSourceInventory(r) {
-  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置 / MCP',skills:'Skills 脚本',extensions:'扩展及安装包',schedules:'定时任务',sessions:'聊天记录'};
+  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置 / MCP',skills:'Skills 脚本',extensions:'扩展及安装包',schedules:'定时任务',workspaces:'工作区规则',sessions:'聊天记录'};
   const root=$('source-inventory');root.replaceChildren();sourceRows=[];
   const isBackup=$('restore-source').value==='backup';
   const check=(label,disabled=false)=>{
@@ -293,6 +293,21 @@ function renderSourceInventory(r) {
     for(const item of entries){
       const entity=check(item.label||item.id,disabled);
       list.append(entity.row);
+      if(d==='workspaces'&&!isBackup){
+        const button=node('button','','恢复到本机映射');button.type='button';
+        button.onclick=async()=>{
+          if(busy||!sourceState)return;
+          button.disabled=true;
+          try{
+            const password=sourceState.mode==='offline'?$('offline-password').value:$('password').value;
+            const p=await req('workspace.restorePreview',{envelope:sourceState.envelope,password,id:item.id});
+            if(p.skipped.length){toast(p.skipped[0].reason,'danger');return;}
+            if(!p.files.length){toast('规则无需更新','success');return;}
+            if(!await feedback.ask({title:'恢复工作区规则',message:p.files.join('、'),acceptLabel:'恢复'}))return;
+            const r=await req('workspace.restoreCommit',{planId:p.planId});toast('已恢复 '+r.written+' 个规则文件','success');
+          }catch(e){toast(e.message,'danger');}finally{button.disabled=false;}
+        };list.append(button);
+      }
       if(d==='schedules'&&!isBackup){
         const detail=node('button','', '查看任务定义');
         detail.type='button';
@@ -311,7 +326,8 @@ function renderSourceInventory(r) {
         };
         list.append(detail,output);
       }
-      const rec={id:item.id,input:entity.input,models:[],mediaModels:[],key:null};
+      const rec={id:item.id,input:entity.input,models:[],mediaModels:[],key:null,archiveDays:item.archiveDays||[]};
+      if(d==='sessions'&&item.archiveDays?.length)list.append(node('p','domain-note',item.archiveDays[0]+' — '+item.archiveDays.at(-1)));
       if(d==='providers'){
         const child=node('div','provider-models');
         if(item.hasKey&&!item.isOAuth){const k=check('同步 API Key',disabled);rec.key=k.input;child.append(k.row);}
@@ -331,6 +347,12 @@ function renderSourceInventory(r) {
         updateButtons();
       };
       rows.push(rec);
+    }
+    if(d==='sessions'&&!isBackup&&!disabled&&rows.some(x=>x.archiveDays.length)){
+      const date=node('input','');date.type='date';
+      const filter=node('button','','按日期选择完整会话');filter.type='button';
+      filter.onclick=()=>{if(!date.value)return;for(const x of rows)x.input.checked=x.archiveDays.includes(date.value);group.input.checked=rows.some(x=>x.input.checked);updateButtons();};
+      body.prepend(date,filter);
     }
     group.input.onchange=()=>{
       for(const x of rows){x.input.checked=group.input.checked;for(const m of [...x.models,...x.mediaModels])m.input.checked=group.input.checked;if(x.key)x.key.checked=group.input.checked;}
@@ -386,7 +408,7 @@ function inputs() {
   return {repo: $('repo').value.trim(), token: $('token').value, password: $('password').value};
 }
 
-const domainIds = ['providers','agents','roles','settings','extensions','skills','schedules','sessions'];
+const domainIds = ['providers','agents','roles','settings','extensions','skills','schedules','workspaces','sessions'];
 let inventory = null;
 let inventoryStatus = {};
 let inventoryCaps = {};
@@ -573,14 +595,14 @@ function formatDomains(d) {
   if (!d) {
     return '';
   }
-  return '数据域：供应商 ' + d.providers + ' · 模型 ' + d.models + ' · 助手 ' + d.agents + ' · 角色 ' + d.roles + ' · 设置 ' + d.settings + ' · Skills ' + d.skills + ' · 扩展 ' + d.extensions + ' · 定时任务 ' + (d.schedules||0) + ' · 聊天 ' + d.sessions;
+  return '数据域：供应商 ' + d.providers + ' · 模型 ' + d.models + ' · 助手 ' + d.agents + ' · 角色 ' + d.roles + ' · 设置 ' + d.settings + ' · Skills ' + d.skills + ' · 扩展 ' + d.extensions + ' · 定时任务 ' + (d.schedules||0) + ' · 工作区 ' + (d.workspaces||0) + ' · 聊天 ' + d.sessions;
 }
 
 function formatDomainDiff(dd) {
   if (!dd) {
     return '';
   }
-  const labels = {agents: '助手', roles: '角色', settings: '全局设置', skills: 'Skills', extensions: '扩展', schedules: '定时任务', sessions: '聊天记录'};
+  const labels = {agents: '助手', roles: '角色', settings: '全局设置', skills: 'Skills', extensions: '扩展', schedules: '定时任务', workspaces:'工作区规则', sessions: '聊天记录'};
   return Object.entries(labels).map(([k, label]) => {
     const x = dd[k];
     if (!x) {
@@ -898,6 +920,7 @@ bind('auto-restore',async()=>{
     if(rep.effectMode==='LIVE'&&rep.sdkApplied?.length){
       lines.push('原生配置已恢复并回读校验：' + rep.sdkApplied.length + ' 个助手，无需重启。');
     }else lines.push('写入 ' + (rep.filesWritten || rep.writtenFiles || []).length + ' 个文件，删除 ' + (rep.filesDeleted?.length || 0) + ' 个文件');
+    if(rep.applied?.sessions)lines.push('已写入聊天会话 '+rep.applied.sessions+' 项，重启后核对');
     if(rep.applied?.schedules)lines.push('已恢复定时任务 '+rep.applied.schedules+' 项');
     if (rep.backupId) {
       lines.push('已生成加密回滚备份：' + rep.backupId);
@@ -1152,6 +1175,20 @@ bind('verify-model-load',async()=>{
   const r=await req('sync.verifyModelLoad',{repo:inputs().repo});
   const label=r.message||(r.modelLoadVerified?'所检查模型已出现在宿主可用列表':r.modelLoadStatus==='user_acknowledged'?'已人工确认，未证明全部模型已加载':'暂无待验证的模型');
   $('model-verify-result').textContent=[label,r.note,...(r.missingModels||[])].filter(Boolean).join('\n');
+});
+bind('workspace-load',async()=>{$('workspace-mappings').value=JSON.stringify((await req('workspace.mappings')).mappings,null,2);});
+bind('workspace-save',async()=>{await req('workspace.saveMappings',{mappings:JSON.parse($('workspace-mappings').value)});toast('本机映射已保存','success');});
+bind('index-clear-cache',async()=>{
+  if(!await feedback.ask({title:'重建本地索引缓存',message:'只清除本地索引缓存，下次刷新重新计算；历史和同步基准保留。',acceptLabel:'清除缓存'}))return;
+  await req('index.clearCache');toast('缓存已清除，下次刷新重建','success');
+});
+bind('index-maintenance',async()=>{
+  const preview=await req('index.maintenance',inputs());
+  $('diagnostic-result').textContent=JSON.stringify(preview,null,2);
+  if(!preview.candidates){toast('没有无引用分片','success');return;}
+  if(!await feedback.ask({title:'清理无引用分片',message:'已检查 '+preview.versions+' 个不同历史根，清理 '+preview.candidates+' 个无引用对象。保留所有历史提交；不会缩减 Git 历史存储用量。',acceptLabel:'开始清理'}))return;
+  const result=await req('index.maintenance',{...inputs(),fingerprint:preview.fingerprint});
+  $('diagnostic-result').textContent=JSON.stringify(result,null,2);toast('已清理 '+result.removed+' 个对象','success');
 });
 bind('index-audit',async()=>{
   if(!(await feedback.ask({title:'检查 GitHub 备份完整性',message:'将重新读取当前备份引用的加密索引、资源及安装包分片，可能产生较多网络请求；不会修改或删除备份和宿主配置。',acceptLabel:'开始检查'})))return;

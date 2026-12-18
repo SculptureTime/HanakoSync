@@ -1,3 +1,4 @@
+import {nativeSessionFile} from '../lib/portable-sessions.js';
 import {createHash,randomBytes} from 'node:crypto';
 import {writeFramedJson,readFramedJson} from '../lib/framed-json.js';
 import {lstat,mkdir,open,readdir,readFile,rename,rm,stat,writeFile} from 'node:fs/promises';
@@ -34,6 +35,7 @@ const EXT_REGISTRY_RELS=['extensions/installs.json','extensions/studio-installs.
 const isExtRegistry=rel=>EXT_REGISTRY_RELS.includes(rel);
 const roleFileAllowed=rel=>typeof rel==='string'&&rel.split('/').length<=5&&rel.split('/').every(x=>/^[^\\/:\x00-\x1f]+$/.test(x)&&x!=='.'&&x!=='..'&&!x.startsWith('.')&&!['__proto__','constructor','prototype','node_modules'].includes(x.toLowerCase())&&!FORBIDDEN_SECRET_FILE_RE.test(x)&&!/^(?:auth|oauth|credentials?|secrets?|tokens?)\./i.test(x))&&/\.(?:json|yaml|yml|md|txt|png|jpg|jpeg|webp)$/i.test(rel);
 const roleIdAllowed=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(id)&&!id.includes('..')&&!['__proto__','constructor','prototype'].includes(id.toLowerCase());
+const sessionRestorePath=rel=>/^agents\/[A-Za-z0-9][A-Za-z0-9_.-]{0,199}\/sessions\/(?:archived\/)?hanakosync-[a-f0-9]{64}\.jsonl$/.test(rel)&&!rel.includes('..');
 const schedulePath=rel=>{const parts=String(rel).split('/');return parts.length===4&&['studios','agents'].includes(parts[0])&&roleIdAllowed(parts[1])&&parts[2]==='desk'&&parts[3]==='cron-jobs.json';};
 const rolePathParts=rel=>{
   const parts=String(rel).split('/');
@@ -616,6 +618,20 @@ async function handleCollect(req,reader=null) {
     domainMeta.schedules={sourceMode:'runtime-schedule-definitions',effectMode:'RESTART_REQUIRED',count:rows.length,warnings:[...new Set(issues)]};
   }
 
+  if(domainSet.has('workspaces')){
+    result.workspaceMounts=[];
+    const registry=await assertNoSymlinkOrEscape(hostHome,'studio-mounts.json');
+    if(await pathExists(registry))try{
+      const raw=JSON.parse(await readFile(registry,'utf8'));
+      if(raw.schemaVersion!==1||!Array.isArray(raw.mounts))throw Error('invalid-mount-registry');
+      for(const mount of raw.mounts){
+        if(mount?.status!=='active'||mount.sourceKind!=='storage'||mount.provider!=='local_fs'||!mount.capabilities?.includes('read'))continue;
+        if(!roleIdAllowed(mount.mountId)||!isAbsolute(mount.rootLocator?.path||'')||typeof mount.label!=='string')throw Error('invalid-local-mount');
+        result.workspaceMounts.push({id:'mount-'+mount.mountId,name:mount.label,path:mount.rootLocator.path,files:['AGENTS.md','CLAUDE.md']});
+      }
+    }catch{result.workspaceMounts=[];result.workspaceMountsIncomplete=true;}
+  }
+
   if(domainSet.has('roles')){
     const inventory=await collectExtensionInventory(hostHome,{reader});
     let partial=inventory.roleStatus==='partial';
@@ -838,7 +854,7 @@ async function handleApply(req) {
   const journal = createSyncJournal(dataDir);
   const skipped = [];
   const appliedDomains = [];
-  const restoredExtensionIds=new Set(),restoredScheduleIds=new Set();
+  const restoredExtensionIds=new Set(),restoredScheduleIds=new Set(),restoredSessionIds=new Set();
   let restartRequired = false;
   let originalMixedBackup=null;
   const nativeAgents=req.action==='apply'&&Array.isArray(req.nativeAgents)&&req.nativeAgents.length?req.nativeAgents:null;
@@ -851,7 +867,7 @@ async function handleApply(req) {
     }
     if (!loaded.meta?.hostHome || resolve(loaded.meta.hostHome) !== hostHome) throw new Error('历史备份不属于当前宿主目录');
     if (req.recovery && !loaded.expectedAfter) throw new Error('旧版备份缺少事务写后校验信息，不能安全自动回滚；请先检查当前文件');
-    const allowed = rel => schedulePath(rel) || isPortableConfigPath(rel) || isExtRegistry(rel) || rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md',MCP_REL].includes(rel) || Boolean(rolePathParts(rel)) ||
+    const allowed = rel => sessionRestorePath(rel) || schedulePath(rel) || isPortableConfigPath(rel) || isExtRegistry(rel) || rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md',MCP_REL].includes(rel) || Boolean(rolePathParts(rel)) ||
       /^provider-plugins\/[A-Za-z0-9][A-Za-z0-9._-]*\/(?:manifest\.json|providers\/[A-Za-z0-9][A-Za-z0-9._-]*\.json)$/.test(rel) ||
       /^agents\/[^/]+\/(?:config\.yaml|identity\.md|AGENTS\.md|AGENTS\.public\.md|description\.md|avatars\/[^/]+\.(?:png|jpg|jpeg|webp|svg))$/i.test(rel) ||
       /^skills\/[^/]+\/.+/.test(rel);
@@ -870,7 +886,7 @@ async function handleApply(req) {
       const before = buf === null ? null : sha256(buf);
       const actual = live === null ? null : sha256(live);
       if (actual === before) continue;
-      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rolePathParts(rel)||isExtRegistry(rel)||isPortableConfigPath(rel)||schedulePath(rel))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
+      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rolePathParts(rel)||isExtRegistry(rel)||isPortableConfigPath(rel)||schedulePath(rel)||sessionRestorePath(rel))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
       if(isExtRegistry(rel)){if(!buf||!live)throw Error('禁止新增或删除扩展安装登记');assertExtensionFlagOnly(live.toString('utf8'),buf.toString('utf8'),{rollback:true});}
       operations.push({relPath: rel, buf, binary, remove: !hasOriginal, observedHash: actual, effectMode: 'RESTART_REQUIRED'});
     }
@@ -1282,6 +1298,28 @@ async function handleApply(req) {
     }
   }
 
+  if(req.action!=='rollback'&&domains.includes('sessions')&&Array.isArray(snapshot.sessions)){
+    const allowed=new Set((req.scheduleAgents||[]).filter(roleIdAllowed));
+    for(const op of operations){const m=/^agents\/([^/]+)\/config\.yaml$/.exec(op.relPath);if(m&&!op.remove)allowed.add(m[1]);}
+    for(const row of snapshot.sessions){
+      try{
+        if(!['restore-remote','restore-merge'].includes(req.reason)||!allowed.has(row.meta?.agentId))throw Error('目标普通助手未找到或非单向恢复');
+        const file=nativeSessionFile(row,row.meta.agentId,join(hostHome,'agents',row.meta.agentId));
+        const rel='agents/'+row.meta.agentId+'/sessions/'+(row.meta.lifecycle==='archived'?'archived/':'')+file.name;
+        if(!sessionRestorePath(rel))throw Error('会话恢复路径无效');
+        const target=await assertNoSymlinkOrEscape(hostHome,rel);
+        const old=await pathExists(target)?await hashFile(target):null,buf=Buffer.from(file.text);
+        if(old===sha256(buf))continue;
+        // Existing native copies could be active in Hanako. Never overwrite
+        // changed copies without a verified session-write/branch contract.
+        if(old!==null)throw Error('本机已恢复的会话发生变化，未覆盖');
+        operations.push({relPath:rel,buf,binary:false,observedHash:null,effectMode:'RESTART_REQUIRED'});
+        restoredSessionIds.add(row.id);restartRequired=true;
+      }catch(e){skipped.push({domain:'sessions',id:row?.id,reason:e.message});}
+    }
+    if(restoredSessionIds.size)appliedDomains.push('sessions');
+  }
+
   if (req.action !== 'rollback' && domains.includes('skills') && Array.isArray(snapshot.skills)) {
     for (const sk of snapshot.skills) {
       if (!sk?.id || !isSafeRelSegment(sk.id) || !sk.files || typeof sk.files !== 'object') {
@@ -1353,7 +1391,7 @@ async function handleApply(req) {
     // Expected manual-install and portable-field skips are reported without
     // blocking unrelated verified native/file operations. Unexpected write
     // errors still abort the shared transaction and trigger rollback.
-    if(skipped.some(x=>!['settings','roles','extensions','schedules'].includes(x.domain)))throw Error('混合事务存在无法执行的助手或模型文件项目，未写入');
+    if(skipped.some(x=>!['settings','roles','extensions','schedules','sessions'].includes(x.domain)))throw Error('混合事务存在无法执行的助手或模型文件项目，未写入');
   }
   if (operations.length === 0 && !nativeAgents) {
     if (req.action === 'rollback' && req.recovery && !originalMixedBackup) {
@@ -1514,6 +1552,7 @@ async function handleApply(req) {
     writtenHashes,
     restoredExtensionIds:[...restoredExtensionIds],
     restoredScheduleIds:[...restoredScheduleIds],
+    restoredSessionIds:[...restoredSessionIds],
     skipped,
     restartRequired,
     state: restartRequired ? 'PENDING_RESTART' : 'COMPLETED',

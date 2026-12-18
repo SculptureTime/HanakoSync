@@ -22,3 +22,19 @@ test('resources roundtrip arbitrary JSON including dangerous names, model order 
   const tampered=structuredClone(two);tampered.resources[0].data.scope='objects';
   await assert.rejects(readProjectResources(tampered,key,scope,s.get),/资源索引无效/);
 });
+
+test('native entries use independent UTC day resources, preserve interleaved graph order and reuse unchanged days',async()=>{
+  const s=store(),scope='sessions/'+'b'.repeat(64);
+  const value={id:'session',meta:{syncEntryFormat:'session:entries',leafId:'c'},messages:[
+    {id:'a',timestamp:'2026-12-15T12:00:00Z',parentId:null},
+    {id:'b',timestamp:'2026-12-16T12:00:00Z',parentId:'a'},
+    {id:'c',timestamp:'2026-12-15T13:00:00Z',parentId:'a'}],files:{}};
+  const one=await stageProjectResources(value,key,scope,s.put);assert.deepEqual(await readProjectResources(one,key,scope,s.get),value);
+  const next=structuredClone(value);next.messages[1].content='changed';
+  const metrics={resourcesStaged:0,resourcesReused:0};
+  const two=await stageProjectResources(next,key,scope,s.put,one,metrics);
+  assert.equal(metrics.resourcesStaged,1);assert.ok(metrics.resourcesReused>=2);
+  assert.deepEqual(await readProjectResources(two,key,scope,s.get),next);
+  const projected=await readProjectResources(two,key,scope,s.get,{include:path=>path[0]!=='messages'||path[1]==='2026-12-15'});
+  assert.deepEqual(projected.messages.map(x=>x.id),['a','c']);
+});
