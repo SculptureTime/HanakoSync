@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {projectScheduleStore,planDisabledScheduleRestore} from '../lib/portable-schedules.js';
+import {projectScheduleStore,planDisabledScheduleRestore,restoreScheduleStore} from '../lib/portable-schedules.js';
 const scope={kind:'studio',id:'studio-a'};
 const job={id:'job_1',schemaVersion:4,studioId:'studio-a',actorAgentId:'agent-a',type:'every',schedule:60000,label:'定时任务',prompt:'写日报',model:{id:'m',provider:'p'},enabled:true};
 test('schedule definition excludes runtime cursors, history and grants',()=>{
@@ -83,4 +83,17 @@ test('manual schedule definition can be retrieved from authenticated offline his
     await assert.rejects(service.scheduleDefinition(source.envelope,'bad-password-value',rows[0].id));
     assert.equal(planDisabledScheduleRestore(original,{targetScope:scope,actorAgentId:'agent-b'}).definition.enabled,false);
   }finally{await service.clear();await rm(dir,{recursive:true,force:true});}
+});
+
+ test('automatic schedule restore updates selected jobs, leaves unrelated tasks intact, imports disabled and is idempotent',()=>{
+  const old={jobs:[{...job,label:'old',configRevision:7,executionContext:{cwd:'D:/target'},lastRunAt:'old'},{...job,id:'keep',label:'local-only',enabled:true}],nextNum:1,storeRevision:5};
+  const row=projectScheduleStore({jobs:[{...job,prompt:'new prompt',label:'new',executionContext:{cwd:'C:/source'}}]},scope).rows[0];
+  const result=restoreScheduleStore(old,[row],scope,{now:Date.parse('2026-12-18T00:00:00Z')});
+  assert.equal(result.restored.length,1);const restored=result.document.jobs[0];
+  assert.equal(restored.prompt,'new prompt');assert.equal(restored.enabled,false);assert.equal(restored.configRevision,8);assert.equal(restored.lastRunAt,null);assert.deepEqual(restored.executionContext,{cwd:'D:/target'});
+  assert.deepEqual(result.document.jobs[1],old.jobs[1]);assert.equal(result.document.storeRevision,6);
+  assert.equal(restoreScheduleStore(result.document,[row],scope).restored.length,0);
+  assert.throws(()=>restoreScheduleStore(old,[{...row,id:'bad'}],scope));
+  const merged=mergeSnapshots(snapshot([projectScheduleStore({jobs:[job]},scope).rows[0]]),snapshot([projectScheduleStore({jobs:[job]},scope).rows[0]]),snapshot([row]),{strategy:'remote',restoreMerge:true});
+  assert(merged.localWritableDomains.includes('schedules'));
 });

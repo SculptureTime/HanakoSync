@@ -278,7 +278,7 @@ function renderSourceInventory(r) {
     // summary: clicking the label or disclosure marker can conflict in WebView.
     const card=node('div','domain-card'),head=node('div','domain-row');
     const group=check(labels[d],disabled);
-    const count=node('span','domain-count',entries.length+' 项'+(disabled?(d==='schedules'?' · 手动恢复':' · 不可恢复'):status==='partial'?'（部分）':''));
+    const count=node('span','domain-count',entries.length+' 项'+(disabled?' · 不可自动恢复':status==='partial'?'（部分）':''));
     const toggle=node('button','domain-expand source-expand','展开');
     toggle.type='button';toggle.setAttribute('aria-expanded','false');
     const body=node('div','domain-detail');body.hidden=true;
@@ -289,7 +289,7 @@ function renderSourceInventory(r) {
     };
     head.append(group.row,count,toggle);card.append(head,body);
     const rows=[];
-    if(d==='schedules'&&!isBackup)body.append(node('p','domain-note','仅手动恢复：查看任务定义后在 Hanako 中重新创建，默认禁用，确认助手、工作区和执行时间后再启用。'));
+    if(d==='schedules'&&!isBackup)body.append(node('p','domain-note','支持自动恢复所选任务定义；新建或修改的任务默认禁用，恢复后可在 Hanako 查看。'));
     for(const item of entries){
       const entity=check(item.label||item.id,disabled);
       list.append(entity.row);
@@ -898,6 +898,7 @@ bind('auto-restore',async()=>{
     if(rep.effectMode==='LIVE'&&rep.sdkApplied?.length){
       lines.push('原生配置已恢复并回读校验：' + rep.sdkApplied.length + ' 个助手，无需重启。');
     }else lines.push('写入 ' + (rep.filesWritten || rep.writtenFiles || []).length + ' 个文件，删除 ' + (rep.filesDeleted?.length || 0) + ' 个文件');
+    if(rep.applied?.schedules)lines.push('已恢复定时任务 '+rep.applied.schedules+' 项');
     if (rep.backupId) {
       lines.push('已生成加密回滚备份：' + rep.backupId);
     }

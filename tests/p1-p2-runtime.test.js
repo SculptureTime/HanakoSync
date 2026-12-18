@@ -549,18 +549,21 @@ test('actual backup export to independent receiving device via offline and GitHu
     const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==','base64');
     await writeFile(join(sourceHome,'agents','a','avatars','avatar.png'),png);
     await writeFile(join(sourceHome,'skills','demo','SKILL.md'),'# backup skill');
+    await mkdir(join(sourceHome,'studios','studio-source','desk'),{recursive:true});
+    await writeFile(join(sourceHome,'studios','studio-source','desk','cron-jobs.json'),JSON.stringify({jobs:[{id:'studio_job_1',studioId:'studio-source',actorAgentId:'a',type:'every',schedule:60000,prompt:'write report',label:'Daily',enabled:true,lastRunAt:'source history',executionContext:{cwd:'C:/source-only'}}],nextNum:2,storeRevision:3}));
     const {apply}=await import('../index.js');
     const mount=async(ctx)=>{const routes={};ctx.routes={register:async fn=>fn({get:(p,h)=>{routes[p]=h;},post:(p,h)=>{routes[p]=h;}})};ctx.models={listAvailable:async()=>({models:[]})};await apply(ctx);return (method,params)=>routes['/rpc']({req:{json:async()=>({method,params})},json:x=>x});};
     const sourceCtx=createRealWorkerCtx(sourceData);
     sourceCtx.agents={list:async()=>({agents:[{id:'a'}]}),profile:async()=>({profile:{name:'Backup Agent'}}),config:async()=>({config:{models:{chat:{id:'chat',provider:'deepseek'}}}})};
-    const src=await mount(sourceCtx),password='roundtrip-test-password-123456',domains=['providers','agents','skills'];
+    const src=await mount(sourceCtx),password='roundtrip-test-password-123456',domains=['providers','agents','skills','schedules'];
     const exp=await src('export',{password,domains,includeKeys:['deepseek'],hostHome:sourceHome});
-    assert.equal(exp.ok,true,JSON.stringify(exp));assert.equal(exp.snapshot.domains.agents,1);assert.equal(exp.snapshot.domains.skills,1);assert.equal(exp.snapshot.domains.providers,1);
+    assert.equal(exp.ok,true,JSON.stringify(exp));assert.equal(exp.snapshot.domains.agents,1);assert.equal(exp.snapshot.domains.skills,1);assert.equal(exp.snapshot.domains.providers,1);assert.equal(exp.snapshot.domains.schedules,1);
     for(const source of ['offline','cloud']){
       const hostHome=join(root,'target-'+source),dataDir=join(root,'app-'+source);
       await mkdir(hostHome,{recursive:true});await mkdir(dataDir,{recursive:true});
       const old={catalogVersion:2,providers:{deepseek:{api:'openai-completions',base_url:'https://old.example',api_key:'old-local-key',models:[{id:'chat',maxTokens:1000,temperature:0.9,hostOnly:true},{id:'local-only',maxTokens:100}]},local:{models:['keep'],base_url:'https://local.example',api:'openai-completions'}}};
       await writeFile(join(hostHome,'provider-catalog.json'),JSON.stringify(old));
+      await writeFile(join(hostHome,'studios.json'),JSON.stringify({schemaVersion:1,defaultStudioId:'studio-target',studios:[{studioId:'studio-target'}]}));
       let fetches=0;const ctx=createRealWorkerCtx(dataDir);
       ctx.agents={list:async()=>({agents:[]}),profile:async()=>({profile:{}}),config:async()=>({config:{}})};
       const gh=mockIndexedGithub();gh.seedEnvelope(exp.envelope,'sha-backup');
@@ -579,10 +582,14 @@ test('actual backup export to independent receiving device via offline and GitHu
       assert.equal(await readFile(join(hostHome,'agents','a','config.yaml'),'utf8'),yaml);assert.equal(await readFile(join(hostHome,'agents','a','AGENTS.md'),'utf8'),'backup instructions');
       assert.deepEqual(await readFile(join(hostHome,'agents','a','avatars','avatar.png')),png);assert.equal(await readFile(join(hostHome,'skills','demo','SKILL.md'),'utf8'),'# backup skill');
       if(source==='offline')assert.equal(fetches,0);
-      const before=await createEncryptedBackupStore(dataDir).load(result.report.backupId);assert(before.absentPaths.includes('agents/a/config.yaml'));
+      const scheduleRel='studios/studio-target/desk/cron-jobs.json';
+      const jobs=JSON.parse(await readFile(join(hostHome,scheduleRel),'utf8'));
+      assert.equal(result.report.applied.schedules,1);assert.equal(jobs.jobs.length,1);assert.equal(jobs.jobs[0].prompt,'write report');assert.equal(jobs.jobs[0].studioId,'studio-target');assert.equal(jobs.jobs[0].actorAgentId,'a');assert.equal(jobs.jobs[0].enabled,false);assert.equal(jobs.jobs[0].executionContext,null);assert.equal(jobs.jobs[0].lastRunAt,null);
+      const before=await createEncryptedBackupStore(dataDir).load(result.report.backupId);assert(before.absentPaths.includes('agents/a/config.yaml'));assert(before.absentPaths.includes(scheduleRel));
       await restoreFromEncryptedBackup({ctx,dataDir,hostHome,backupId:result.report.backupId});
       assert.deepEqual(JSON.parse(await readFile(join(hostHome,'provider-catalog.json'),'utf8')),old);
       await assert.rejects(readFile(join(hostHome,'agents','a','config.yaml')),/ENOENT/);
+      await assert.rejects(readFile(join(hostHome,scheduleRel)),/ENOENT/);
     }
   }finally{await rm(root,{recursive:true,force:true});}
 });

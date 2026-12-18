@@ -17,7 +17,7 @@ import {
   assertAgentConfigPortable,
 } from '../lib/host/adapter.js';
 
-import {projectScheduleStore} from '../lib/portable-schedules.js';
+import {projectScheduleStore,restoreScheduleStore} from '../lib/portable-schedules.js';
 import {collectExtensionInventory,extensionInstallPlan} from '../lib/extension-inventory.js';
 import {parseMcpStore,portableMcpRows,restoreMcpStore,collectMcpCredentialRows,MCP_CONFIG,MCP_KEYS,MCP_KEY_SELECTION,portableMcpOptions,portableMcpCoverage,initialMcpStore} from '../lib/portable-mcp.js';
 import {collectLocalPackages} from '../lib/install-packages.js';
@@ -34,6 +34,7 @@ const EXT_REGISTRY_RELS=['extensions/installs.json','extensions/studio-installs.
 const isExtRegistry=rel=>EXT_REGISTRY_RELS.includes(rel);
 const roleFileAllowed=rel=>typeof rel==='string'&&rel.split('/').length<=5&&rel.split('/').every(x=>/^[^\\/:\x00-\x1f]+$/.test(x)&&x!=='.'&&x!=='..'&&!x.startsWith('.')&&!['__proto__','constructor','prototype','node_modules'].includes(x.toLowerCase())&&!FORBIDDEN_SECRET_FILE_RE.test(x)&&!/^(?:auth|oauth|credentials?|secrets?|tokens?)\./i.test(x))&&/\.(?:json|yaml|yml|md|txt|png|jpg|jpeg|webp)$/i.test(rel);
 const roleIdAllowed=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$/.test(id)&&!id.includes('..')&&!['__proto__','constructor','prototype'].includes(id.toLowerCase());
+const schedulePath=rel=>{const parts=String(rel).split('/');return parts.length===4&&['studios','agents'].includes(parts[0])&&roleIdAllowed(parts[1])&&parts[2]==='desk'&&parts[3]==='cron-jobs.json';};
 const rolePathParts=rel=>{
   const parts=String(rel).split('/');
   const offset=parts[0]==='studios'&&roleIdAllowed(parts[1])?2:0;
@@ -612,7 +613,7 @@ async function handleCollect(req,reader=null) {
     }
     result.schedules=rows.sort((a,b)=>a.id.localeCompare(b.id));
     domainStatus.schedules=issues.length?'partial':'complete';
-    domainMeta.schedules={sourceMode:'runtime-schedule-definitions',effectMode:'UNSUPPORTED',count:rows.length,warnings:[...new Set(issues)]};
+    domainMeta.schedules={sourceMode:'runtime-schedule-definitions',effectMode:'RESTART_REQUIRED',count:rows.length,warnings:[...new Set(issues)]};
   }
 
   if(domainSet.has('roles')){
@@ -837,7 +838,7 @@ async function handleApply(req) {
   const journal = createSyncJournal(dataDir);
   const skipped = [];
   const appliedDomains = [];
-  const restoredExtensionIds=new Set();
+  const restoredExtensionIds=new Set(),restoredScheduleIds=new Set();
   let restartRequired = false;
   let originalMixedBackup=null;
   const nativeAgents=req.action==='apply'&&Array.isArray(req.nativeAgents)&&req.nativeAgents.length?req.nativeAgents:null;
@@ -850,7 +851,7 @@ async function handleApply(req) {
     }
     if (!loaded.meta?.hostHome || resolve(loaded.meta.hostHome) !== hostHome) throw new Error('历史备份不属于当前宿主目录');
     if (req.recovery && !loaded.expectedAfter) throw new Error('旧版备份缺少事务写后校验信息，不能安全自动回滚；请先检查当前文件');
-    const allowed = rel => isPortableConfigPath(rel) || isExtRegistry(rel) || rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md',MCP_REL].includes(rel) || Boolean(rolePathParts(rel)) ||
+    const allowed = rel => schedulePath(rel) || isPortableConfigPath(rel) || isExtRegistry(rel) || rel === 'provider-catalog.json' || ['user/preferences.json','user/user.md',MCP_REL].includes(rel) || Boolean(rolePathParts(rel)) ||
       /^provider-plugins\/[A-Za-z0-9][A-Za-z0-9._-]*\/(?:manifest\.json|providers\/[A-Za-z0-9][A-Za-z0-9._-]*\.json)$/.test(rel) ||
       /^agents\/[^/]+\/(?:config\.yaml|identity\.md|AGENTS\.md|AGENTS\.public\.md|description\.md|avatars\/[^/]+\.(?:png|jpg|jpeg|webp|svg))$/i.test(rel) ||
       /^skills\/[^/]+\/.+/.test(rel);
@@ -869,7 +870,7 @@ async function handleApply(req) {
       const before = buf === null ? null : sha256(buf);
       const actual = live === null ? null : sha256(live);
       if (actual === before) continue;
-      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rolePathParts(rel)||isExtRegistry(rel)||isPortableConfigPath(rel))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
+      if ((req.recovery || (['user/preferences.json','user/user.md',MCP_REL].includes(rel)||rolePathParts(rel)||isExtRegistry(rel)||isPortableConfigPath(rel)||schedulePath(rel))) && (!loaded.expectedAfter || !Object.hasOwn(loaded.expectedAfter, rel) || actual !== loaded.expectedAfter[rel])) throw new Error('恢复冲突：文件在异常事务后已被修改，禁止覆盖：' + rel);
       if(isExtRegistry(rel)){if(!buf||!live)throw Error('禁止新增或删除扩展安装登记');assertExtensionFlagOnly(live.toString('utf8'),buf.toString('utf8'),{rollback:true});}
       operations.push({relPath: rel, buf, binary, remove: !hasOriginal, observedHash: actual, effectMode: 'RESTART_REQUIRED'});
     }
@@ -1208,6 +1209,79 @@ async function handleApply(req) {
     if(!['restore-remote','restore-merge'].includes(req.reason))skipped.push({domain:'extensions',reason:'UNSUPPORTED：自动扩展安装未启用'});
   }
 
+  if(req.action!=='rollback'&&domains.includes('schedules')&&Array.isArray(snapshot.schedules)){
+    if(!['restore-remote','restore-merge'].includes(req.reason)){
+      skipped.push({domain:'schedules',reason:'定时任务只通过单向恢复入口写入'});
+    }else if(!Array.isArray(req.scheduleAgents)){
+      skipped.push({domain:'schedules',reason:'无法确认本机普通助手列表'});
+    }else{
+      const allowedAgents=new Set(req.scheduleAgents.filter(roleIdAllowed));
+      for(const op of operations){const m=/^agents\/([^/]+)\/config\.yaml$/.exec(op.relPath);if(m&&roleIdAllowed(m[1])&&!op.remove)allowedAgents.add(m[1]);}
+      // Use only already registered studios. Read the ID projection, never copy
+      // identity/owner records or create a fabricated Studio registration.
+      let studios=[],defaultStudio=null;
+      const registry=await assertNoSymlinkOrEscape(hostHome,'studios.json');
+      if(await pathExists(registry)){
+        try{
+          const st=await lstat(registry);if(!st.isFile()||st.size>MAX_TEXT_BYTES)throw Error('invalid-studio-registry');
+          const doc=JSON.parse(await readFile(registry,'utf8'));
+          if(doc.schemaVersion!==1||!Array.isArray(doc.studios)||!doc.studios.length)throw Error('invalid-studio-registry');
+          studios=doc.studios.map(x=>x?.studioId);
+          if(!studios.every(roleIdAllowed)||new Set(studios).size!==studios.length||!studios.includes(doc.defaultStudioId))throw Error('invalid-studio-registry');
+          defaultStudio=doc.defaultStudioId;
+        }catch{throw Error('本机 Studio 登记无法读取，未恢复任务');}
+      }else{
+        const dir=await assertNoSymlinkOrEscape(hostHome,'studios');
+        try{studios=(await readdir(dir,{withFileTypes:true})).filter(x=>x.isDirectory()&&!x.isSymbolicLink()&&roleIdAllowed(x.name)).map(x=>x.name);}catch(e){if(e.code!=='ENOENT')throw e;}
+        if(studios.length===1)defaultStudio=studios[0];
+      }
+      const grouped=new Map();
+      for(const row of snapshot.schedules){
+        if(!row?.scope||!roleIdAllowed(row.scope.id)||!roleIdAllowed(row.actorAgentId)||!allowedAgents.has(row.actorAgentId)||hasAgentLocalCredential(JSON.stringify(row))){
+          skipped.push({domain:'schedules',id:row?.id,reason:'目标助手未找到或任务定义不可移植'});continue;
+        }
+        let scope;
+        if(row.scope.kind==='studio'){
+          const id=studios.includes(row.scope.id)?row.scope.id:defaultStudio;
+          if(id)scope={kind:'studio',id};
+        }else if(row.scope.kind==='agent'){
+          // Current host stores cron jobs under Studio; fall back to legacy
+          // agent storage only if no Studio is registered.
+          if(defaultStudio)scope={kind:'studio',id:defaultStudio};
+          else if(!studios.length&&row.scope.id===row.actorAgentId)scope={kind:'agent',id:row.scope.id};
+        }
+        if(!scope){skipped.push({domain:'schedules',id:row.id,reason:'目标 Studio 无法确定'});continue;}
+        const rel=(scope.kind==='studio'?'studios/':'agents/')+scope.id+'/desk/cron-jobs.json';
+        if(!grouped.has(rel))grouped.set(rel,{scope,rows:[]});
+        grouped.get(rel).rows.push(row);
+      }
+      for(const [rel,{scope,rows}] of grouped){
+        const path=await assertNoSymlinkOrEscape(hostHome,rel);
+        const tmp=await assertNoSymlinkOrEscape(hostHome,rel+'.tmp');
+        if(await pathExists(tmp))throw Error('任务存储正在更新，请重试');
+        let old=null;
+        if(await pathExists(path)){
+          const st=await lstat(path);if(!st.isFile()||st.size>4*1024*1024)throw Error('目标任务存储不可读取');
+          old=await readFile(path);
+        }
+        const doc=old?JSON.parse(old.toString('utf8')):{jobs:[],nextNum:1,storeRevision:0};
+        const result=restoreScheduleStore(doc,rows,scope,{idFor:row=>{
+          if(row.scope.kind===scope.kind&&row.scope.id===scope.id)return row.jobId;
+          if(row.scope.kind==='agent'){
+            const prior=doc.jobs.find(x=>x.legacyRef?.agentId===row.scope.id&&x.legacyRef?.jobId===row.jobId);if(prior)return prior.id;
+          }
+          return 'studio_job_hs_'+createHash('sha256').update(row.id).digest('hex').slice(0,32);
+        }});
+        if(!result.restored.length)continue;
+        const buf=Buffer.from(JSON.stringify(result.document,null,2)+'\n','utf8');
+        if(buf.length>4*1024*1024)throw Error('任务存储超过读取边界');
+        operations.push({relPath:rel,buf,binary:false,observedHash:old?sha256(old):null,effectMode:'RESTART_REQUIRED'});
+        for(const id of result.restored)restoredScheduleIds.add(id);
+      }
+      if(restoredScheduleIds.size){appliedDomains.push('schedules');restartRequired=true;}
+    }
+  }
+
   if (req.action !== 'rollback' && domains.includes('skills') && Array.isArray(snapshot.skills)) {
     for (const sk of snapshot.skills) {
       if (!sk?.id || !isSafeRelSegment(sk.id) || !sk.files || typeof sk.files !== 'object') {
@@ -1279,7 +1353,7 @@ async function handleApply(req) {
     // Expected manual-install and portable-field skips are reported without
     // blocking unrelated verified native/file operations. Unexpected write
     // errors still abort the shared transaction and trigger rollback.
-    if(skipped.some(x=>!['settings','roles','extensions'].includes(x.domain)))throw Error('混合事务存在无法执行的助手或模型文件项目，未写入');
+    if(skipped.some(x=>!['settings','roles','extensions','schedules'].includes(x.domain)))throw Error('混合事务存在无法执行的助手或模型文件项目，未写入');
   }
   if (operations.length === 0 && !nativeAgents) {
     if (req.action === 'rollback' && req.recovery && !originalMixedBackup) {
@@ -1439,6 +1513,7 @@ async function handleApply(req) {
     filesDeleted: written.filter(rel => writtenHashes[rel] === null),
     writtenHashes,
     restoredExtensionIds:[...restoredExtensionIds],
+    restoredScheduleIds:[...restoredScheduleIds],
     skipped,
     restartRequired,
     state: restartRequired ? 'PENDING_RESTART' : 'COMPLETED',

@@ -49,7 +49,7 @@ const DOMAIN_EFFECT_MODES = Object.freeze({
   skills: 'LIVE',
   extensions: 'RESTART_REQUIRED',
   roles: 'RESTART_REQUIRED',
-  schedules: 'UNSUPPORTED',
+  schedules: 'RESTART_REQUIRED',
   sessions: 'UNSUPPORTED',
 });
 
@@ -437,7 +437,7 @@ export async function apply(ctx) {
   function fileRestorePlan(b,local,backup,compatibility,domains,decisions={}) {
     return planFileRestore(local,backup,{mode:b.mode||'remote',strategy:b.mergePriority||'local',decisions,selection:b.selection,domains,allowDeletes:compatibility.runtimeAvailable===true,nativeConfig:compatibility.domainCapabilities?.agents?.nativeConfigLive===true,nativeProfile:compatibility.domainCapabilities?.agents?.nativeProfileLive===true});
   }
-  function mixedAgentRestoreAvailable(compatibility,domains){return compatibility.runtimeAvailable===true&&domains.every(d=>['providers','agents','skills','settings','roles','extensions'].includes(d));}
+  function mixedAgentRestoreAvailable(compatibility,domains){return compatibility.runtimeAvailable===true&&domains.every(d=>['providers','agents','skills','settings','roles','extensions','schedules'].includes(d));}
   async function executeRestoreCore(b, {expectedLocalFp = null, decisions = {}} = {}) {
     await assertNoPendingRecovery();
     const mode = ['remote', 'local', 'merge'].includes(b.mode) ? b.mode : 'remote';
@@ -457,7 +457,7 @@ export async function apply(ctx) {
         report: {
           hostHome: null,
           backupId: null,
-          applied: {providers: 0, models: 0, agents: 0, roles: 0, settings: 0, skills: 0, extensions: 0, sessions: 0},
+          applied: {providers: 0, models: 0, agents: 0, roles: 0, settings: 0, skills: 0, extensions: 0, schedules:0, sessions: 0},
           filesWritten: [],
           filesDeleted: [],
           sdkApplied: [],
@@ -495,7 +495,7 @@ export async function apply(ctx) {
           report: {
             hostHome: compatibility.hostHome,
             backupId: null,
-            applied: {providers: 0, models: 0, agents: 0, roles: 0, settings: 0, skills: 0, extensions: 0, sessions: 0},
+            applied: {providers: 0, models: 0, agents: 0, roles: 0, settings: 0, skills: 0, extensions: 0, schedules:0, sessions: 0},
             filesWritten: [],
             filesDeleted: [],
             sdkApplied: [],
@@ -592,7 +592,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.21'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.22'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -841,16 +841,15 @@ export async function apply(ctx) {
       }
       return {snapshot:catalog?.summary||summary(s),inventory:catalog?.inventory||localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities},packages,packageSourceId};
     }
-    // Explicit manual recovery only: inspect a single authenticated definition.
-    // No host scheduler calls or storage mutations.
+    // Inspect one authenticated definition without making host changes.
     route('restore.scheduleDefinition',async b=>{
       const row=await indexed.scheduleDefinition(b.envelope,b.password,b.id);
       const scope=row.scope;
       if(!scope||!['studio','agent'].includes(scope.kind)||row.id!==JSON.stringify([scope.kind,scope.id,row.jobId]))throw new SyncError('任务定义格式无效');
       let plan=null,reason=null;
       try{plan=planDisabledScheduleRestore(row,{targetScope:scope,actorAgentId:row.actorAgentId});}
-      catch{reason='原任务已过期或需要重新映射执行上下文，请在宿主中手动配置';}
-      return {name:row.name,sourceScope:scope,actorAgentId:row.actorAgentId,type:row.type,schedule:row.schedule,model:row.model,mode:row.mode,prompt:row.prompt,sourceEnabled:row.sourceEnabled,enabled:false,manualOnly:true,contextRequired:row.contextRequired===true,requiresTriggerReview:row.requiresTriggerReview===true,reason,canPlan:!!plan};
+      catch{reason='任务定义仍可恢复为禁用状态；原时间或执行上下文需在宿主调整';}
+      return {name:row.name,sourceScope:scope,actorAgentId:row.actorAgentId,type:row.type,schedule:row.schedule,model:row.model,mode:row.mode,prompt:row.prompt,sourceEnabled:row.sourceEnabled,enabled:false,manualOnly:false,contextRequired:row.contextRequired===true,requiresTriggerReview:row.requiresTriggerReview===true,reason,canPlan:!!plan};
     });
     route('restore.inventory',async b=>{
       const source=await indexed.inventory(b.envelope,b.password);
@@ -1225,7 +1224,7 @@ export async function apply(ctx) {
         items = nativeRestorePlan(localSnapshot,target,merged.planItems.map((x) => ({...x, defaultChoice: 'remote'})));
         const scope = restoreScope(compatibility, domains, cloudSnapshot);
         targetWriteDomains = scope.writable;
-        blockedDomains = [...merged.blockedDomains, ...scope.blocked];
+        blockedDomains = [...merged.blockedDomains.filter(x=>x.domain!=='schedules'||!scope.writable.includes('schedules')), ...scope.blocked];
         items = items.filter(x => targetWriteDomains.includes(x.domain));
       }
 
@@ -1363,7 +1362,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.21',
+            version: '0.2.22',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,
