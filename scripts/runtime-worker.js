@@ -17,6 +17,7 @@ import {
   assertAgentConfigPortable,
 } from '../lib/host/adapter.js';
 
+import {projectScheduleStore} from '../lib/portable-schedules.js';
 import {collectExtensionInventory,extensionInstallPlan} from '../lib/extension-inventory.js';
 import {parseMcpStore,portableMcpRows,restoreMcpStore,collectMcpCredentialRows,MCP_CONFIG,MCP_KEYS,MCP_KEY_SELECTION,portableMcpOptions,portableMcpCoverage,initialMcpStore} from '../lib/portable-mcp.js';
 import {collectLocalPackages} from '../lib/install-packages.js';
@@ -430,6 +431,7 @@ async function handleCollect(req,reader=null) {
     settings: {},
     extensions: [],
     skills: [],
+    schedules: [],
     fileHashes,
     absentPaths,
     warnings,
@@ -562,6 +564,55 @@ async function handleCollect(req,reader=null) {
     }
     domainStatus.agents = protectedConfigFound ? 'partial' : 'complete';
     domainMeta.agents = {sourceMode: protectedConfigFound ? 'runtime-partial' : 'runtime-complete', effectMode: 'RESTART_REQUIRED', count: result.agents.length};
+  }
+
+  if(domainSet.has('schedules')){
+    const approved=Array.isArray(req.scheduleAgents)?new Set(req.scheduleAgents.filter(roleIdAllowed)):null;
+    const issues=[],rows=[],studioRefs=new Set(),studioStores=new Set();
+    if(!approved)issues.push('未确认普通助手清单');
+    else if(approved.size!==new Set(req.scheduleAgents).size)issues.push('部分助手标识不可安全读取');
+    async function load(scope){
+      const base=(scope.kind==='studio'?'studios/':'agents/')+scope.id+'/desk/cron-jobs.json';
+      try{
+        const full=await assertNoSymlinkOrEscape(hostHome,base);
+        // The host may recover .tmp on next startup; an in-flight store is not authoritative.
+        const tmp=await assertNoSymlinkOrEscape(hostHome,base+'.tmp');
+        try{await lstat(tmp);issues.push('任务存储正在更新');return;}catch(e){if(e.code!=='ENOENT')throw e;}
+        let st;try{st=await lstat(full);}catch(e){if(e.code==='ENOENT')return;throw e;}
+        if(!st.isFile()||st.isSymbolicLink()||st.size>4*1024*1024)throw Error('invalid-store');
+        // Do not cache the raw cron store (contains authorization and runtime history).
+        // The reader verifies the file revision before and after collection.
+        const {value:doc}=await readProjected(full,4*1024*1024,reader,{policy:'schedule-store-v1',cache:false,transform:buf=>JSON.parse(buf.toString('utf8'))});
+        const projected=projectScheduleStore(doc,scope);
+        if(projected.issues.some(x=>!['context-mapping-required','trigger-review-required'].includes(x.reason)))issues.push('部分任务定义不可移植');
+        if(scope.kind==='studio'&&Array.isArray(doc?.jobs))studioStores.add(scope.id);
+        const legacyRefs=new Map((Array.isArray(doc?.jobs)?doc.jobs:[]).filter(j=>typeof j?.legacyRef?.agentId==='string'&&typeof j?.legacyRef?.jobId==='string').map(j=>[j.id,j.legacyRef]));
+
+        if(scope.kind==='agent'&&doc?.studioCronMigration?.version===1&&doc.studioCronMigration.status==='imported'){
+          if(!studioStores.has(doc.studioCronMigration.studioId))issues.push('迁移目标 Studio 未确认');
+          return;
+        }
+        for(const row of projected.rows){
+          if(scope.kind==='agent'&&studioRefs.has(JSON.stringify([scope.id,row.jobId])))continue;
+          if(!approved?.has(row.actorAgentId)||row.id.length>256||hasAgentLocalCredential(JSON.stringify(row))){issues.push('部分任务身份或内容未通过安全检查');continue;}
+          rows.push(row);
+          const ref=legacyRefs.get(row.jobId);if(scope.kind==='studio'&&ref)studioRefs.add(JSON.stringify([ref.agentId,ref.jobId]));
+        }
+      }catch{issues.push('任务存储不可读取或格式未知');}
+    }
+    if(approved){
+      try{
+        const dir=await assertNoSymlinkOrEscape(hostHome,'studios');
+        for(const entry of await readdir(dir,{withFileTypes:true})){
+          if(entry.isSymbolicLink()){issues.push('Studio 路径不安全');continue;}
+          if(entry.isDirectory()){if(roleIdAllowed(entry.name))await load({kind:'studio',id:entry.name});else issues.push('Studio 标识不可安全读取');}
+        }
+      }catch(e){if(e.code!=='ENOENT')issues.push('Studio 清单不可读取');}
+      for(const id of approved)await load({kind:'agent',id});
+    }
+    result.schedules=rows.sort((a,b)=>a.id.localeCompare(b.id));
+    domainStatus.schedules=issues.length?'partial':'complete';
+    domainMeta.schedules={sourceMode:'runtime-schedule-definitions',effectMode:'UNSUPPORTED',count:rows.length,warnings:[...new Set(issues)]};
   }
 
   if(domainSet.has('roles')){

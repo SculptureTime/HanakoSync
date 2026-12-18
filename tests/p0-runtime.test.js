@@ -5,6 +5,7 @@ import {mkdtemp,mkdir,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {collect} from '../lib/core.js';
 import {detectRuntimeCapability,runRuntimeProbe,runRuntimeCollect} from '../lib/runtime-runner.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -214,5 +215,31 @@ test('managed collector reuses provider and settings projections but rereads sel
     assert.equal(c.providers[0].apiKey,'test-only-key-one');assert.equal(c.fileCache.bodyReads,1);
     await writeFile(join(hostHome,'provider-catalog.json'),catalog('test-only-key-two'));
     const d=await runRuntimeCollect(ctx,{hostHome,domains:['providers']});assert.equal(d.fileCache.bodyReads,1);assert.notEqual(d.fileHashes['provider-catalog.json'],a.fileHashes['provider-catalog.json']);
+  }finally{await rm(work,{recursive:true,force:true});}
+});
+
+test('managed schedule inventory uses verified ordinary agents, suppresses migrated duplicates and excludes runtime state',async()=>{
+  const work=await mkdtemp(join(tmpdir(),'hs-schedule-runtime-')),hostHome=join(work,'home'),dataDir=join(work,'app-data');
+  try{
+    await mkdir(dataDir,{recursive:true});
+    const put=async(rel,doc)=>{const file=join(hostHome,rel);await mkdir(dirname(file),{recursive:true});await writeFile(file,JSON.stringify(doc));};
+    const job={id:'j',type:'every',schedule:60000,prompt:'write report',label:'Report',enabled:true,lastRunAt:'old',authorization:{token:'not-portable'}};
+    await put('studios/s/desk/cron-jobs.json',{jobs:[{...job,id:'migrated',studioId:'s',actorAgentId:'a',legacyRef:{agentId:'a',jobId:'j'}},{...job,id:'private',actorAgentId:'private'}]});
+    await put('agents/a/desk/cron-jobs.json',{jobs:[job,{...job,id:'second'}]});
+    await put('agents/private/desk/cron-jobs.json',{jobs:[{...job,id:'private-legacy'}]});
+    const ctx={dataDir,runtime:createMockManagedRuntime().runtime,agents:{list:async()=>({agents:[{id:'a'},{id:'private',visibility:'plugin_private'}]})}};
+    const s=await runRuntimeCollect(ctx,{hostHome,domains:['schedules']});
+    assert.equal(s.domainStatus.schedules,'partial');
+    assert.deepEqual(s.schedules.map(x=>x.jobId).sort(),['migrated','second']);
+    assert.equal(s.schedules.every(x=>x.sourceEnabled),true);
+    assert(!JSON.stringify(s.schedules).includes('not-portable'));
+    assert(!JSON.stringify(s.schedules).includes('lastRunAt'));
+    const snapshot=await collect(ctx,[],{full:true,domains:['schedules'],hostHome,allowEmpty:true});
+    assert.deepEqual(snapshot.schedules,s.schedules);assert.equal(snapshot.domainStatus.schedules,'partial');
+    await put('agents/a/desk/cron-jobs.json',{jobs:[job],studioCronMigration:{version:1,status:'imported',studioId:'s'}});
+    const migrated=await runRuntimeCollect(ctx,{hostHome,domains:['schedules']});
+    assert.deepEqual(migrated.schedules.map(x=>x.jobId),['migrated']);
+    const unknown=await runRuntimeCollect({...ctx,agents:undefined},{hostHome,domains:['schedules']});
+    assert.equal(unknown.domainStatus.schedules,'partial');assert.deepEqual(unknown.schedules,[]);
   }finally{await rm(work,{recursive:true,force:true});}
 });

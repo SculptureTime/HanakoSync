@@ -33,3 +33,54 @@ test('restore plan always disables jobs, requires explicit mapping and never bac
   const at=projectScheduleStore({jobs:[{...job,type:'at',schedule:'2026-01-01T00:00:00Z'}]},scope).rows[0];
   assert.throws(()=>planDisabledScheduleRestore(at,{targetScope,actorAgentId:'agent-b',now:Date.parse('2026-12-17T00:00:00Z')}),/expired-one-time/);
 });
+
+import {mergeSnapshots,replaceSelectedDomains,snapshotFingerprint} from '../lib/merge.js';
+import {localInventory,validateSnapshot} from '../lib/core.js';
+import {mockIndexedGithub} from './indexed-fixtures.js';
+import {client} from '../lib/github.js';
+import {withIndexedRepository,readIndexedSnapshot,indexedCatalog} from '../lib/indexed-snapshot.js';
+const snapshot=(rows,status='complete')=>({version:2,createdAt:'2026-12-17T00:00:00Z',scope:['schedules'],domainStatus:{schedules:status},providers:[],schedules:rows});
+test('schedule snapshots encrypt independent projects, support selection and never expose prompt in inventory',async()=>{
+  const rows=projectScheduleStore({jobs:[job,{...job,id:'other',prompt:'private schedule body'}]},scope).rows,s=validateSnapshot(snapshot(rows));
+  const h=mockIndexedGithub(),password='schedule-test-password';
+  await h.seed(s,password);
+  const back=await h.snapshot(password);assert.deepEqual(back.schedules,rows);
+  await withIndexedRepository(client('owner/sync-repo','fake-token-123456789',h.fetch),password,async repo=>{
+    const catalog=await indexedCatalog(repo,['schedules']);
+    assert.equal(catalog.inventory.schedules.length,2);
+    assert(!JSON.stringify(localInventory(s)).includes('private schedule body'));
+    const selected=await readIndexedSnapshot(repo,{domains:['schedules'],selection:{items:{schedules:[rows[1].id]}}});
+    assert.deepEqual(selected.schedules,[rows[0]]);
+  });
+  assert([...h.files.keys()].some(x=>x.startsWith('schedules/')));
+  assert.notEqual(snapshotFingerprint(s),snapshotFingerprint(snapshot([rows[0]])));
+});
+test('partial schedule observations preserve prior cloud definitions and ordinary sync never writes local tasks',()=>{
+  const rows=projectScheduleStore({jobs:[job,{...job,id:'second'}]},scope).rows;
+  const remote=snapshot([rows[0]]),local=snapshot([{...rows[0],prompt:'changed'},rows[1]],'partial');
+  const replaced=replaceSelectedDomains(local,remote,['schedules']);
+  assert.deepEqual(replaced.snapshot.schedules,rows);
+  const base=snapshot([rows[0]]),newRemote=snapshot([{...rows[0],prompt:'cloud change'}]);
+  const merged=mergeSnapshots(base,base,newRemote,{strategy:'remote'});
+  assert(!merged.localWritableDomains.includes('schedules'));assert.deepEqual(merged.localTarget.schedules,base.schedules);
+});
+
+import {mkdtemp,rm} from 'node:fs/promises';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {createIndexedAppService} from '../lib/indexed-app.js';
+import {indexedFixture} from './indexed-fixtures.js';
+test('manual schedule definition can be retrieved from authenticated offline history without network',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'hs-manual-cron-')),password='schedule-test-password';
+  const rows=projectScheduleStore({jobs:[job,{...job,id:'second'}]},scope).rows;
+  const service=createIndexedAppService({dataDir:dir,github:()=>{throw Error('unexpected network');}});
+  try{
+    const envelope=await indexedFixture(snapshot(rows),password);
+    const source=await service.inventory(envelope,password);
+    const original=await service.scheduleDefinition(source.envelope,password,rows[0].id);
+    assert.deepEqual(original,rows[0]);
+    await assert.rejects(service.scheduleDefinition(source.envelope,password,'unknown'));
+    await assert.rejects(service.scheduleDefinition(source.envelope,'bad-password-value',rows[0].id));
+    assert.equal(planDisabledScheduleRestore(original,{targetScope:scope,actorAgentId:'agent-b'}).definition.enabled,false);
+  }finally{await service.clear();await rm(dir,{recursive:true,force:true});}
+});

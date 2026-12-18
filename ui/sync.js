@@ -261,7 +261,7 @@ async function importOfflineFile(file,password){
   }catch(e){if(importId)await req('packages.offline.abort',{importId}).catch(()=>{});await reader.cancel().catch(()=>{});throw e;}finally{reader.releaseLock();}
 }
 function renderSourceInventory(r) {
-  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置 / MCP',skills:'Skills 脚本',extensions:'扩展及安装包',sessions:'聊天记录'};
+  const labels={providers:'供应商与模型',agents:'助手',roles:'角色',settings:'全局设置 / MCP',skills:'Skills 脚本',extensions:'扩展及安装包',schedules:'定时任务',sessions:'聊天记录'};
   const root=$('source-inventory');root.replaceChildren();sourceRows=[];
   const isBackup=$('restore-source').value==='backup';
   const check=(label,disabled=false)=>{
@@ -278,7 +278,7 @@ function renderSourceInventory(r) {
     // summary: clicking the label or disclosure marker can conflict in WebView.
     const card=node('div','domain-card'),head=node('div','domain-row');
     const group=check(labels[d],disabled);
-    const count=node('span','domain-count',entries.length+' 项'+(disabled?' · 不可恢复':status==='partial'?'（部分）':''));
+    const count=node('span','domain-count',entries.length+' 项'+(disabled?(d==='schedules'?' · 手动恢复':' · 不可恢复'):status==='partial'?'（部分）':''));
     const toggle=node('button','domain-expand source-expand','展开');
     toggle.type='button';toggle.setAttribute('aria-expanded','false');
     const body=node('div','domain-detail');body.hidden=true;
@@ -289,9 +289,28 @@ function renderSourceInventory(r) {
     };
     head.append(group.row,count,toggle);card.append(head,body);
     const rows=[];
+    if(d==='schedules'&&!isBackup)body.append(node('p','domain-note','仅手动恢复：查看任务定义后在 Hanako 中重新创建，默认禁用，确认助手、工作区和执行时间后再启用。'));
     for(const item of entries){
       const entity=check(item.label||item.id,disabled);
       list.append(entity.row);
+      if(d==='schedules'&&!isBackup){
+        const detail=node('button','', '查看任务定义');
+        detail.type='button';
+        const output=node('textarea','');output.readOnly=true;output.rows=8;output.hidden=true;output.style.width='100%';
+        detail.onclick=async()=>{
+          if(!output.hidden){output.hidden=true;output.value='';detail.textContent='查看任务定义';return;}
+          if(busy||!sourceState)return;
+          detail.disabled=true;
+          const source=sourceState;
+          try{
+            const password=source.mode==='offline'?$('offline-password').value:$('password').value;
+            const result=await req('restore.scheduleDefinition',{envelope:source.envelope,password,id:item.id});
+            if(sourceState!==source)return;
+            output.value=JSON.stringify(result,null,2);output.hidden=false;detail.textContent='隐藏任务定义';
+          }catch(e){toast(e.message||'读取任务定义失败','error');}finally{detail.disabled=false;}
+        };
+        list.append(detail,output);
+      }
       const rec={id:item.id,input:entity.input,models:[],mediaModels:[],key:null};
       if(d==='providers'){
         const child=node('div','provider-models');
@@ -367,7 +386,7 @@ function inputs() {
   return {repo: $('repo').value.trim(), token: $('token').value, password: $('password').value};
 }
 
-const domainIds = ['providers','agents','roles','settings','extensions','skills','sessions'];
+const domainIds = ['providers','agents','roles','settings','extensions','skills','schedules','sessions'];
 let inventory = null;
 let inventoryStatus = {};
 let inventoryCaps = {};
@@ -554,14 +573,14 @@ function formatDomains(d) {
   if (!d) {
     return '';
   }
-  return '数据域：供应商 ' + d.providers + ' · 模型 ' + d.models + ' · 助手 ' + d.agents + ' · 角色 ' + d.roles + ' · 设置 ' + d.settings + ' · Skills ' + d.skills + ' · 扩展 ' + d.extensions + ' · 聊天 ' + d.sessions;
+  return '数据域：供应商 ' + d.providers + ' · 模型 ' + d.models + ' · 助手 ' + d.agents + ' · 角色 ' + d.roles + ' · 设置 ' + d.settings + ' · Skills ' + d.skills + ' · 扩展 ' + d.extensions + ' · 定时任务 ' + (d.schedules||0) + ' · 聊天 ' + d.sessions;
 }
 
 function formatDomainDiff(dd) {
   if (!dd) {
     return '';
   }
-  const labels = {agents: '助手', roles: '角色', settings: '全局设置', skills: 'Skills', extensions: '扩展', sessions: '聊天记录'};
+  const labels = {agents: '助手', roles: '角色', settings: '全局设置', skills: 'Skills', extensions: '扩展', schedules: '定时任务', sessions: '聊天记录'};
   return Object.entries(labels).map(([k, label]) => {
     const x = dd[k];
     if (!x) {

@@ -30,7 +30,7 @@ const MANIFEST_CAPABILITIES = [
   'app/runtime.local-machine',
   'app/runtime.network',
 ];
-const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills']);
+const ASSISTANT_SENSITIVE_DOMAINS = new Set(['sessions', 'skills', 'schedules']);
 import {createSyncStateStore,filterCompleteDomainsForFirstPush,mergeSnapshots,replaceSelectedDomains,snapshotFingerprint,normalizeSelection,hasSelection,projectSelection,selectedWriteTarget,nativeRestorePlan,planFileRestore,planNativeAgentSync} from './lib/merge.js';
 import {runResourceIoProbe} from './lib/resource-probe.js';
 import {detectRuntimeCapability,runRuntimeApply,runRuntimeCollect,runRuntimeProbe} from './lib/runtime-runner.js';
@@ -40,6 +40,7 @@ import {packageSalt,packageKey,packageObjectStore,packageVolume,uploadPackageObj
 import {runRuntimeCollectPackages} from './lib/runtime-runner.js';
 import {createIndexedAppService,selectedCatalogSummary} from './lib/indexed-app.js';
 import {persistHostObservation,clearHostObservation} from './lib/index-cache.js';
+import {planDisabledScheduleRestore} from './lib/portable-schedules.js';
 
 const DOMAIN_EFFECT_MODES = Object.freeze({
   providers: 'RESTART_REQUIRED',
@@ -48,6 +49,7 @@ const DOMAIN_EFFECT_MODES = Object.freeze({
   skills: 'LIVE',
   extensions: 'RESTART_REQUIRED',
   roles: 'RESTART_REQUIRED',
+  schedules: 'UNSUPPORTED',
   sessions: 'UNSUPPORTED',
 });
 
@@ -590,7 +592,7 @@ export async function apply(ctx) {
     const handlers = new Map();
     const route = (path, handler) => handlers.set(path, handler);
 
-    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.20'}));
+    app.get('/health', (c) => c.json({ok: true, app: 'hanako-sync', version: '0.2.21'}));
 
     route('diagnostics', async () => {
       const diagnostics = {
@@ -839,6 +841,17 @@ export async function apply(ctx) {
       }
       return {snapshot:catalog?.summary||summary(s),inventory:catalog?.inventory||localInventory(s),host:{domainCapabilities:compatibility.domainCapabilities},packages,packageSourceId};
     }
+    // Explicit manual recovery only: inspect a single authenticated definition.
+    // No host scheduler calls or storage mutations.
+    route('restore.scheduleDefinition',async b=>{
+      const row=await indexed.scheduleDefinition(b.envelope,b.password,b.id);
+      const scope=row.scope;
+      if(!scope||!['studio','agent'].includes(scope.kind)||row.id!==JSON.stringify([scope.kind,scope.id,row.jobId]))throw new SyncError('任务定义格式无效');
+      let plan=null,reason=null;
+      try{plan=planDisabledScheduleRestore(row,{targetScope:scope,actorAgentId:row.actorAgentId});}
+      catch{reason='原任务已过期或需要重新映射执行上下文，请在宿主中手动配置';}
+      return {name:row.name,sourceScope:scope,actorAgentId:row.actorAgentId,type:row.type,schedule:row.schedule,model:row.model,mode:row.mode,prompt:row.prompt,sourceEnabled:row.sourceEnabled,enabled:false,manualOnly:true,contextRequired:row.contextRequired===true,requiresTriggerReview:row.requiresTriggerReview===true,reason,canPlan:!!plan};
+    });
     route('restore.inventory',async b=>{
       const source=await indexed.inventory(b.envelope,b.password);
       return {envelope:source.envelope,...await describeRestoreSource(source.catalog.snapshot,b,false,source.catalog)};
@@ -1318,7 +1331,7 @@ export async function apply(ctx) {
     });
   });
 
-  // 助手联动：仅注册三个只读/预览工具；默认不读取 sessions/skills；助手预览编号与可执行计划池严格隔离
+  // 助手联动：仅注册三个只读/预览工具；默认不读取 sessions/skills/schedules；助手预览编号与可执行计划池严格隔离
   if (typeof ctx.tools?.register === 'function') {
     const asText = (obj) => ({content: [{type: 'text', text: JSON.stringify(obj, null, 2)}]});
     const resolveAssistantDomains = (args = {}) => {
@@ -1338,7 +1351,7 @@ export async function apply(ctx) {
 
     await ctx.tools.register({
       name: 'hanako_sync_status',
-      description: '只读：获取 HanakoSync 当前脱敏同步状态、各数据域数量与未完成事务状态；默认不读取聊天记录与 Skills，不返回凭据或原始配置。',
+      description: '只读：获取 HanakoSync 当前脱敏同步状态、各数据域数量与未完成事务状态；默认不读取聊天记录、Skills 与定时任务，不返回凭据或原始配置。',
       parameters: {type: 'object', properties: {domains: {type: 'array', items: {type: 'string'}}}},
       sessionPermission: {readOnly: true},
       execute: async (args = {}) => {
@@ -1350,7 +1363,7 @@ export async function apply(ctx) {
           const state = saved?.repo ? await syncState.load(saved.repo).catch(() => null) : null;
           return asText({
             ok: true,
-            version: '0.2.20',
+            version: '0.2.21',
             connectionConfigured: Boolean(saved?.repo),
             queriedDomains: domains,
             excludedSensitiveDomains: excludedSensitive,
@@ -1367,7 +1380,7 @@ export async function apply(ctx) {
 
     await ctx.tools.register({
       name: 'hanako_sync_compare',
-      description: '只读：比较本机与已配置私有仓库的脱敏配置差异统计；默认不读取聊天记录与 Skills，不返回凭据或配置正文。',
+      description: '只读：比较本机与已配置私有仓库的脱敏配置差异统计；默认不读取聊天记录、Skills 与定时任务，不返回凭据或配置正文。',
       parameters: {type: 'object', properties: {domains: {type: 'array', items: {type: 'string'}}}},
       sessionPermission: {readOnly: true},
       execute: async (args = {}) => {
@@ -1410,7 +1423,7 @@ export async function apply(ctx) {
 
     await ctx.tools.register({
       name: 'hanako_sync_preview',
-      description: '只读预览：生成隔离的只读预览编号与脱敏差异统计（不可直接用于提交执行），默认不读取聊天记录与 Skills，不落盘不上传。',
+      description: '只读预览：生成隔离的只读预览编号与脱敏差异统计（不可直接用于提交执行），默认不读取聊天记录、Skills 与定时任务，不落盘不上传。',
       parameters: {type: 'object', properties: {domains: {type: 'array', items: {type: 'string'}}, strategy: {type: 'string', enum: ['manual', 'local', 'remote']}}},
       sessionPermission: {readOnly: true},
       execute: async (args = {}) => {
